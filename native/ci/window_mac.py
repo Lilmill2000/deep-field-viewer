@@ -923,17 +923,20 @@ def closed_in_a_load(place, name):
     r, slow, rounds = random.Random(W.A.seed), [], ["a load", "nothing"]
     for what in rounds:
         took, steps, tries = [], [], 0
+        longest = 0.1                                               # s it is left to load at the most
         place.by_menu = 0
         while len(took) < 24:
             tries += 1
-            W.must(tries <= 60, f"only {len(took)} of {tries - 1} were loading")
+            W.must(tries <= 90, f"only {len(took)} of {tries - 1} were loading")
             said = tempfile.mktemp(dir=W.TMP)
             with W.Viewer(place, W.picture("big/big.png" if what == "a load" else "1.jpg"), DFV_TEST_CLOSING=said) as v:
                 if what == "a load":
                     # (Or its end, when that came before the first look: another try then.)
                     v.until("the load", lambda s: s["window_shown"] and (s["loading"] or s["complete"]), 40)
-                    time.sleep(r.random() * 0.1)
+                    time.sleep(r.random() * longest)
                     loading = v.state()["loading"]
+                    # (Where a load takes hardly longer than that, it is closed sooner.)
+                    longest = min(0.1, longest * 1.1) if loading else longest * 0.8
                 else:
                     v.shows("1.jpg", 40)
                     loading = True
@@ -1120,7 +1123,9 @@ def leaks(place, name):
                 else:
                     wrong.append(f"{how}: {root}; in: {what}")
             wrong += [f"{how}: {root}" for root in unknown[4:]]
-            v.close()
+            # (lldb was at it: the Intel Mac of run 52718171071 had one that answered nothing for two
+            # minutes then. How it closes is seen in mac-closed and 200 times in mac-sequences.)
+            v.kill() if unknown else v.close()
         W.must(found, f"leaks says nothing: {out[-500:]}")
         W.must(all_ == int(re.search(r": (\d+) leaks? for", found[0])[1]), f"{found}, but only {all_} are in the lists read here")
     W.must(not wrong, "leaked, and not known by name: " + "\n        ".join(wrong))

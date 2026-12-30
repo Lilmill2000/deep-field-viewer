@@ -66,9 +66,14 @@ fn exists(p: &Path) -> bool {
     std::fs::metadata(p).is_ok()
 }
 
-/// `os.path.isdir`.
-fn is_dir(p: &Path) -> bool {
-    std::fs::metadata(p).is_ok_and(|m| m.is_dir())
+/// What is at `p`, if anything. Err: the system can't look for want of memory. (That is no
+/// "it isn't there": a save was told that its folder doesn't exist. P6-N3i.)
+fn look(p: &Path) -> Result<Option<std::fs::Metadata>, Error> {
+    match std::fs::metadata(p) {
+        Ok(m) => Ok(Some(m)),
+        Err(e) if crate::sys::no_memory(&e) => Err(Error::memory(NO_MEMORY_SAVE)),
+        Err(_) => Ok(None),
+    }
 }
 
 /// `imaging._check_target(out, reading)`: Err (a ValueError) before any
@@ -92,12 +97,13 @@ pub fn check_target_in(out: &Path, reading: Option<&Path>, tried: bool) -> Resul
 pub fn check_there(out: &Path, reading: Option<&Path>) -> Result<(), Error> {
     let name = text(&basename(out));
     let out = long_path(out); // (as Windows is asked)
-    if is_dir(&out) {
+    let there = look(&out)?;
+    if there.as_ref().is_some_and(|m| m.is_dir()) {
         return Err(Error::value(format!("{name} is a folder, not a file. Save under another name.")));
     }
-    if exists(&out) {
+    if there.is_some() {
         if let Some(reading) = reading.filter(|r| !r.as_os_str().is_empty()) {
-            if sys::samefile(&out, &long_path(reading)) {
+            if one_file(&out, &long_path(reading))? {
                 return Err(Error::value(format!(
                     "{name} is the picture being saved: it is too big for memory, so it is read from that file \
                      while the new one is written. Save under another name."
@@ -116,16 +122,29 @@ pub fn check_there(out: &Path, reading: Option<&Path>) -> Result<(), Error> {
     Ok(())
 }
 
-/// Whether both names are there and are of one file.
-pub fn same_file(a: &Path, b: &Path) -> bool {
-    let (a, b) = (long_path(a), long_path(b));
-    exists(&a) && sys::samefile(&a, &b)
+/// Whether both names are there and are of one file (`os.path.samefile`). Err: the system can't
+/// look for want of memory. (That is no "no": whether a save would throw away the other
+/// pages of its own file is asked so. P6-N3i.)
+pub fn same_file(a: &Path, b: &Path) -> Result<bool, Error> {
+    one_file(&long_path(a), &long_path(b))
+}
+
+fn one_file(a: &Path, b: &Path) -> Result<bool, Error> {
+    let id = |p: &Path| match sys::file_id(p) {
+        Ok(id) => Ok(Some(id)),
+        Err(e) if crate::sys::no_memory(&e) => Err(Error::memory(NO_MEMORY_SAVE)),
+        Err(_) => Ok(None),
+    };
+    Ok(match id(a)? {
+        Some(a) => id(b)? == Some(a),
+        None => false,
+    })
 }
 
 /// `check_target`'s second half: whether a file `out` can be made in its folder.
 pub fn check_folder(out: &Path, tried: bool) -> Result<(), Error> {
     let asked = long_path(out);
-    if !is_dir(&dirname(&asked)) {
+    if !look(&dirname(&asked))?.is_some_and(|m| m.is_dir()) {
         return Err(Error::value(format!("The folder {} doesn't exist. Pick another place to save.", folder_of(out))));
     }
     // (The trial is with another name: one that can't be is told of here.)
@@ -410,19 +429,12 @@ mod sys {
     }
 
     /// (volume serial, file index) of an existing file or folder.
-    fn file_id(path: &Path) -> Option<(u32, u64)> {
-        let fh = OpenOptions::new().access_mode(0).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).ok()?;
+    pub fn file_id(path: &Path) -> io::Result<(u32, u64)> {
+        let fh = OpenOptions::new().access_mode(0).share_mode(7).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path)?;
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: an open handle and a structure to write into.
-        unsafe { GetFileInformationByHandle(HANDLE(fh.as_raw_handle()), &mut info) }.ok()?;
-        Some((info.dwVolumeSerialNumber, (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64))
-    }
-
-    /// `os.path.samefile`: both are the same file (st_dev, st_ino). False
-    /// when either can't be looked at (Python raises; the caller has just
-    /// seen `out` exists, and `reading` is the file being read).
-    pub fn samefile(a: &Path, b: &Path) -> bool {
-        matches!((file_id(a), file_id(b)), (Some(x), Some(y)) if x == y)
+        unsafe { GetFileInformationByHandle(HANDLE(fh.as_raw_handle()), &mut info) }.map_err(|_| io::Error::last_os_error())?;
+        Ok((info.dwVolumeSerialNumber, (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64))
     }
 }
 
@@ -533,9 +545,10 @@ mod sys {
         std::fs::File::create_new(part).map_err(|e| strerror(&e))?;
         std::fs::remove_file(part).map_err(|e| strerror(&e))
     }
-    pub fn samefile(a: &Path, b: &Path) -> bool {
+    /// (st_dev, st_ino) of an existing file or folder.
+    pub fn file_id(path: &Path) -> io::Result<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
-        matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(x), Ok(y)) if x.dev() == y.dev() && x.ino() == y.ino())
+        std::fs::metadata(path).map(|m| (m.dev(), m.ino()))
     }
 }
 

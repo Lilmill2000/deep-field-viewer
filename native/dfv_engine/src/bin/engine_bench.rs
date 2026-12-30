@@ -18,6 +18,9 @@ use dfv_engine::mapped::Mapped;
 use dfv_engine::paths::long_path;
 use dfv_engine::{identify, Budget, Error, Frame, How, Kind, Store};
 
+#[path = "engine_bench/jpeg_stages.rs"]
+mod jpeg_stages;
+
 /// As `dfv_app` has it.
 #[global_allocator]
 static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
@@ -31,6 +34,7 @@ Usage:
                [--shown WxH] [--page N] <file>...
   engine_bench --webp-stages [--runs N] [--warmup N] [--threads N] <file.webp>...
   engine_bench --raw-stages [--runs N] [--warmup N] [--threads N] <RAW file>...
+  engine_bench --jpeg-stages [--runs N] [--warmup N] <file.jpg>...
   engine_bench --rich [--runs N] [--warmup N] [--threads N] [--ram BYTES] <file>...
   engine_bench --frames [--runs N] [--warmup N] [--threads N] [--ram BYTES]
                [--dump OUT.raw] <file>...
@@ -54,6 +58,11 @@ Options:
   --raw-stages   a RAW's stages, one after another on --threads (P6-R5z): the
                  header, unpacking the sensor's samples, developing them
                  (demosaic, lens, colour, tone), and the rest
+  --jpeg-stages  a baseline JPEG's stages, each alone on one thread (P6-R5n):
+                 Huffman decode, inverse transform, upsampling with colour;
+                 then of those pixels the export's: counting symbols, coding
+                 strips, counting and keeping, writing what was kept; and
+                 resizes to a half, a third and 1/1.7
   --rich         the picture with its transparency and all its bits, as a
                  conversion reads it (PHASE6_DESIGN 6.3)
   --frames       a moving picture's frames (P6-F8), from the opening to the
@@ -80,6 +89,7 @@ struct Args {
     folder: Option<PathBuf>,
     webp_stages: bool,
     raw_stages: bool,
+    jpeg_stages: bool,
     rich: bool,
     frames: bool,
     shown: Option<(f64, f64)>,
@@ -114,6 +124,7 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--folder" => a.folder = Some(PathBuf::from(value(&mut it, arg)?)),
             "--webp-stages" => a.webp_stages = true,
             "--raw-stages" => a.raw_stages = true,
+            "--jpeg-stages" => a.jpeg_stages = true,
             "--rich" => a.rich = true,
             "--frames" => a.frames = true,
             "--shown" => {
@@ -598,6 +609,26 @@ fn raw_stages(path: &Path, args: &Args) -> bool {
     true
 }
 
+/// `--jpeg-stages`: one JSON line for a baseline JPEG (false: an error).
+fn jpeg_stage_times(path: &Path, args: &Args) -> bool {
+    let mut o = Obj::new();
+    o.put("label", json_str(&path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())));
+    let read = std::fs::read(path).map_err(|e| e.to_string());
+    let times = match read.and_then(|data| jpeg_stages::stages(&data, args.warmup, args.runs.unwrap_or(10))) {
+        Ok(times) => times,
+        Err(why) => {
+            println!("{}", o.put("error", json_str(&why)).line());
+            return false;
+        }
+    };
+    o.put("mode", json_str("jpeg-stages")).put("threads", "1".into());
+    for (name, all) in &times {
+        o.put(name, json_num(median(all)));
+    }
+    println!("{}", o.line());
+    true
+}
+
 /// `--rich`: one JSON line for a picture read by `rich::read` (false: an error).
 fn rich_times(path: &Path, args: &Args) -> bool {
     use dfv_engine::{how::How, rich::read::read};
@@ -750,13 +781,15 @@ fn main() -> ExitCode {
         }
     };
     set_damage_check(args.check);
-    if args.webp_stages || args.raw_stages || args.rich || args.frames {
+    if args.webp_stages || args.raw_stages || args.jpeg_stages || args.rich || args.frames {
         let one = if args.rich {
             rich_times
         } else if args.frames {
             frames
         } else if args.raw_stages {
             raw_stages
+        } else if args.jpeg_stages {
+            jpeg_stage_times
         } else {
             webp_stages
         };

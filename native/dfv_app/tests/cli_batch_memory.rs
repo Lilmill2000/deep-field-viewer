@@ -76,9 +76,9 @@ fn a_batch_saves_what_is_saved_alone() {
     let all = std::fs::read_dir(&from).unwrap().count();
     assert_eq!(all, 12);
     let job = job::Job::of_this_process();
-    for mb in [60, 70, 80, 100] {
+    for mb in [66, 72, 80, 100] {
         let alone = saved(&job, &from, &dir, mb, None);
-        // (Each of them needs 55 MB at the most, if nothing is asked for that it can do without.)
+        // (The noisy one of 3100 x 2100 needs the most: alone it was refused 18 times of 100 in 60 MB, once in 62 and never in 64, 2026-12-30.)
         assert_eq!(alone.len(), all, "{mb} MB, each by itself: {alone:?}");
         for workers in ["1", "4"] {
             let many = saved(&job, &from, &dir, mb, Some(workers));

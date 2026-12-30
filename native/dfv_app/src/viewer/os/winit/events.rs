@@ -223,6 +223,7 @@ impl Handler {
 
     /// The first window's true DPI is there: the size it is to have, if it was planned
     /// with another. Only once: later it is the user who changes it.
+    /// (None as well where the scale of the screen was certain, and is this one: `place::Scale`.)
     fn told_scale(&mut self, dpi: u32) -> Option<(i32, i32)> {
         let on = self.planned.take().filter(|s| s.dpi != dpi)?;
         Some(self.plan(&[place::Screen { dpi, ..on }], false).client)
@@ -238,7 +239,7 @@ impl Handler {
         state(FIRST, |s| (s.size, s.dpi) = (place::Size::new(plan.client), plan.on.dpi));
         start.draw_first(FIRST, || plan.client);
         let later = plan.maximised && x11;
-        let mut look = window::looks(el, &start.title(), plan.client, plan.on.dpi, None).with_maximized(plan.maximised && !later).with_visible(!later);
+        let mut look = window::looks(el, &start.title(), plan.client, plan.on.scale(), None).with_maximized(plan.maximised && !later).with_visible(!later);
         if let Some((x, y)) = plan.at {
             look = look.with_position(PhysicalPosition::new(x, y));
         }
@@ -248,11 +249,11 @@ impl Handler {
             super::super::linux::maximised_at_once(&*made);
             made.set_visible(true);
         }
-        window::opened(FIRST, made, None);
-        if !x11 && FIRST.dpi() != plan.on.dpi {
+        window::opened(FIRST, made, Some(&plan.on), None);
+        if !x11 && (FIRST.dpi() != plan.on.dpi || state(FIRST, |s| s.scale.is_foretold()) == Some(true)) {
             self.planned = Some(plan.on);
             // (100% is what it has until it is told.)
-            if let Some(size) = Some(FIRST.dpi()).filter(|d| *d != 96).and_then(|d| self.told_scale(d)) {
+            if let Some(size) = Some(FIRST.dpi()).filter(|d| *d != 96 && *d != plan.on.dpi).and_then(|d| self.told_scale(d)) {
                 ask_size(FIRST, size);
                 state(FIRST, |s| s.size = place::Size::new(s.size.real));
             }
@@ -300,7 +301,7 @@ impl Handler {
                 at_once(win);
             }
             WindowEvent::SurfaceResized(size) => {
-                if !second(win) && state(win, |s| s.size.real != size.into()) == Some(true) {
+                if !second(win) && state(win, |s| s.size.real != s.scale.size(size.into())) == Some(true) {
                     self.planned = None;
                 }
                 resized(win, size);
@@ -311,6 +312,7 @@ impl Handler {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 let dpi = place::dpi_of(scale_factor);
+                state(win, |s| s.scale.told());
                 let size = if second(win) { None } else { self.told_scale(dpi) };
                 if win.dpi() != dpi || size.is_some() {
                     scaled(win, dpi, size);
@@ -341,7 +343,7 @@ impl Handler {
                 self.key(win, &event);
             }
             WindowEvent::PointerMoved { position, primary: true, .. } => {
-                let (x, y) = pixel(position);
+                let (x, y) = pixel(win, position);
                 state(win, |s| s.pointer = Some((x, y)));
                 if self.moved.is_some_and(|m| m.0 != win) {
                     self.tell_move();
@@ -349,13 +351,14 @@ impl Handler {
                 self.moved = Some((win, x, y));
             }
             WindowEvent::PointerEntered { position, primary: true, .. } => {
-                state(win, |s| s.pointer = Some(pixel(position)));
+                let at = pixel(win, position);
+                state(win, |s| s.pointer = Some(at));
                 self.hand(win).outside = false;
             }
             WindowEvent::PointerLeft { primary: true, .. } => self.left(win),
             WindowEvent::PointerButton { state: is, position, button, primary: true, .. } => {
                 if let Some(b) = button.mouse_button() {
-                    self.button(win, is == ElementState::Pressed, pixel(position), b);
+                    self.button(win, is == ElementState::Pressed, pixel(win, position), b);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => self.wheel(win, hands::turned(delta, win.dpi() as f64 / 96.0)),
@@ -538,11 +541,27 @@ impl Handler {
         }
     }
 
+    /// A window that opened on another screen than it was planned for, and wasn't told a scale, has
+    /// that screen's: `place::Scale::found`.
+    #[cfg(target_os = "linux")]
+    fn scale_late(&mut self) {
+        for win in wins() {
+            let Some((on, is)) = window::scale_late(win) else { continue };
+            let Some(dpi) = state(win, |s| s.scale.found(is, &on)).flatten() else { continue };
+            // (Planned again, unless it has been given another size since.)
+            let size = if second(win) { None } else { self.planned.take().map(|_| self.plan(&[on], false).client) };
+            scaled(win, dpi, size);
+        }
+    }
+
     /// All that waits, before the user's next word: the window's size, what other threads
     /// wait for, what was posted, the painting, the timers; then what to wait for.
     fn settle(&mut self, el: &dyn ActiveEventLoop) {
         #[cfg(target_os = "linux")]
-        self.look();
+        {
+            self.look();
+            self.scale_late();
+        }
         self.tell_move();
         let end = Instant::now() + TURN;
         let mut more = true;
@@ -652,8 +671,9 @@ fn tell(win: Win, event: Event) {
     };
 }
 
-fn pixel(p: PhysicalPosition<f64>) -> (i32, i32) {
-    (p.x.floor() as i32, p.y.floor() as i32)
+fn pixel(win: Win, p: PhysicalPosition<f64>) -> (i32, i32) {
+    let p = state(win, |s| s.scale).unwrap_or_default().pixels((p.x, p.y));
+    (p.0.floor() as i32, p.1.floor() as i32)
 }
 
 /// The pointer's shape where it is now. (While a button is held the viewer
@@ -692,7 +712,7 @@ fn redraw(win: Win) {
 /// came with this (`settled`). X11 tells of every size on the way while the window is
 /// pulled larger, and to draw for one takes longer than the hand to the next.
 pub(super) fn resized(win: Win, size: PhysicalSize<u32>) {
-    let real = (size.width as i32, size.height as i32);
+    let Some(real) = state(win, |s| s.scale.size(size.into())) else { return };
     if real.0 <= 0 || real.1 <= 0 {
         return;
     }
@@ -705,7 +725,8 @@ pub(super) fn resized(win: Win, size: PhysicalSize<u32>) {
 }
 
 /// Ask for another size; where it is there at once it is told of like any other.
-pub(super) fn ask_size(win: Win, (w, h): (i32, i32)) {
+pub(super) fn ask_size(win: Win, size: (i32, i32)) {
+    let (w, h) = state(win, |s| s.scale).unwrap_or_default().theirs(size);
     if let Some(size) = window(win).and_then(|x| x.request_surface_size(PhysicalSize::new(w, h).into())) {
         resized(win, size);
     }

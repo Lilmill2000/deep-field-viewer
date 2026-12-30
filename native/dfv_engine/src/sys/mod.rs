@@ -23,6 +23,15 @@ pub use self::windows::*;
 
 pub use dfv_core::no_memory;
 
+/// Whether the program is ending and this is the last of its threads. (Elsewhere the others go
+/// on until all is over.)
+pub(crate) fn is_ending() -> bool {
+    #[cfg(windows)]
+    return windows::is_ending();
+    #[cfg(unix)]
+    false
+}
+
 /// What this process can still have, in bytes: memory, and under `ulimit -v`
 /// addresses. None when the system doesn't say.
 pub fn left() -> Option<u64> {

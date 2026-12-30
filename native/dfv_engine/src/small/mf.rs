@@ -193,7 +193,7 @@ impl Session {
                 let maker = guard.as_ref().ok_or_else(|| wrong("is not installed"))?;
                 let mut p = null_mut();
                 check("ActivateObject", (maker.vtable().ActivateObject)(maker.as_raw(), &IMFTransform::IID, &mut p))?;
-                let t = Held::new(IMFTransform::from_raw(p), &self.seat);
+                let t = Held::new(IMFTransform::from_raw(there(p)?), &self.seat);
                 DECODERS.fetch_add(1, Ordering::Relaxed);
                 // Else the next call would give this very decoder again.
                 check("DetachObject", (maker.vtable().DetachObject)(maker.as_raw()))?;
@@ -202,7 +202,7 @@ impl Session {
             let v = t.vtable();
             let mut p = null_mut();
             check("GetAttributes", (v.GetAttributes)(t.as_raw(), &mut p))?;
-            let settings = IMFAttributes::from_raw(p);
+            let settings = IMFAttributes::from_raw(there(p)?);
             // (Without either setting the decoder works all the same, so a refusal is
             // not a failure.)
             if at_once {
@@ -213,7 +213,7 @@ impl Session {
             }
             let mut p = null_mut();
             check("MFCreateMediaType", (self.running.mf.media_type)(&mut p))?;
-            let ty = IMFMediaType::from_raw(p);
+            let ty = IMFMediaType::from_raw(there(p)?);
             let tv = &ty.vtable().base__;
             check("SetGUID", (tv.SetGUID)(ty.as_raw(), &MF_MT_MAJOR_TYPE, &MFMediaType_Video))?;
             check("SetGUID", (tv.SetGUID)(ty.as_raw(), &MF_MT_SUBTYPE, &MFVideoFormat_HEVC))?;
@@ -270,6 +270,12 @@ pub struct Decoder<'a> {
     next: i64,
 }
 
+/// What a call that went well gave. None: short of memory, Windows' decoder says that all is well
+/// and gives nothing (`GetOutputAvailableType`; the program ended there. P6-N3i).
+fn there(p: *mut c_void) -> Result<*mut c_void, Failed> {
+    if p.is_null() { Err(Failed::Memory) } else { Ok(p) }
+}
+
 impl Decoder<'_> {
     unsafe fn message(&self, m: MFT_MESSAGE_TYPE) -> Result<(), Failed> {
         check("ProcessMessage", self.session.seat.call(|| unsafe { (self.t.called().vtable().ProcessMessage)(self.t.called().as_raw(), m, 0) })?)
@@ -289,7 +295,7 @@ impl Decoder<'_> {
             for i in 0..32 {
                 let mut p = null_mut();
                 check("GetOutputAvailableType", (v.GetOutputAvailableType)(self.t.called().as_raw(), 0, i, &mut p))?;
-                let ty = IMFMediaType::from_raw(p);
+                let ty = IMFMediaType::from_raw(there(p)?);
                 let tv = &ty.vtable().base__;
                 let mut sub = GUID::zeroed();
                 check("GetGUID", (tv.GetGUID)(ty.as_raw(), &MF_MT_SUBTYPE, &mut sub))?;
@@ -323,10 +329,10 @@ impl Decoder<'_> {
             let bytes = u32::try_from(bytes).map_err(|_| wrong("cannot take a picture of 4 GB"))?;
             let mut p = null_mut();
             check("MFCreateMemoryBuffer", (mf.buffer)(bytes, &mut p))?;
-            let buffer = IMFMediaBuffer::from_raw(p);
+            let buffer = IMFMediaBuffer::from_raw(there(p)?);
             let mut p = null_mut();
             check("MFCreateSample", (mf.sample)(&mut p))?;
-            let sample = IMFSample::from_raw(p);
+            let sample = IMFSample::from_raw(there(p)?);
             check("AddBuffer", (sample.vtable().AddBuffer)(sample.as_raw(), buffer.as_raw()))?;
             Ok((sample, buffer))
         }

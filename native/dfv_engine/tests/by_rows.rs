@@ -12,7 +12,7 @@
 
 use std::hash::{Hash, Hasher};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
@@ -92,16 +92,23 @@ fn made(file: &Path, ram: u64, way: &str, cancel: &AtomicI32) -> Result<u64, Err
         let out = std::env::temp_dir().join(format!("dfv-by-rows-{}-.bmp", std::process::id()));
         let req = Request { threads: 8, ram: Some(ram), ..Request::new(formats::save("bmp").unwrap()) };
         let saved = export::save(&Arc::new(store), &req, &out, cancel);
-        // (Bit by bit: a limit on memory holds for the test as well.)
-        let left = std::fs::File::open(&out).map(|mut f| {
+        // (Bit by bit: a limit on memory holds for the test as well. That it can't be read
+        // back for want of it is no other than that it can't be saved.)
+        let left = std::fs::File::open(&out).and_then(|mut f| {
             let mut piece = [0; 4096];
-            while let Some(n) = f.read(&mut piece).ok().filter(|n| *n > 0) {
-                hash.write(&piece[..n]);
+            loop {
+                match f.read(&mut piece)? {
+                    0 => return Ok(()),
+                    n => hash.write(&piece[..n]),
+                }
             }
         });
         let _ = std::fs::remove_file(&out);
         match saved {
-            Ok(_) => left.unwrap(),
+            Ok(_) => match left {
+                Err(e) if dfv_engine::sys::no_memory(&e) => return Err(Error::from_errno(12)),
+                left => left.unwrap(),
+            },
             Err(e) => {
                 assert!(left.is_err(), "a file that was refused");
                 return Err(match e {
@@ -427,14 +434,16 @@ fn many(seconds: u64) {
         all.retain(|(name, _)| !name.ends_with(".heic"));
         println!("HEIC: the system's libheif doesn't bear a limit that falls while it decodes: skipped");
     }
-    let want: Vec<_> = all.iter().map(|(name, ram)| made(&by_rows::file(name), *ram, "load", &NEVER)).collect();
+    // (Looked for while there is memory: without it Windows can't tell whether a file is there.)
+    let files: Vec<PathBuf> = all.iter().map(|(name, _)| by_rows::file(name)).collect();
+    let want: Vec<_> = files.iter().zip(&all).map(|(file, (_, ram))| made(file, *ram, "load", &NEVER)).collect();
     let (stop, well, words) = (AtomicI32::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
     let job = job::Job::of_this_process();
     job::settle();
     let base = job::committed();
     std::thread::scope(|s| {
         for t in 0..3 {
-            let (all, want, stop, well, words) = (&all, &want, &stop, &well, &words);
+            let (all, files, want, stop, well, words) = (&all, &files, &want, &stop, &well, &words);
             s.spawn(move || {
                 for n in (t * 5..).take_while(|_| stop.load(Ordering::Acquire) == 0) {
                     let ((name, ram), want) = (all[n % all.len()], &want[n % all.len()]);
@@ -442,7 +451,7 @@ fn many(seconds: u64) {
                         continue;
                     }
                     let way = WAYS[n / all.len() % 2];
-                    match made(&by_rows::file(name), ram, way, &NEVER) {
+                    match made(&files[n % all.len()], ram, way, &NEVER) {
                         Ok(h) if way == "load" => assert_eq!(h, *want.as_ref().unwrap(), "{name}: another picture"),
                         Ok(_) => {}
                         Err(e) => {
@@ -483,6 +492,9 @@ fn too_big_says_how_much() {
 #[test]
 fn several_at_once() {
     let seconds = setting("DFV_BY_ROWS_LIMITS").map_or(3, |n| n * 5);
+    // (Not while another test makes the files anew: the child found one missing then, and made
+    // it itself under its limit. GitHub, 2026-12-29.)
+    all();
     println!("{}", run(&format!("many {seconds}")).unwrap());
 }
 
@@ -547,7 +559,7 @@ fn a_drive_that_goes_away_gives_words() {
                 println!("{name}: {NOBODY}: skipped");
                 break;
             }
-            let put = |folder: &str| -> std::path::PathBuf {
+            let put = |folder: &str| -> PathBuf {
                 let to = dir.join(folder).join(name);
                 std::fs::create_dir_all(to.parent().unwrap()).unwrap();
                 std::fs::copy(&file, &to).unwrap();

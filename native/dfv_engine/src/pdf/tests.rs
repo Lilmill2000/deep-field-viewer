@@ -15,9 +15,10 @@ use crate::store::Store;
 #[path = "../../tests/common/pages.rs"]
 mod pages;
 
-/// Written by the test that sets `ROOM`, which is every page's, and read by those whose pages must
-/// have all the memory they ask for.
-static ALONE: RwLock<()> = RwLock::new(());
+/// Written by the test that sets `ROOM`, which is every page's, and by those of `doc` that ask for
+/// the last document, of which there is one; read by those whose pages must have all the memory
+/// they ask for.
+pub(super) static ALONE: RwLock<()> = RwLock::new(());
 
 /// The width, the pixels and the warning of a page.
 type Page = (u32, Vec<u8>, Option<String>);

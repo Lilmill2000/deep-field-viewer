@@ -172,6 +172,17 @@ pub fn read_at(file: &File, buf: &mut [u8], at: u64) -> io::Result<usize> {
     }
 }
 
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn RtlDllShutdownInProgress() -> u8;
+}
+
+/// (`sys::is_ending`.)
+pub(super) fn is_ending() -> bool {
+    // SAFETY: a plain question, answered from a variable of ntdll's.
+    unsafe { RtlDllShutdownInProgress() != 0 }
+}
+
 // -- Before `main` (P6-H2) ----------------------------------------------------------
 //
 // The C++ libraries in the program make tables of theirs before Rust begins. With the
@@ -232,9 +243,66 @@ const FOR_STACKS: usize = 1 << 20;
 /// (std has it leave 5 for the report of a stack that is really full, and one).
 const PIECE: usize = 6 << 12;
 
-/// Where it is (0: there is none), and how much of it is left, from its beginning on.
-static STACKS: AtomicUsize = AtomicUsize::new(0);
-static LEFT: AtomicUsize = AtomicUsize::new(0);
+/// Memory held back that nothing lies in: whoever needs some has a piece of it taken back by
+/// the system, which then has that much to give.
+struct Pages {
+    size: usize,
+    piece: usize,
+    /// Where it is (0: there is none), and how much of it is left, from its beginning on.
+    at: AtomicUsize,
+    left: AtomicUsize,
+    /// How many threads are giving a piece back at this moment.
+    giving: AtomicUsize,
+}
+
+static STACKS: Pages = Pages::new(FOR_STACKS, PIECE);
+
+impl Pages {
+    const fn new(size: usize, piece: usize) -> Pages {
+        Pages { size, piece, at: AtomicUsize::new(0), left: AtomicUsize::new(0), giving: AtomicUsize::new(0) }
+    }
+
+    fn left(&self) -> usize {
+        self.left.load(Ordering::Acquire)
+    }
+
+    /// Its addresses, once.
+    fn begin(&self) -> bool {
+        let at = reserve(self.size);
+        if let Ok(at) = &at {
+            self.at.store(*at as usize, Ordering::Release);
+        }
+        at.is_ok()
+    }
+
+    /// Hold back again what was taken, if there is memory again. (Not while a piece is on its way back:
+    /// it would go after it had been counted as held again.)
+    fn refill(&self) {
+        let (at, left) = (self.at.load(Ordering::Acquire), self.left());
+        // SAFETY: our own addresses; memory that is there already stays as it is.
+        if at != 0 && left < self.size && self.giving.load(Ordering::Acquire) == 0 && unsafe { commit((at + left) as *mut u8, self.size - left) } {
+            // (Some was taken meanwhile: next time.)
+            let _ = self.left.compare_exchange(left, self.size, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
+
+    /// The system gets a piece back, as long as `keep` stays held: false when it wouldn't.
+    fn give(&self, keep: usize) -> bool {
+        self.giving.fetch_add(1, Ordering::AcqRel);
+        let given = self.give_one(keep);
+        self.giving.fetch_sub(1, Ordering::AcqRel);
+        given
+    }
+
+    fn give_one(&self, keep: usize) -> bool {
+        let Ok(left) = self.left.try_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(self.piece).filter(|l| *l >= keep)) else {
+            return false;
+        };
+        // SAFETY: our own addresses, and this piece of them is this call's alone.
+        unsafe { decommit((self.at.load(Ordering::Acquire) + left - self.piece) as *mut u8, self.piece) };
+        true
+    }
+}
 
 #[repr(C)]
 struct Raised {
@@ -270,19 +338,18 @@ pub fn guard() -> bool {
             unsafe { set_terminate(std::mem::transmute::<usize, extern "C" fn()>(before)) };
         }
         let _ = dfv_core::api::MEMORY_LEFT.set(memory);
-        if let Ok(at) = reserve(FOR_STACKS) {
-            STACKS.store(at as usize, Ordering::Release);
-            refill();
+        if STACKS.begin() {
+            STACKS.refill();
             // SAFETY: our own addresses.
-            if LEFT.load(Ordering::Acquire) == 0 && unsafe { commit(at, 2 * PIECE) } {
-                LEFT.store(2 * PIECE, Ordering::Release);
+            if STACKS.left() == 0 && unsafe { commit(STACKS.at.load(Ordering::Acquire) as *mut u8, 2 * PIECE) } {
+                STACKS.left.store(2 * PIECE, Ordering::Release);
             }
             on_exceptions();
             for_threads();
             crate::jpeg::turbo::ready();
         }
     });
-    LEFT.load(Ordering::Acquire) > 2 * PIECE
+    STACKS.left() > 2 * PIECE
 }
 
 /// From the first call on `on_raised` hears of every exception. (`views::map` calls it too.)
@@ -294,14 +361,10 @@ pub(super) fn on_exceptions() {
     });
 }
 
-/// Hold back again what the stacks have taken, if there is memory again.
+/// Hold back again what the stacks and the threads that began have taken, if there is memory again.
 pub(super) fn refill() {
-    let (at, left) = (STACKS.load(Ordering::Acquire), LEFT.load(Ordering::Acquire));
-    // SAFETY: our own addresses; memory that is there already stays as it is.
-    if at != 0 && left < FOR_STACKS && unsafe { commit((at + left) as *mut u8, FOR_STACKS - left) } {
-        // (Some was taken meanwhile: next time.)
-        let _ = LEFT.compare_exchange(left, FOR_STACKS, Ordering::AcqRel, Ordering::Relaxed);
-    }
+    STACKS.refill();
+    HEAPS.refill();
     hold();
 }
 
@@ -331,6 +394,14 @@ static BLOCKS: [AtomicPtr<u8>; FOR_THREADS] = [const { AtomicPtr::new(std::ptr::
 static OWN: AtomicU32 = AtomicU32::new(NONE);
 const NONE: u32 = u32::MAX;
 
+/// Windows has two kinds of heap. In the older one, which programs on x86-64 have, a block that
+/// is given back serves any smaller request. In the newer one ("segment heap", which Windows 11
+/// gives them on Arm, as we conclude from what failed there: `no_memory_many` prints which it is) small blocks come from pages of their own size alone, and where there is
+/// none of the size it wants new pages: all 16 blocks were given back, and the thread still
+/// waited (GitHub, 2026-12-29, 2 of 31 shortages; here with that heap, in 18 of 30). It needs
+/// memory that no heap has, some 100 KB for 60 threads. So some is held for that as well.
+static HEAPS: Pages = Pages::new(512 << 10, 16 << 10);
+
 type Begins = unsafe extern "system" fn(*mut u8, u32, *mut u8);
 
 /// Where Windows looks for whom to tell of a new thread.
@@ -355,6 +426,8 @@ unsafe extern "C" {
 fn for_threads() {
     // SAFETY: a static that nobody writes to. (Read, so that the linker keeps it.)
     unsafe { (&raw const TOLD).read_volatile() };
+    HEAPS.begin();
+    HEAPS.refill();
     hold();
     // SAFETY: a plain call.
     OWN.store(unsafe { FlsAlloc(std::ptr::null()) }, Ordering::Release);
@@ -378,7 +451,7 @@ fn hold() {
     }
 }
 
-/// A small request was refused: Windows' heap gets half of the blocks. On x86-64
+/// A small request was refused: Windows' heap gets half of what is held for it. On x86-64
 /// Rust's std asks it, not our allocator, for each of a thread's own values at its first use,
 /// and ends the program without ("Allocation failure"). None of what we ask for reaches the
 /// heap by then (`spare::keeps_away`).
@@ -390,6 +463,7 @@ pub(super) fn for_std() {
             unsafe { System.dealloc(block, BLOCK) };
         }
     }
+    while HEAPS.give(HEAPS.size / 2) {}
 }
 
 /// Make what this thread needs at its beginning: false when some of it can't be had.
@@ -404,11 +478,45 @@ fn begun() -> bool {
         if _set_errno(0) != 0 {
             return false;
         }
+        // (Room in the older kind of heap is a block of it; the newer one makes room for whatever
+        // is asked for next of memory that it doesn't have yet.)
+        if heap_kind() == "segment" {
+            let pages = promise(4 * HEAPS.piece);
+            return !pages.is_null() && { give_back(pages); true };
+        }
         let block = System.alloc(BLOCK);
         if !block.is_null() {
             System.dealloc(block, BLOCK);
         }
         !block.is_null()
+    }
+}
+
+/// How many threads found too little at their beginning, or for their stack, with all that is
+/// held given back.
+static WAITED: AtomicUsize = AtomicUsize::new(0);
+
+/// For the tests, which ask when there is nothing left (it takes no memory): how many threads had
+/// to wait so far, at their beginning (`begins`) or for their stack (`grow`).
+pub fn threads_that_waited() -> usize {
+    WAITED.load(Ordering::Acquire)
+}
+
+/// For the tests, as `threads_that_waited`: what is held now, as the number of blocks for threads
+/// that begin, and as bytes for Windows' heap and for stacks.
+pub fn held_for_threads() -> [usize; 3] {
+    let blocks = BLOCKS.iter().filter(|b| !b.load(Ordering::Acquire).is_null()).count();
+    [blocks, HEAPS.left(), STACKS.left()]
+}
+
+/// Which kind of heap Windows gave this process (by its mark: no call tells).
+pub fn heap_kind() -> &'static str {
+    use windows::Win32::System::Memory::GetProcessHeap;
+    // SAFETY: the heap's own first bytes, which are there as long as the process.
+    match unsafe { GetProcessHeap() }.map(|heap| unsafe { heap.0.cast::<u32>().add(4).read() }) {
+        Ok(0xDDEE_DDEE) => "segment",
+        Ok(0xFFEE_FFEE) => "plain",
+        _ => "?",
     }
 }
 
@@ -446,7 +554,13 @@ unsafe extern "system" fn begins(_: *mut u8, why: u32, _: *mut u8) {
             }
         }
     }
+    while HEAPS.give(0) {
+        if begun() {
+            return;
+        }
+    }
     // The work that is stopped gives its memory back.
+    WAITED.fetch_add(1, Ordering::AcqRel);
     super::spare::stop_all(1000);
     waits(begun);
 }
@@ -506,7 +620,7 @@ unsafe fn grow(raised: *const Raised) -> i32 {
     // SAFETY: this thread's stack, whose pages
     // below those in use are nobody's; a piece that no other thread got.
     unsafe {
-        if STACKS.load(Ordering::Acquire) == 0 {
+        if STACKS.at.load(Ordering::Acquire) == 0 {
             return PASS_ON; // (`guard` was never called.)
         }
         // Its addresses from the lowest on: those without memory yet, then those in use.
@@ -522,14 +636,14 @@ unsafe fn grow(raised: *const Raised) -> i32 {
         }
         super::spare::stop_all(1000);
         let below = (end as usize + free.RegionSize - PIECE) as *const _;
-        while let Ok(left) = LEFT.try_update(Ordering::AcqRel, Ordering::Acquire, |left| left.checked_sub(PIECE)) {
-            decommit((STACKS.load(Ordering::Acquire) + left - PIECE) as *mut u8, PIECE);
+        while STACKS.give(0) {
             // (Another may have been quicker: then the next piece.)
             if !VirtualAlloc(Some(below), PIECE, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD).is_null() {
                 return GO_ON;
             }
         }
         // The work that was stopped gives its memory back.
+        WAITED.fetch_add(1, Ordering::AcqRel);
         for _ in 0..2000 {
             std::thread::sleep(std::time::Duration::from_millis(1));
             if !VirtualAlloc(Some(below), PIECE, MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD).is_null() {
@@ -543,6 +657,41 @@ unsafe fn grow(raised: *const Raised) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_are_given_down_to_what_is_kept_and_held_again() {
+        static OF: Pages = Pages::new(64 << 10, 16 << 10);
+        assert!(!OF.give(0), "there are none yet");
+        assert!(OF.begin());
+        OF.refill();
+        while OF.give(OF.size / 2) {}
+        assert_eq!(OF.left(), 32 << 10);
+        assert!(OF.give(0) && OF.give(0) && !OF.give(0));
+        OF.refill();
+        assert_eq!(OF.left(), OF.size);
+        let end = (OF.at.load(Ordering::Acquire) + OF.size - 1) as *mut u8;
+        // SAFETY: our own, and there again.
+        unsafe { end.write_volatile(1) };
+        // By many at once: what is counted as held is there.
+        for _ in 0..500 {
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        for _ in 0..20 {
+                            OF.give(0);
+                            OF.refill();
+                        }
+                    });
+                }
+            });
+            OF.refill();
+            assert_eq!(OF.left(), OF.size);
+            for page in (0..OF.size).step_by(page()) {
+                // SAFETY: our own, in nobody's use.
+                unsafe { (OF.at.load(Ordering::Acquire) as *mut u8).add(page).write_volatile(1) };
+            }
+        }
+    }
 
     /// Every thread that begins or ends stands still meanwhile: it is over after 2 seconds, however
     /// long a `Sleep(1)` takes (it was over half a minute).

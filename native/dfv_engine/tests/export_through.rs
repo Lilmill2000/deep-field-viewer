@@ -18,6 +18,10 @@ use dfv_engine::export::{self, formats, jpeg, Refusal, Request, Road, Saved};
 use dfv_engine::{Budget, Store};
 use turbojpeg_sys as tj;
 
+#[cfg_attr(windows, path = "common/job.rs")]
+#[cfg_attr(not(windows), path = "common/job_linux.rs")]
+mod job;
+
 /// A little above the size from which this road is taken, and a little below.
 const W: usize = 8201;
 const H: usize = 6203;
@@ -70,6 +74,10 @@ enum Of {
     SkyAndCorner,
     /// Stripes as high as each other, plain and busy in turn.
     Bands,
+    /// Plain fields of strong colours with black edges, dots on half of them.
+    Comic,
+    /// Windows side by side, light and dark, with coloured bars and lines of text.
+    Screens,
 }
 
 fn picture(of: Of, h: usize) -> Vec<u8> {
@@ -113,6 +121,29 @@ fn picture(of: Of, h: usize) -> Vec<u8> {
                 Of::SkyAndCorner => [9 + noise, 8 + noise, 9 + (r / 9 % 9) as i32 - 4],
                 Of::Bands if y / 64 % 2 == 0 => [200, 210, 220],
                 Of::Bands => [soft(3, 5) + 2 * noise, soft(5, 2) + 2 * noise, soft(1, 7) + 2 * noise],
+                Of::Comic => {
+                    let (cx, cy) = (x / 430, y / 390);
+                    let of = [[250, 210, 20], [220, 30, 40], [20, 90, 200], [255, 255, 255], [40, 170, 80], [245, 150, 170], [20, 20, 30]][(cx * 5 + cy * 3 + cx * cy) % 7];
+                    let round = (x % 430).abs_diff(215).pow(2) + (y % 390).abs_diff(195).pow(2);
+                    if x % 430 < 7 || y % 390 < 7 || (150 * 150..157 * 157).contains(&round) {
+                        [0; 3]
+                    } else if (cx + cy) % 2 == 0 && (x % 12).abs_diff(6).pow(2) + (y % 12).abs_diff(6).pow(2) < 11 {
+                        of.map(|v| v * 6 / 10)
+                    } else {
+                        of
+                    }
+                }
+                Of::Screens => {
+                    let (wx, wy, dark) = (x % 2050, y % 1550, (x / 2050 + y / 1550) % 3 == 1);
+                    let (paper, ink) = if dark { ([30; 3], [212; 3]) } else { ([250, 250, 252], [20; 3]) };
+                    let text = (380..1700).contains(&wx) && (100..1400).contains(&wy) && wy % 36 < 20 && (wx / 3 + (wy % 36) / 4 * 5 + (wx / 90) * 3) % 5 < 2;
+                    match () {
+                        _ if wx < 40 || wy < 40 => [32, 34, 38],
+                        _ if wy < 90 => if dark { [50, 50, 52] } else { [0, 103, 192] },
+                        _ if wx < 330 && wy % 80 < 60 => if dark { [45, 48, 55] } else { [225, 232, 240] },
+                        _ => if text { ink } else { paper },
+                    }
+                }
                 Of::Noise => [(r & 255) as i32, (r >> 8 & 255) as i32, (r >> 16 & 255) as i32],
             };
             for (p, v) in p.iter_mut().zip(rgb) {
@@ -234,6 +265,20 @@ fn as_small_where_plain_and_busy_lie_side_by_side() {
     assert!(parts >= 8, "only {parts} of 20 went the new road: it is of little use");
 }
 
+/// Strong colours and hard edges, of which much is cut off at black and white: how much, the pieces
+/// don't know (up to 2.3 % larger, until what is counted while it is coded had the last word).
+#[test]
+fn as_small_in_strong_colours() {
+    let folder = Folder::new();
+    for of in [Of::Comic, Of::Screens] {
+        let px = picture(of, H);
+        let file = others_jpeg(&px, tj::TJSAMP_TJSAMP_444, 90, 0, false);
+        for (quality, sampling) in [(80, (1, 1)), (95, (2, 2)), (95, (2, 1)), (95, (1, 1))] {
+            both_at(quality, &folder, &format!("{of:?}, {sampling:?}"), &file, sampling);
+        }
+    }
+}
+
 /// The same on any number of threads where the pieces tell too little, however early they say so.
 #[test]
 fn what_is_kept_is_written_as_ever_on_any_threads() {
@@ -273,6 +318,83 @@ fn a_second_picture_behind_the_first_changes_nothing() {
     let both = saved(&from, &to, true, 4, (2, 2));
     assert_eq!(alone.0, both.0);
     assert!(both.1.len().abs_diff(alone.1.len()) < 1000, "{} bytes, alone {}", both.1.len(), alone.1.len());
+}
+
+/// The same where the header says nothing of the second: then the pieces are of both, and by what lies behind
+/// them the file was up to 2.8 times as large.
+#[test]
+fn a_second_picture_that_nothing_tells_of_doesnt_make_it_larger() {
+    let folder = Folder::new();
+    for (one, was, behind) in [(Of::Product, 20, Of::Photo), (Of::Night, 20, Of::Text), (Of::Photo, 75, Of::Text)] {
+        let mut two = others_jpeg(&picture(one, H), tj::TJSAMP_TJSAMP_420, was, 0, false);
+        two.extend(others_jpeg(&picture(behind, H), tj::TJSAMP_TJSAMP_420, 95, 0, false));
+        let (road, _) = both_at(90, &folder, &format!("{one:?} before {behind:?}"), &two, (2, 2));
+        // (Of the others the pieces themselves tell too little.)
+        assert!(one != Of::Night || road == Road::Parts, "the pieces are believed no more: another pair is needed here");
+    }
+}
+
+/// What is counted at the end says that the pieces' tables are wrong, and the picture is coded once more with
+/// the old road's: on any threads, with little memory too, and a cancel leaves nothing.
+#[test]
+fn tables_that_prove_wrong_are_made_anew() {
+    let folder = Folder::new();
+    let (from, to) = (folder.at("from.jpg"), folder.at("to.jpg"));
+    fs::write(&from, others_jpeg(&picture(Of::Comic, H), tj::TJSAMP_TJSAMP_444, 90, 0, false)).unwrap();
+    let (_, old) = saved_at(95, &from, &to, false, 8, (1, 1));
+    for (ram, threads) in [(64 << 30, 1), (64 << 30, 2), (64 << 30, 5), (64 << 30, 16), (90 << 20, 2), (90 << 20, 8)] {
+        let save = |cancel: &AtomicI32| {
+            let store = Arc::new(Store::open_to_save(&from, Budget { ram, workers: 8 }, Default::default()).unwrap());
+            let req = Request { threads, subsampling: (1, 1), quality: Some(95), ..Request::new(formats::save("jpeg").unwrap()) };
+            export::save(&store, &req, &to, cancel)
+        };
+        let begun = std::time::Instant::now();
+        let done = save(&AtomicI32::new(0)).unwrap();
+        let took = begun.elapsed();
+        assert_eq!(done.phases.road, Road::Parts, "{threads} threads");
+        assert!(fs::read(&to).unwrap() == old, "{threads} threads: other bytes than ever");
+        fs::remove_file(&to).unwrap();
+        for tenth in [3, 5, 6, 7, 8, 9] {
+            let cancel = AtomicI32::new(0);
+            let stopped = std::thread::scope(|s| {
+                s.spawn(|| {
+                    std::thread::sleep(took * tenth / 10);
+                    cancel.store(1, Ordering::Release);
+                });
+                save(&cancel)
+            });
+            // (It may have been faster this time.)
+            assert!(matches!(stopped, Err(Refusal::Cancelled)) || fs::read(&to).unwrap() == old, "{threads} threads: {stopped:?}");
+            let _ = fs::remove_file(&to);
+            assert_eq!(folder.names(), ["from.jpg"]);
+        }
+    }
+}
+
+/// Many threads keep what they find while the pieces are asked. Where there is no memory for that, two
+/// ask first and keep nothing. (They once gave up, and the old road, which needs more, failed.)
+#[test]
+fn many_threads_with_little_memory_do_as_two_do() {
+    const CHILD: &str = "DFV_THROUGH_LITTLE";
+    if let Some(from) = std::env::var_os(CHILD) {
+        let from = PathBuf::from(from);
+        let job = job::Job::of_this_process();
+        job.set(Some(job::committed() + (70 << 20)));
+        let done = save(&from, &from.with_file_name("to.jpg"), true, 8, (2, 2), &AtomicI32::new(0));
+        job.set(None);
+        assert_eq!(done.unwrap().phases.road, Road::Parts);
+        return;
+    }
+    let folder = Folder::new();
+    let (from, to) = (folder.at("from.jpg"), folder.at("to.jpg"));
+    fs::write(&from, others_jpeg(&picture(Of::Photo, H), tj::TJSAMP_TJSAMP_420, 92, 0, false)).unwrap();
+    let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+    run.args(["--exact", "many_threads_with_little_memory_do_as_two_do", "--nocapture"]).env(CHILD, &from);
+    let Some(out) = job::limited(job::felt(&mut run), "a big JPEG saved with 70 MB") else { return };
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let new = fs::read(&to).unwrap();
+    fs::remove_file(&to).unwrap();
+    assert!(new == saved(&from, &to, true, 2, (2, 2)).1);
 }
 
 #[test]

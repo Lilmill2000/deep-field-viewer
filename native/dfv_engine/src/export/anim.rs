@@ -85,7 +85,7 @@ pub fn moving(store: &Store, key: &str, out: &Path, budget: Budget) -> Result<Op
         return Ok(None);
     }
     // (Windows lets nobody write over a file that is mapped.)
-    if target::same_file(out, &h.file) {
+    if target::same_file(out, &h.file).map_err(Refusal::Words)? {
         if h.apart.is_some() {
             return Err(Refusal::Words(Error::value(super::NOT_THE_STILL)));
         }
@@ -137,7 +137,7 @@ fn frames(store: &Store, frames: &mut dyn Frames, ask: pages::Ask, out: &Path, c
         see_through: AtomicBool::new(false),
         half: AtomicBool::new(false),
         frames: info.frames,
-        cut_short: !target::same_file(out, &h.file),
+        cut_short: !target::same_file(out, &h.file).map_err(Refusal::Words)?,
         broken: AtomicBool::new(false),
     };
     let mut write = |film: &mut Film| {

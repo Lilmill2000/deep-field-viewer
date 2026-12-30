@@ -11,6 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use dfv_engine::messages::NO_MEMORY_SAVE;
 use dfv_engine::paths::long_path;
 use dfv_engine::Error;
 
@@ -47,27 +48,26 @@ mod sys {
         path.as_os_str().encode_wide().chain(Some(0)).collect()
     }
 
-    pub fn file_id(path: &Path) -> Option<FileId> {
+    pub fn file_id(path: &Path) -> io::Result<Option<FileId>> {
         let fh = std::fs::OpenOptions::new()
             .access_mode(0)
             .share_mode(7)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(long_path(path))
-            .ok()?;
+            .open(long_path(path))?;
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: an open handle and a structure to write into.
-        unsafe { GetFileInformationByHandle(HANDLE(fh.as_raw_handle()), &mut info) }.ok()?;
-        match (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64 {
+        unsafe { GetFileInformationByHandle(HANDLE(fh.as_raw_handle()), &mut info) }.map_err(|_| io::Error::last_os_error())?;
+        Ok(match (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64 {
             // No number, or (ReFS) one that is too long for this.
             0 | u64::MAX => {
                 let mut info = FILE_ID_INFO::default();
                 let size = size_of::<FILE_ID_INFO>() as u32;
                 // SAFETY: as above.
-                unsafe { GetFileInformationByHandleEx(HANDLE(fh.as_raw_handle()), FileIdInfo, (&raw mut info).cast(), size) }.ok()?;
+                unsafe { GetFileInformationByHandleEx(HANDLE(fh.as_raw_handle()), FileIdInfo, (&raw mut info).cast(), size) }.map_err(|_| io::Error::last_os_error())?;
                 Some((info.VolumeSerialNumber, u128::from_le_bytes(info.FileId.Identifier))).filter(|id| id.1 != 0)
             }
             index => Some((info.dwVolumeSerialNumber.into(), index.into())),
-        }
+        })
     }
 
     /// The name itself where `path` may be the short one that Windows gives a
@@ -108,8 +108,8 @@ mod sys {
 
     use super::FileId;
 
-    pub fn file_id(path: &Path) -> Option<FileId> {
-        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino().into()))
+    pub fn file_id(path: &Path) -> io::Result<Option<FileId>> {
+        std::fs::metadata(path).map(|m| Some((m.dev(), m.ino().into())))
     }
 
     pub fn own_name(_path: &Path) -> Option<std::ffi::OsString> {
@@ -129,8 +129,21 @@ mod sys {
     }
 }
 
-/// (None: it isn't there, or its disk numbers no files.)
-pub use sys::{file_id, own_name};
+pub use sys::own_name;
+
+/// None: it isn't there, its disk numbers no files, or it can't be looked at.
+pub fn file_id(path: &Path) -> Option<FileId> {
+    sys::file_id(path).ok().flatten()
+}
+
+/// `file_id` for whoever goes on to replace the file. Err: there is no memory to look, and the file
+/// may be one that must stay.
+pub fn sure_id(path: &Path) -> Result<Option<FileId>, Error> {
+    match sys::file_id(path) {
+        Err(e) if dfv_engine::sys::no_memory(&e) => Err(Error::memory(NO_MEMORY_SAVE)),
+        id => Ok(id.ok().flatten()),
+    }
+}
 
 /// `path` with `.part` added to its name (`out + ".part"`).
 pub fn part_name(path: &Path) -> PathBuf {
@@ -142,7 +155,7 @@ pub fn part_name(path: &Path) -> PathBuf {
 /// `os.path.samefile`: both exist and are the same file (st_dev, st_ino).
 /// False when either can't be looked at.
 pub fn samefile(a: &Path, b: &Path) -> bool {
-    match (sys::file_id(a), sys::file_id(b)) {
+    match (file_id(a), file_id(b)) {
         (Some(x), Some(y)) => x == y,
         _ => false,
     }

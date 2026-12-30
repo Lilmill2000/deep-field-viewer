@@ -1595,7 +1595,7 @@ def scales_between(name):
             for _ in range(2):
                 with Viewer(place, picture("1.jpg"), size=None) as v:
                     s = v.shows("1.jpg")
-                    must(near(s["client"], left, 1), f"{what}: it was left at {left} and comes back {s['client']}")
+                    must(near(s["client"], left, 1), f"{what}: it was left at {left} and comes back {s['client']}, at {s['dpi']} DPI, its first frame by the {s['first_by']} ({s['first_miss']})")
                     v.close()
 
 

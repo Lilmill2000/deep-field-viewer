@@ -34,6 +34,14 @@ use dfv_engine::sniff::Kind;
 use dfv_engine::store::{Header, Store};
 use drawings::Chance;
 
+/// As `dfv_app` has it (main.rs): what is small and refused is answered from what is held
+/// back. (On Windows on Arm the C libraries take from the same heap as Rust, and empty it;
+/// GitHub, 2026-12-29: 288 and 600 bytes were refused, which ended the child. Linux and
+/// macOS: `job`.)
+#[cfg(windows)]
+#[global_allocator]
+static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
+
 const PLENTY: Budget = Budget { ram: 16 << 30, workers: 4 };
 const NONE: AtomicI32 = AtomicI32::new(0);
 
@@ -1180,13 +1188,15 @@ fn little_memory_child() {
     if std::env::var_os(CHILD).is_none() {
         return;
     }
+    dfv_engine::sys::guard();
     let job = job::Job::of_this_process();
     for name in ["text_embedded.pdf", "drawing.pdf", "scan_jpeg.pdf", "scan_jbig2.pdf"] {
-        let want = open(&made(name));
+        let file = made(name);
+        let want = open(&file);
         let mut counts = [0; 2];
         for mb in (0..40).rev().map(|i| i * i / 4 + 1) {
             job.set(Some(job::committed() + (mb << 20)));
-            let got = page_of(&made(name), 0);
+            let got = page_of(&file, 0);
             job.set(None);
             match got {
                 Ok((_, rgb, None)) => {
@@ -1202,7 +1212,7 @@ fn little_memory_child() {
         }
         println!("{name}: {} times whole, {} times refused", counts[0], counts[1]);
         assert!(counts[0] > 0, "{name}");
-        assert!(open(&made(name)).1 == want.1);
+        assert!(open(&file).1 == want.1);
     }
     println!("child ok");
 }

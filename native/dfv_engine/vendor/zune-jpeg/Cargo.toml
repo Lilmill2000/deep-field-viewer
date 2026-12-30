@@ -36,7 +36,8 @@
 #     of bytes, with SSE2, SSE4.1 (and `dfv_set_sse41` in src/dfv.rs, P6-R5x),
 #     AVX2 and NEON, for dfv_engine's own decoders; and
 #     src/dfv.rs (`dfv_progressive_layout`): the layout of a progressive frame
-#     (PHASE6_DESIGN 3, P6-N3a);
+#     (PHASE6_DESIGN 3, P6-N3a). NEON has a text of its own since P6-R5n; its tests
+#     and the others' take native/src/guarded.rs from outside this folder;
 #   - src/bitstream.rs: the scans of a progressive file, which only a damaged one
 #     still comes to, call the refill instead of each holding a copy of it (P6-N3a);
 #   - this manifest: the `log` feature is dropped (it would add the `log` crate

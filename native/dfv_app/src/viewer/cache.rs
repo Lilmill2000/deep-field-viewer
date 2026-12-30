@@ -708,7 +708,8 @@ impl Cache {
         let off = HandsOff(self);
         // (The files are looked at outside the lock, which the window's thread takes
         // too. Once the worker begins no other, both only get fewer.)
-        let is = |path: &Path| same_file(path, file);
+        // (Without memory to look it is let go of: it is read again then.)
+        let is = |path: &Path| same_file(path, file).unwrap_or(true);
         while !enough() {
             let (held, at) = {
                 let g = self.lock();

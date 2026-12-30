@@ -29,7 +29,7 @@ const SHARE: usize = 33;
 const MOST: usize = 3072;
 
 /// How much larger the file may be than with tables made from all of it, by what the pieces tell.
-/// (1 % is what it may be. Of 1,323 files 1,028 were let through, and the largest of these had 0.81 % more.)
+/// (1 % is what it may be. They can be wrong, in strong colours by up to 2.3 %: `through::WRONG` has the last word.)
 const LARGER: f64 = 0.007;
 
 /// What a table is made of: how often each symbol comes.
@@ -189,6 +189,12 @@ fn bits(counts: &Counts, others: &Counts) -> f64 {
     let of = others.iter().sum::<u64>() as f64;
     let some = counts.iter().zip(others).enumerate().filter(|(_, (&n, _))| n > 0);
     some.map(|(symbol, (&n, &other))| n as f64 * ((of / other as f64).log2() + (symbol & 15) as f64)).sum()
+}
+
+/// What all four kinds of symbols take with these tables.
+pub(super) fn size_of_all(counts: &[u64; 1024], tables: &[u8; 4 * 272]) -> f64 {
+    let (counts, tables) = (counts.as_chunks::<256>().0, tables.as_chunks::<272>().0);
+    counts.iter().zip(tables).map(|(counts, table)| size(counts, table)).sum()
 }
 
 /// The same with the codes of `table`, which has one for each of them.

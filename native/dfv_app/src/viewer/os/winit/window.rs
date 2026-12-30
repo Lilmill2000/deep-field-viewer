@@ -57,6 +57,10 @@ pub(super) struct State {
     /// Its size before full screen.
     before: Option<(i32, i32)>,
     pub(super) dpi: u32,
+    /// How winit counts its pixels.
+    pub(super) scale: place::Scale,
+    /// When to look whether that is right, if it is only foretold; and the time until then.
+    scale_by: Option<(Instant, Duration)>,
     title: String,
     pub(super) front: bool,
     pub(super) full: bool,
@@ -137,7 +141,7 @@ impl State {
     /// When something of its own is due next.
     pub(super) fn next(&self) -> Option<Instant> {
         let timers = self.timers.iter().map(|t| t.2);
-        timers.chain(self.size.by()).chain(self.shown_by.map(|t| t.0)).chain(self.unwanted()).chain(self.full_by).chain(self.look_by).min()
+        timers.chain(self.size.by()).chain(self.shown_by.map(|t| t.0)).chain(self.scale_by.map(|t| t.0)).chain(self.unwanted()).chain(self.full_by).chain(self.look_by).min()
     }
 }
 
@@ -267,23 +271,23 @@ fn measured(display: &dyn HasDisplayHandle, all: &[MonitorHandle]) -> Vec<place:
     #[cfg(not(target_os = "linux"))]
     let known = {
         let _ = display;
-        BTreeMap::<u64, ((i32, i32), Option<f64>)>::new()
+        BTreeMap::<u64, ((i32, i32), Option<f64>, Option<i32>)>::new()
     };
     let screen = |m: &MonitorHandle| {
-        let ((w, h), scale) = match known.get(&m.native_id()) {
+        let ((w, h), scale, certain) = match known.get(&m.native_id()) {
             Some(k) => *k,
-            None => (m.current_video_mode()?.size().into(), None),
+            None => (m.current_video_mode()?.size().into(), None, None),
         };
         let at = m.position().unwrap_or_default();
-        Some(place::Screen { area: Rect { x: at.x, y: at.y, w, h }, dpi: place::dpi_of(scale.unwrap_or(m.scale_factor())) })
+        Some(place::Screen { area: Rect { x: at.x, y: at.y, w, h }, dpi: place::dpi_of(scale.unwrap_or(m.scale_factor())), certain })
     };
     all.iter().filter_map(screen).collect()
 }
 
 /// What a window is made with; `owner`: a second one's. The strips are dark, and
 /// so is the title bar: said here, nobody has to be asked for the desktop's own.
-pub(super) fn looks(el: &dyn ActiveEventLoop, title: &str, client: (i32, i32), dpi: u32, owner: Option<&dyn Window>) -> WindowAttributes {
-    let (x11, scale) = (x11(el), dpi as f64 / 96.0);
+pub(super) fn looks(el: &dyn ActiveEventLoop, title: &str, client: (i32, i32), scale: f64, owner: Option<&dyn Window>) -> WindowAttributes {
+    let x11 = x11(el);
     let (w, h) = (client.0 as f64, client.1 as f64);
     let look = WindowAttributes::default().with_title(title).with_theme(Some(Theme::Dark));
     // (Wayland and macOS count in points until the window is on its screen.)
@@ -341,25 +345,44 @@ pub(super) fn show_again(win: Win) {
     state(win, |s| s.shown_by = s.shown_by.filter(|_| lost).map(|(_, t)| (Instant::now() + 2 * t, 2 * t)));
 }
 
-/// winit's window is there: `win` is it from now on.
-pub(super) fn opened(win: Win, window: Box<dyn Window>, other: Option<Other>) {
+/// winit's window is there: `win` is it from now on. `on`: the screen it was made for.
+pub(super) fn opened(win: Win, window: Box<dyn Window>, on: Option<&place::Screen>, other: Option<Other>) {
     let window: Arc<dyn Window> = window.into();
-    let size = window.surface_size();
-    let (dpi, waits) = (place::dpi_of(window.scale_factor()), wayland(&*window));
+    let waits = wayland(&*window);
+    let (scale, dpi) = place::Scale::new(window.scale_factor(), on.filter(|_| waits));
+    let size = scale.size(window.surface_size().into());
     let raw = window.rwh_06_display_handle().display_handle().map(|h| h.as_raw());
     let x11 = matches!(raw, Ok(RawDisplayHandle::Xlib(_) | RawDisplayHandle::Xcb(_)));
     state(win, |s| {
         s.id = Some(window.id());
-        if size.width > 0 && size.height > 0 {
-            s.size = place::Size::new((size.width as i32, size.height as i32));
+        if size.0 > 0 && size.1 > 0 {
+            s.size = place::Size::new(size);
         }
-        s.dpi = dpi;
+        (s.dpi, s.scale) = (dpi, scale);
+        s.scale_by = scale.is_foretold().then(|| (Instant::now() + FORETOLD, FORETOLD));
         s.waits = waits;
         // X11 says when it is on the screen (`Expose`).
         s.ready = !x11;
         s.shown_by = x11.then(|| (Instant::now() + AGAIN, AGAIN));
     });
     OPEN.with_borrow_mut(|all| all.push(Open { win, window, shown: None, other }));
+}
+
+/// How long a desktop may take to tell a window the scale that was foretold, until it is looked
+/// which screen the window is on.
+const FORETOLD: Duration = Duration::from_millis(100);
+
+/// The scale of `win` is only foretold still, and could have been told by now: the screen it is
+/// on, and winit's scale. (While it is on none it is asked again, more and more seldom.)
+#[cfg(target_os = "linux")]
+pub(super) fn scale_late(win: Win) -> Option<(place::Screen, f64)> {
+    let now = Instant::now();
+    let foretold = state(win, |s| s.scale_by.is_some_and(|t| now >= t.0).then(|| s.scale.is_foretold())).flatten()?;
+    let w = window(win)?;
+    let on = w.current_monitor().filter(|_| foretold);
+    state(win, |s| s.scale_by = s.scale_by.filter(|_| foretold && on.is_none()).map(|(_, t)| (now + 2 * t, 2 * t)));
+    let on = measured(w.rwh_06_display_handle(), &[on?]).first().copied()?;
+    Some((on, w.scale_factor()))
 }
 
 /// The memory it shows; or why there is none.
@@ -684,12 +707,12 @@ impl Win {
         };
         win.made(State::new(client, dpi, title));
         let made = with_loop(|el| {
-            el.create_window(looks(el, title, client, dpi, Some(&*owner)).with_resizable(over.is_none())).ok()
+            el.create_window(looks(el, title, client, dpi as f64 / 96.0, Some(&*owner)).with_resizable(over.is_none())).ok()
         });
         let there = made.flatten().map(|w| {
             #[cfg(target_os = "linux")]
             super::super::linux::belongs_to(&*w, &*owner);
-            opened(win, w, Some(Other { inside, buf: None, over }));
+            opened(win, w, None, Some(Other { inside, buf: None, over }));
             show_on(win).is_ok()
         });
         if there != Some(true) {

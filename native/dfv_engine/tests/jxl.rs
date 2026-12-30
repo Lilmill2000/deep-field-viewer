@@ -38,6 +38,14 @@ fn big() -> PathBuf {
     }
 }
 
+/// As `dfv_app` has it (main.rs): what is small and refused is answered from what is held
+/// back. (On Windows on Arm the C libraries take from the same heap as Rust, and empty it;
+/// GitHub, 2026-12-29: 288 and 600 bytes were refused, which ended the child. Linux and
+/// macOS: `job`.)
+#[cfg(windows)]
+#[global_allocator]
+static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
+
 const FIXTURES: [&str; 6] = [
     "jxl_lossy.jxl",
     "jxl_lossless_groups.jxl",
@@ -311,6 +319,7 @@ fn low_memory_child() {
         return;
     }
     const MB: u64 = 1 << 20;
+    dfv_engine::sys::guard();
     let job = job::Job::of_this_process();
     let mut memory = 0;
     for name in ["jxl_lossy_anim.jxl", "jxl_lossless_groups.jxl", "jxl_lossless_float.jxl", "photo"] {
@@ -318,10 +327,7 @@ fn low_memory_child() {
         let step = if name == "photo" { 4 * MB } else { MB / 2 };
         let want = load(&path, PLENTY).unwrap().1;
         let (start, held) = (job::committed(), job::held());
-        // (With nothing at all to spare the 4 KB that every file's first look
-        // reads into are not there, and Rust ends the process: so it is for
-        // every format, before libjxl is asked anything.)
-        let (mut spare, mut errors, mut good) = (MB / 4, 0, 0);
+        let (mut spare, mut errors, mut good) = (0, 0, 0);
         while good < 3 {
             assert!(spare < 900 * MB, "{name}: still an error with {} MB to spare", spare / MB);
             // (The file, the frame and the decode's own memory.)

@@ -46,10 +46,11 @@ fn a_turned_tiff_has_pythons_pixels() {
     let rgb = std::sync::Arc::into_inner(frame).unwrap().into_vec();
     let bytes = std::fs::read(&out).unwrap();
     let across = tiff_ppi(&bytes);
-    // Without AVX2, so also on Arm, the picture is made smaller in single-precision numbers and
-    // not in whole ones (`resize/int8.rs`): of the 6,220,800 values 21,498 are another, by 1, 2
-    // of them by 2, for the turn comes after it.
-    let crc = if dfv_core::api::cpu_level() >= 3 { crc } else { "507547030" };
+    // On an x64 processor without SSE4.1 the picture is made smaller in single-precision numbers
+    // and not in whole ones (`resize/int8.rs`): of the 6,220,800 values 21,498 are another, by 1,
+    // 2 of them by 2, for the turn comes after it.
+    let whole = dfv_core::api::cpu_level() >= 2 || cfg!(target_arch = "aarch64");
+    let crc = if whole { crc } else { "507547030" };
     assert_eq!((h.width.to_string(), h.height.to_string(), across.to_string(), crc32(&rgb).to_string()), (width.into(), height.into(), ppi.into(), crc.into()));
     drop(store);
     rig.has(&["turned.tif"]);

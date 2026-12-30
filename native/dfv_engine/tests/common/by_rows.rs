@@ -43,7 +43,9 @@ pub fn make() {
 /// The picture `name` of `ALL` or `MANY`.
 pub fn file(name: &str) -> PathBuf {
     let file = at(name);
-    if file.exists() {
+    // (Not `exists`: that says "no" as well where the system can't look for want of memory. A
+    // child under a limit then made the picture anew, and fell: Windows on Arm, 2026-12-29.)
+    if !matches!(file.try_exists(), Ok(false)) {
         return file;
     }
     let new = at(&format!("{}{name}", std::process::id()));

@@ -309,26 +309,38 @@ impl<'a> Names<'a> {
     /// Whether page `page` of picture `i` needn't be converted: a file is there, and stays.
     pub fn page_is_there(&self, i: usize, page: Page) -> bool {
         let to = self.page(i, page, 1);
-        self.if_exists == IfExists::Skip && is_there(&to) && self.taken(i, &to, true) == Taken::Leave
+        self.if_exists == IfExists::Skip && is_there(&to) && self.taken(i, &to, true).is_ok_and(|t| t == Taken::Leave)
     }
 
     /// What to do about the file that is at `to`, where picture `i` should go, or a page of it.
-    fn taken(&self, i: usize, to: &Path, page: bool) -> Taken {
-        let at = files::file_id(to);
+    /// Err: there is no memory to look whose it is. (One that couldn't be looked at was taken for
+    /// a stranger's and replaced, though it may be a picture still to be converted: P6-N3i.)
+    fn taken(&self, i: usize, to: &Path, page: bool) -> Result<Taken, Error> {
+        if self.if_exists == IfExists::Rename {
+            return Ok(Taken::Next);
+        }
+        let at = files::sure_id(to)?;
         let ours = || {
             let saved = at.and_then(|at| lock(&self.results).get(&at).cloned());
             saved.is_some_and(|paths| paths.iter().any(|p| files::file_id(p) == at))
         };
-        match self.if_exists {
+        Ok(match self.if_exists {
             IfExists::Rename => Taken::Next,
             _ if ours() => Taken::Next,
             IfExists::Skip => Taken::Leave,
             IfExists::Replace => {
-                let sources = self.sources.get_or_init(|| self.pictures.iter().filter_map(|p| files::file_id(&p.path)).collect());
+                let sources = match self.sources.get() {
+                    Some(sources) => sources,
+                    None => {
+                        let all: Result<_, Error> = self.pictures.iter().filter_map(|p| files::sure_id(&p.path).transpose()).collect();
+                        let all = all?;
+                        self.sources.get_or_init(|| all)
+                    }
+                };
                 let others = at.is_some_and(|at| sources.contains(&at) && (page || files::file_id(&self.pictures[i].path) != Some(at)));
                 if others { Taken::Next } else { Taken::Replace }
             }
-        }
+        })
     }
 
     /// Before picture `i` is converted: where it goes, or that it needn't be. An
@@ -341,7 +353,7 @@ impl<'a> Names<'a> {
             if self.if_exists == IfExists::Rename || !is_there(to) {
                 return Ok(place);
             }
-            match self.taken(i, to, false) {
+            match self.taken(i, to, false)? {
                 Taken::Next => self.renumber(i),
                 Taken::Leave => return Ok(Place::Taken(to.into())),
                 Taken::Replace => return target::check_there(to, None).map(|()| place),
@@ -368,7 +380,7 @@ impl<'a> Names<'a> {
             // (One at a time: the file looked at must still be that when it is replaced.)
             static ONE: Mutex<()> = Mutex::new(());
             let _one = lock(&ONE);
-            match self.taken(i, to, page.is_some()) {
+            match self.taken(i, to, page.is_some()).inspect_err(|_| _ = files::remove(part))? {
                 Taken::Next if page.is_some() => n += 1,
                 Taken::Next => self.renumber(i),
                 Taken::Leave => {

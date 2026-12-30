@@ -19,6 +19,14 @@ use dfv_engine::export::jxl::{self, Settings};
 use dfv_engine::export::Refusal;
 use dfv_engine::ErrorKind;
 
+/// As `dfv_app` has it (main.rs): what is small and refused is answered from what is held
+/// back. (On Windows on Arm the C libraries take from the same heap as Rust, and empty it;
+/// GitHub, 2026-12-29: 288 and 600 bytes were refused, which ended the child. Linux and
+/// macOS: `job`.)
+#[cfg(windows)]
+#[global_allocator]
+static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
+
 /// What libjxl may take: enough.
 const MOST: u64 = 64 << 30;
 
@@ -134,6 +142,7 @@ fn low_memory_child() {
         return;
     }
     const MB: u64 = 1 << 20;
+    dfv_engine::sys::guard();
     let d = folder("memory");
     let job = job::Job::of_this_process();
     let (w, h) = (3000, 2100);

@@ -278,13 +278,13 @@ jobs:
           name: speed-${{ matrix.os }}-${{ matrix.time }}
           path: speed-*.json
       # Everybody held to 2 cores and 2 GB. Once on each Linux machine is enough: it is about who still manages a picture there, and in how much memory.
-      # (It ends by itself after about 5 minutes, whatever row it has come to. A program that isn't there is a line "LEFT OUT", and a limit that can't be had is told.)
+      # (It ends by itself after about 8 minutes, whatever row it has come to. A program that isn't there is a line "LEFT OUT", and a limit that can't be had is told.)
       - name: The weak PC
         if: ${{ !cancelled() && runner.os == 'Linux' && matrix.time == 1 }}
-        timeout-minutes: 9
+        timeout-minutes: 13
         run: |
           chmod -R +x program
-          python bench/ci/weak.py --app program/dfv_app --bench program/engine_bench --name ${{ matrix.os }} --out weak-${{ matrix.os }}.json --size 4000x3000 --large 100,600 --rounds 1 --minutes 5
+          python bench/ci/weak.py --app program/dfv_app --bench program/engine_bench --name ${{ matrix.os }} --out weak-${{ matrix.os }}.json --size 4000x3000 --large 100,600 --rounds 3 --minutes 8
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() && runner.os == 'Linux' && matrix.time == 1 }}
         with:

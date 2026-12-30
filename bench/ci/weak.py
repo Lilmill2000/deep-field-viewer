@@ -81,14 +81,25 @@ def scope():
 def inside(facts, limit, *command):
     """Within the limits: starts the program, and says how long it took and the most memory it had. (So nobody pays for systemd-run's start.)"""
     import resource
+    late = threading.Event()
+
+    def stop(p):
+        late.set()
+        p.kill()
     t = time.perf_counter()
     try:
-        code = subprocess.run(command, timeout=float(limit)).returncode
-    except subprocess.TimeoutExpired:
-        code = f"stopped after {limit} s"
+        with subprocess.Popen(command) as p:
+            clock = threading.Timer(float(limit), stop, [p])
+            clock.daemon = True
+            clock.start()
+            # (Not wait(timeout): on Linux that looks only every 50 ms, and so every time was a step of 50.)
+            code = p.wait()
+            ms = (time.perf_counter() - t) * 1000
+            clock.cancel()
+        code = f"stopped after {limit} s" if late.is_set() else code
     except OSError as e:
-        code = str(e)
-    ms, used = (time.perf_counter() - t) * 1000, resource.getrusage(resource.RUSAGE_CHILDREN)
+        ms, code = (time.perf_counter() - t) * 1000, str(e)
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
     with open(facts, "w") as f:
         json.dump(dict(ms=ms, code=code, peak=used.ru_maxrss * 1024, cpu=used.ru_utime + used.ru_stime), f)
 

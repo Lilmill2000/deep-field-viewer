@@ -571,6 +571,31 @@ fn wrong_plain(case: &Case, out: &Path, folder: &Path) -> Option<String> {
     }
 }
 
+/// Whether two encoders may write its file: on fewer than four processors Windows' own makes a JPEG
+/// XR, and the library does where that is refused (`export/extra/jxr.rs`).
+fn has_two_encoders(case: &Case) -> bool {
+    cfg!(windows) && dfv_core::api::usable_cpus() < 4 && case.save.as_ref().is_some_and(|r| r.fmt.key == "jxr" && !r.lossless)
+}
+
+/// What is wrong with a file of the other encoder's: it has to show what `want` does, but for
+/// what each of them loses.
+fn wrong_by_the_other(out: &Path, want: &[u8], folder: &Path) -> Option<String> {
+    let its = folder.with_extension("jxr");
+    std::fs::write(&its, want).unwrap();
+    let shown = |file: &Path| Store::open(file, Budget { ram: RAM, workers: 8 }).and_then(|s| s.load_frame()).map(|mut f| f.0.rows().to_vec());
+    let both = shown(out).and_then(|a| Ok((a, shown(&its)?)));
+    let _ = std::fs::remove_file(&its);
+    match both {
+        Ok((a, b)) => {
+            let apart: u64 = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b) as u64).sum();
+            let mean = apart as f64 / b.len().max(1) as f64;
+            println!("the other encoder's file: {mean:.3} levels apart in the mean");
+            (a.len() != b.len() || mean > 1.5).then(|| format!("{mean:.3} levels apart in the mean; {}", another(&a, &b)))
+        }
+        Err(e) => Some(format!("{e:?}")),
+    }
+}
+
 // -- A child: one refusal after the other -------------------------------------------
 
 /// The ways of refusing: one request of any size; that and all after it; one of
@@ -624,6 +649,12 @@ fn longest(undisturbed: Duration) -> Duration {
     Duration::from_secs(10).max(undisturbed * 6)
 }
 
+/// How many of the children that do the parts share a processor: with one for all four each has a
+/// quarter of it. (`many.heic` takes 43 s there without a refusal and with nothing beside it.)
+fn share() -> u32 {
+    PARTS.div_ceil(dfv_engine::budget::usable_cpus().unwrap_or(PARTS)) as u32
+}
+
 #[test]
 fn child() {
     let Ok(from) = std::env::var(CHILD) else { return };
@@ -661,7 +692,7 @@ fn child() {
         stands::from(Duration::from_secs(30));
         let want = run(case, &out);
         stands::over();
-        let mut plain: Option<Made> = None;
+        let (mut plain, mut other): (Option<Made>, Option<Made>) = (None, None);
         // (macOS always has one of its own, which `hevc_decoder` doesn't speak of.)
         if case.file.extension().is_some_and(|e| e == "heic") && want.is_err() && case.name.contains(" large ") && !cfg!(target_os = "macos") && !dfv_engine::small::hevc_decoder::ready() {
             println!("{}: nobody here decodes it: skipped", case.name);
@@ -716,6 +747,11 @@ fn child() {
                     Ok(px) if less(px, &want) && plain.is_none() => {
                         plain = Some(px.clone());
                         wrong_plain(case, &out, &folder)
+                    }
+                    Ok(px) if other.as_ref() == Some(px) => None,
+                    Ok(px) if done != want && has_two_encoders(case) && other.is_none() && want.is_ok() => {
+                        other = Some(px.clone());
+                        wrong_by_the_other(&out, &want.as_ref().unwrap().0, &folder)
                     }
                     Ok(px) if done != want => Some(another(&px.0, want.as_ref().map_or(&[], |w| &w.0))),
                     Ok(_) => None,
@@ -943,7 +979,7 @@ fn part(part: usize) -> (usize, Vec<String>) {
         let (mut at, mut ended, mut hung, mut running) = (None, false, false, String::new());
         // (`many.heic` has 110 megapixels in 9,000 tiles, and ImageIO on GitHub's Macs no decoder
         // of the machine's: on Intel it took over 60 s without a refusal, twice in run 51968295572.)
-        let silent = Duration::from_secs(if cfg!(target_os = "macos") { 300 } else { 60 });
+        let silent = Duration::from_secs(if cfg!(target_os = "macos") { 300 } else { 60 }) * share();
         loop {
             match lines.recv_timeout(silent) {
                 Ok(l) => {

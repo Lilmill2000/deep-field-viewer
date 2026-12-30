@@ -219,8 +219,10 @@ const OFTEN: Duration = Duration::from_millis(30);
 
 fn make(win: Win, job: Job, room: Option<Room>, shared: &Arc<Shared>) -> End {
     let Job { store, frame, mut req, out, ahead } = job;
-    if one_file(&out, &store.header().path) {
-        return End::Itself;
+    match one_file(&out, &store.header().path) {
+        Ok(true) => return End::Itself,
+        Ok(false) => {}
+        Err(e) => return End::Refused(Refusal::Words(e)),
     }
     if let Some(room) = room {
         let most = most(&req, (store.header().width, store.header().height));
@@ -265,13 +267,13 @@ fn make(win: Win, job: Job, room: Option<Room>, shared: &Arc<Shared>) -> End {
 }
 
 /// Whether both names are one file's, by whatever road (or two names of it: a hard
-/// link).
-fn one_file(a: &Path, b: &Path) -> bool {
+/// link). Err: there is no memory to look.
+fn one_file(a: &Path, b: &Path) -> Result<bool, Error> {
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     let like = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
     // (A server that doesn't number its files gives them all one number: they are to
     // be alike as well.)
-    real(a).is_some_and(|a| Some(a) == real(b)) || same_file(a, b) && like(a) == like(b)
+    Ok(real(a).is_some_and(|a| Some(a) == real(b)) || same_file(a, b)? && like(a).zip(like(b)).is_none_or(|(a, b)| a == b))
 }
 
 /// The bytes the file may take, a little generously: what is not lossy never

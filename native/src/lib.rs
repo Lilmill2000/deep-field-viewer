@@ -20,6 +20,8 @@
 mod affine;
 pub mod api;
 mod cpu;
+#[cfg(test)]
+mod guarded;
 mod half;
 mod jpeg;
 mod png;

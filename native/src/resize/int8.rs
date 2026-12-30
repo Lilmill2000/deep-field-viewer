@@ -1,5 +1,5 @@
 //! The kernels that ring (Lanczos3, Catmull-Rom, Mitchell), shrinking 8-bit
-//! pixels outside linear light, in whole numbers with AVX2 or SSE4.1: the
+//! pixels outside linear light, in whole numbers with AVX2, SSE4.1 or NEON: the
 //! common case of an export. Exact in the sense that matters (see the top of resize.rs):
 //! nothing is clipped between the passes.
 //!
@@ -18,7 +18,7 @@
 //! with the shrink faster than the float path's (which adds each source row
 //! into every output row it reaches): above an 8x shrink the float path is
 //! the faster, and it takes those. It also takes enlargements, linear light,
-//! the kernels that do not ring, every CPU without SSE4.1, and windows whose
+//! the kernels that do not ring, every x64 CPU without SSE4.1, and windows whose
 //! weights could leave the i16 range (none of the three kernels has any).
 //!
 //! Without AVX2 it is the same sums sixteen samples at a time instead of 32
@@ -27,13 +27,23 @@
 //! precision), 35 with it. At half the width all outputs have the same
 //! weights, and eight at a time are made of planes, one for each colour
 //! (`halved`: the same sums again).
+//!
+//! On Arm it is NEON, which every such CPU has, and again the same sums (P6-R5n):
+//! half to two thirds of the instructions of the float path, which was taken there
+//! before. So the pixels are those of x64 now, too.
 
 use super::{tiles, wide_tile, Job, Strided, Tile, Windows};
 use crate::cpu::Level;
 use crate::pool::{self, Hooks};
 use crate::NoMemory;
 use fast_image_resize::pixels::U8x3;
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
+
+#[cfg(target_arch = "aarch64")]
+mod neon;
+#[cfg(target_arch = "aarch64")]
+use neon::{along, halved};
 
 /// Most shrink (source pixels per output pixel, on either axis) taken here.
 pub(super) const MOST_SHRINK: f64 = 8.0;
@@ -101,7 +111,7 @@ impl IntWindows {
 pub(super) fn takes(job: &Job, ringing: bool, sx: f64, sy: f64) -> bool {
     ringing
         && !job.linear
-        && job.level != Level::Sse2 // (what tests take for the plain path)
+        && (job.level != Level::Sse2 || cfg!(target_arch = "aarch64")) // (what x64 without SSE4.1 is, and an Arm CPU called)
         && (1.0..=MOST_SHRINK).contains(&sx)
         && (1.0..=MOST_SHRINK).contains(&sy)
 }
@@ -145,7 +155,10 @@ unsafe fn tile<const WIDE: bool>(with: &Tiled, reach: (u32, u32), t: &Tile, line
         }
         // Down the columns: 32 or 16 samples at a time, then one at a time.
         let out = line.as_mut_ptr();
+        #[cfg(target_arch = "x86_64")]
         let mut x = if WIDE { columns_avx2(rows, pw, out, wide) } else { columns_sse2(rows, pw, out, wide) };
+        #[cfg(target_arch = "aarch64")]
+        let mut x = neon::columns(rows, pw, out, wide);
         while x < wide {
             let mut acc = 0i32;
             for (&(pa, pb), w) in rows.iter().zip(pw) {
@@ -162,11 +175,13 @@ unsafe fn tile<const WIDE: bool>(with: &Tiled, reach: (u32, u32), t: &Tile, line
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1")]
 unsafe fn tile_sse41(with: &Tiled, reach: (u32, u32), t: &Tile, line: &mut [i16], rows: &mut Vec<(*const u8, *const u8)>) {
     tile::<false>(with, reach, t, line, rows)
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn tile_avx2(with: &Tiled, reach: (u32, u32), t: &Tile, line: &mut [i16], rows: &mut Vec<(*const u8, *const u8)>) {
     tile::<true>(with, reach, t, line, rows)
@@ -175,6 +190,7 @@ unsafe fn tile_avx2(with: &Tiled, reach: (u32, u32), t: &Tile, line: &mut [i16],
 /// The sums down the columns of `rows`, pairs of source rows with the weights `pw`, for the
 /// first samples of `wide`: how many there are of them. Q14 x level becomes level x 64,
 /// rounded (the sums are in range: see `fits`).
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn columns_avx2(rows: &[(*const u8, *const u8)], pw: &[i32], out: *mut i16, wide: usize) -> usize {
@@ -203,6 +219,7 @@ unsafe fn columns_avx2(rows: &[(*const u8, *const u8)], pw: &[i32], out: *mut i1
 }
 
 /// `columns_avx2` with what every x64 CPU has.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn columns_sse2(rows: &[(*const u8, *const u8)], pw: &[i32], out: *mut i16, wide: usize) -> usize {
     let (zero, half) = (_mm_setzero_si128(), _mm_set1_epi32(128));
@@ -233,6 +250,7 @@ const PAST: usize = 32;
 /// Outputs `span` of row `y`, whole eights of `IntWindows::halves`, as `along` makes them: with
 /// each colour in a plane of its own, two neighbours are the two halves of a lane, and so are the
 /// next two those of the next lane, which is the next output's.
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1")]
 #[inline]
 unsafe fn halved<const WIDE: bool>(with: &Tiled, c0: u32, y: u32, line: &[i16], planes: &mut [i16], span: (u32, u32)) {
@@ -285,6 +303,7 @@ unsafe fn halved<const WIDE: bool>(with: &Tiled, c0: u32, y: u32, line: &[i16], 
 }
 
 /// Eight outputs of one colour: the sums of the windows from `p` on, each two samples further.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn eight_sse2(p: *const i16, pw: &[i32]) -> __m128i {
     let round = _mm_set1_epi32(1 << 19);
@@ -297,6 +316,7 @@ unsafe fn eight_sse2(p: *const i16, pw: &[i32]) -> __m128i {
     _mm_packs_epi32(_mm_srai_epi32(a, 20), _mm_srai_epi32(b, 20))
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn eight_avx2(p: *const i16, pw: &[i32]) -> __m128i {
@@ -311,6 +331,7 @@ unsafe fn eight_avx2(p: *const i16, pw: &[i32]) -> __m128i {
 /// Outputs `span` of the tile's row `y` from its sums in `line`, whose first is column `c0`'s: two
 /// pixels' worth of taps per multiply-add, four lanes a pixel (the fourth is not a colour),
 /// rounded and clipped once.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 unsafe fn along(with: &Tiled, c0: u32, y: u32, line: &[i16], span: (u32, u32)) {
     let d = with.dst.row_ptr(y);
@@ -362,6 +383,7 @@ pub(super) fn resize(src: Strided<U8x3>, dst: Strided<U8x3>, rows: (u32, u32), f
     struct Scratch(Vec<i16>, Vec<(*const u8, *const u8)>);
     let init = || Scratch(Vec::new(), Vec::new());
     let with = Tiled { src: &src, dst: &dst, across, down };
+    #[cfg(target_arch = "x86_64")]
     let avx2 = job.level == Level::Avx2 && std::is_x86_feature_detected!("avx2");
     pool::for_each(job.threads, tiles.len(), hooks, (0.0, 100.0), init, |sc, i| {
         let t = &tiles[i];
@@ -373,10 +395,15 @@ pub(super) fn resize(src: Strided<U8x3>, dst: Strided<U8x3>, rows: (u32, u32), f
         crate::grow(&mut sc.0, need).map_err(super::no_memory)?;
         sc.1.try_reserve(64).map_err(super::no_memory)?;
         let line = &mut sc.0[..need];
-        // SAFETY: AVX2 or SSE4.1 (`takes`) is there; the windows lie inside the source
+        // SAFETY: AVX2 or SSE4.1 (`takes`) is there, or NEON; the windows lie inside the source
         // (Windows::new keeps them there) and the tile inside the output.
+        #[cfg(target_arch = "x86_64")]
         unsafe {
             if avx2 { tile_avx2(&with, reach, t, line, &mut sc.1) } else { tile_sse41(&with, reach, t, line, &mut sc.1) }
+        };
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            tile::<false>(&with, reach, t, line, &mut sc.1)
         };
         Ok(())
     })

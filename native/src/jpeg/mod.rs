@@ -290,7 +290,7 @@ pub(crate) unsafe fn count_keeping(
     if !whole {
         *kept = Vec::new();
         counted.fill(0);
-        run(&strip, planes, &quant, &mut Counter { freq: &mut counted }, cpu::level()).map_err(no_memory)?;
+        run(&strip, planes, &quant, &mut Counter::new(&mut counted), cpu::level()).map_err(no_memory)?;
     }
     for (f, n) in freq.iter_mut().zip(counted.iter()) {
         *f = f.wrapping_add(*n);
@@ -522,7 +522,7 @@ pub unsafe extern "C" fn dfv_jpeg_count(
         if freq.is_null() || !(freq as usize).is_multiple_of(std::mem::align_of::<u64>()) {
             return Err(Fail::args("JPEG: the counters are NULL or not aligned for 64-bit numbers"));
         }
-        let mut counter = Counter { freq: &mut *(freq as *mut [u64; 1024]) };
+        let mut counter = Counter::new(&mut *(freq as *mut [u64; 1024]));
         run(&strip, &mut Planes::default(), &quant, &mut counter, cpu::level()).map_err(|_| pool::Stop::NoMemory)?;
         Ok(OK)
     })

@@ -814,7 +814,7 @@ fn whole_or_by_parts(store: &Arc<Store>, req: &Request, out: &Path, cancel: &Ato
         return saved;
     }
     // (A frame that is the file itself won't do when another takes its place.)
-    let over = store.on_disk() && target::same_file(out, &h.path);
+    let over = store.on_disk() && target::same_file(out, &h.path).map_err(Refusal::Words)?;
     // A JPEG's writer goes over the picture twice, first for its tables: from a scratch
     // file, where that takes less time than its rows do again, and if there is room.
     let twice = req.fmt.key == "jpeg" && req.out_size.is_none() && is_level(req.angle);
@@ -911,16 +911,16 @@ fn not_the_rest(file: &Path) -> &'static str {
 
 /// Whether saving as `out` would replace the very file that was opened, and that
 /// holds more pictures than the one saved. Not to be known when its drive goes away
-/// meanwhile: refused.
+/// meanwhile, or when there is no memory to look: refused.
 fn loses_pictures(h: &Header, req: &Request, out: &Path) -> Result<bool, Refusal> {
     use crate::small::{nsgif, webp};
-    if !matches!(h.kind, Kind::Pdf | Kind::Tiff | Kind::Png | Kind::Apng | Kind::JpegXl | Kind::Avif | Kind::Webp | Kind::Gif) || !target::same_file(out, &h.file) {
+    if !matches!(h.kind, Kind::Pdf | Kind::Tiff | Kind::Png | Kind::Apng | Kind::JpegXl | Kind::Avif | Kind::Webp | Kind::Gif) || !target::same_file(out, &h.file).map_err(Refusal::Words)? {
         return Ok(false);
     }
     let holds = |more: fn(&[u8]) -> bool| {
         let read = Reading::default().run(|| Mapped::open(&h.file, req.ram.unwrap_or_else(ram_for_an_open), "picture").map(|data| more(&data)));
         match read {
-            Err(e) if is_lost(&e) => Err(Refusal::Load(e)),
+            Err(e) if is_lost(&e) || e.kind == ErrorKind::Memory => Err(Refusal::Load(e)),
             read => Ok(read.unwrap_or(false)),
         }
     };

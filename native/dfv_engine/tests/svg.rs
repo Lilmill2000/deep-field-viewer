@@ -33,6 +33,14 @@ use dfv_engine::svg::{self, fonts};
 use drawings::{base64, gzip, Chance, Drawing, Pictures};
 use resvg::{tiny_skia, usvg};
 
+/// As `dfv_app` has it (main.rs): what is small and refused is answered from what is held
+/// back. (On Windows on Arm the C libraries take from the same heap as Rust, and empty it;
+/// GitHub, 2026-12-29: 288 and 600 bytes were refused, which ended the child. Linux and
+/// macOS: `job`.)
+#[cfg(windows)]
+#[global_allocator]
+static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
+
 const PLENTY: Budget = Budget { ram: 16 << 30, workers: 4 };
 
 /// The counter of fonts opened is the process's: tests with text wait here.
@@ -821,6 +829,7 @@ fn little_memory_child() {
         ("words", drawings::svg(400, 300, &words).into_bytes()),
     ]
     .map(|d| written(&dir, &d));
+    dfv_engine::sys::guard();
     let job = job::Job::of_this_process();
     let size = |i: usize| How { size: Some(if i == 0 { (2000, 2000) } else { (1600, 1200) }), ..How::default() };
     for (i, file) in files.iter().enumerate() {

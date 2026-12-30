@@ -369,8 +369,9 @@ fn refused_before() {
         std::thread::sleep(Duration::from_millis(2100));
         load().unwrap();
         let (mut well, mut words, mut longest) = (0, 0, Duration::ZERO);
-        // (From nothing but what a page has to have, until some are right.)
-        for more in (66u64..).step_by(6) {
+        // (From nothing but what a page has to have, until some are right. On one processor it needs
+        // less: by 6 MB at a time that were 5 to 7 refusals of the text, for 8 on many.)
+        for more in (66u64..).step_by(4) {
             job::settle();
             let base = job::committed();
             job.set(Some(base + (more << 20)));
@@ -429,7 +430,23 @@ unsafe extern "C" {
 /// their smallest blocks, while the process gets no more: what Windows itself asks for then,
 /// to open a file or to begin a thread, isn't there.
 #[cfg(windows)]
-struct Emptied([*mut *mut u8; 2]);
+struct Emptied([[*mut *mut u8; SIZES]; 2]);
+
+/// Of every size: the heap keeps small blocks apart by it. The largest first, then every 16
+/// bytes from 2 KB down, and 8.
+#[cfg(windows)]
+const SIZES: usize = 3 + 128 + 1;
+
+#[cfg(windows)]
+const fn size(i: usize) -> usize {
+    match i {
+        0 => 1 << 16,
+        1 => 1 << 13,
+        2 => 1 << 12,
+        _ if i < SIZES - 1 => (SIZES - 1 - i) * 16,
+        _ => 8,
+    }
+}
 
 #[cfg(windows)]
 impl Emptied {
@@ -440,13 +457,13 @@ impl Emptied {
             |size| unsafe { System.alloc(Layout::from_size_align_unchecked(size, 8)) },
             |size| unsafe { malloc(size) },
         ];
-        let mut last = [std::ptr::null_mut::<*mut u8>(); 2];
+        let mut last = [[std::ptr::null_mut::<*mut u8>(); SIZES]; 2];
         job.set(Some(job::committed()));
-        // (Of every size: the heap keeps small blocks apart by it.)
-        for size in [1 << 16, 1 << 13, 1 << 12].into_iter().chain((1..=128).rev().map(|n| n * 16)).chain([8]) {
+        for i in 0..SIZES {
             for (ask, last) in of.iter().zip(&mut last) {
+                let last = &mut last[i];
                 loop {
-                    let p: *mut *mut u8 = ask(size).cast();
+                    let p: *mut *mut u8 = ask(size(i)).cast();
                     if p.is_null() {
                         break;
                     }
@@ -458,23 +475,41 @@ impl Emptied {
         }
         Emptied(last)
     }
+
+    /// One block of each size from 2 KB down goes back to Windows' heap.
+    fn give_some(&mut self) {
+        self.0[0][3..].iter_mut().for_each(|last| _ = give(Self::BACK[0], last));
+    }
+
+    const BACK: [fn(*mut u8); 2] = {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        [
+            // SAFETY: `new`'s (Windows' heap doesn't ask for the size), and nobody's any more.
+            |p| unsafe { System.dealloc(p, Layout::new::<u64>()) },
+            |p| unsafe { free(p) },
+        ]
+    };
+}
+
+/// The last block of a list goes back: false when there is none.
+#[cfg(windows)]
+fn give(back: fn(*mut u8), last: &mut *mut *mut u8) -> bool {
+    if last.is_null() {
+        return false;
+    }
+    // SAFETY: what `Emptied::new` wrote there.
+    let next = unsafe { last.read() }.cast();
+    back(last.cast());
+    *last = next;
+    true
 }
 
 #[cfg(windows)]
 impl Drop for Emptied {
     fn drop(&mut self) {
-        use std::alloc::{GlobalAlloc, Layout, System};
-        let back: [fn(*mut u8); 2] = [
-            // SAFETY: `new`'s (Windows' heap doesn't ask for the size), and nobody's any more.
-            |p| unsafe { System.dealloc(p, Layout::new::<u64>()) },
-            |p| unsafe { free(p) },
-        ];
-        for (give, last) in back.iter().zip(&mut self.0) {
-            while !last.is_null() {
-                // SAFETY: what `new` wrote there.
-                let next = unsafe { last.read() }.cast();
-                give(last.cast());
-                *last = next;
+        for (back, lasts) in Self::BACK.iter().zip(&mut self.0) {
+            for last in lasts {
+                while give(*back, last) {}
             }
         }
     }
@@ -492,15 +527,20 @@ fn nothing_left() {
     let mut refused = 0;
     for file in &files {
         // (And what is held back for the heap, which it gets when small requests are refused.)
-        let mut emptied = vec![Emptied::new(&job)];
+        let mut emptied = Vec::with_capacity(2);
+        emptied.push(Emptied::new(&job));
         let small: Vec<Vec<u8>> = (0..16).map(|i| vec![i; 100]).collect();
         emptied.push(Emptied::new(&job));
         let system = std::fs::File::open(file).err().and_then(|e| e.raw_os_error());
         let (look, open) = (dfv_engine::first_look::first_look(file).map(drop), Store::open(file, BUDGET).map(drop));
+        // (Nor is the folder of a save "not there": P6-N3i.)
+        let save = dfv_engine::export::target::check_target(&file.with_extension("new"), None);
+        // (And a file is itself, or that can't be told: "no" let one page take the place of all.)
+        let same = dfv_engine::export::target::same_file(file, file).map(|same| assert!(same, "{}: another file than itself", file.display()));
         job.set(None);
         drop((emptied, small));
         refused += usize::from(system.is_some());
-        for got in [look, open] {
+        for got in [look, open, save, same] {
             assert!(got.as_ref().map_or_else(|e| e.kind == ErrorKind::Memory, |()| true), "{}: {got:?}, and Windows' error {system:?}", file.display());
         }
     }
@@ -515,10 +555,17 @@ fn nothing_left() {
 /// thread it began itself, as dav1d's and libaom's are (P6-N3g). They are held up by the lock
 /// that each thread has to have first. Every other one here is the C library's.
 ///
-/// Returns how many Windows had told the program of before there was memory again, and how many
-/// of those had not come past `sys/windows.rs`, where they are given what they need.
+/// Windows itself has a thread wait where it finds nothing for what it does before it tells the
+/// program of it (`NtDelayExecution` in `LdrInitializeThunk`): no code of ours runs on it, and on
+/// a slow PC that was so in most shortages. So it gets a few small blocks back at a time until it
+/// has told of one. That one then has to come past `sys/windows.rs`, where it is given what
+/// it needs, without having waited there for others to give memory back: by the count of
+/// those that did, and not by a time.
+///
+/// Returns how many had been told of before there was memory again, how many of all had to wait,
+/// and what was held then.
 #[cfg(windows)]
-fn begun_with_nothing(threads: usize) -> (usize, usize) {
+fn begun_with_nothing(threads: usize) -> (usize, usize, [usize; 3]) {
     unsafe extern "C" {
         fn _beginthreadex(security: usize, stack: u32, run: extern "system" fn(*const AtomicUsize) -> u32, of: *const AtomicUsize, flags: u32, id: usize) -> usize;
     }
@@ -559,24 +606,32 @@ fn begun_with_nothing(threads: usize) -> (usize, usize) {
                 begun.fetch_add(1, Ordering::Release);
             });
         }
-        let emptied = Emptied::new(&job);
+        let mut emptied = Emptied::new(&job);
         // (While the lock is held none is told of, and none is between the two.)
         let told = of(&TOLD);
         // SAFETY: the lock taken above, by this thread.
         unsafe { LdrUnlockLoaderLock(0, cookie) };
-        // (In some shortages Windows itself has some of them wait before it tells of them, though
-        // what is held back is there: no code of ours runs on them yet.)
-        let since = Instant::now();
-        while begun.load(Ordering::Acquire) < threads && since.elapsed() < Duration::from_millis(300) {
+        // (Nothing here asks for memory: that would have some given to the heap, `for_std`.)
+        let waited = dfv_engine::sys::threads_that_waited();
+        let (since, mut enough) = (Instant::now(), None);
+        loop {
             std::thread::sleep(Duration::from_millis(1));
+            let (past, all) = (of(&PAST), of(&TOLD));
+            if dfv_engine::sys::threads_that_waited() > waited || of(&begun) == threads {
+                break;
+            }
+            if all == told {
+                // (Not at once: it looks again only from time to time.)
+                if enough.is_none_or(|at: Instant| at.elapsed() > Duration::from_millis(20)) {
+                    emptied.give_some();
+                    enough = Some(Instant::now());
+                }
+            } else if past == all && since.elapsed() > Duration::from_millis(300) {
+                break;
+            }
+            assert!(since.elapsed() < Duration::from_secs(60), "{} told of, {} past, {} begun after a minute; {:?}", all - told, past - told, of(&begun), dfv_engine::sys::held_for_threads());
         }
-        // (One that is told of just now has a moment to come past.)
-        let mut held_up = 1;
-        while held_up > 0 && since.elapsed() < Duration::from_millis(600) {
-            let now = of(&TOLD);
-            std::thread::sleep(Duration::from_millis(5));
-            held_up = now.saturating_sub(of(&PAST));
-        }
+        let (waits, held) = (dfv_engine::sys::threads_that_waited() - waited, dfv_engine::sys::held_for_threads());
         let first = of(&begun);
         let told = of(&TOLD) - told;
         job.set(None);
@@ -585,8 +640,14 @@ fn begun_with_nothing(threads: usize) -> (usize, usize) {
             std::thread::sleep(Duration::from_millis(1));
         }
         println!("child ok: {first} of {threads} threads had begun before there was memory again");
-        (told, held_up)
+        (told, waits, held)
     });
+    // (A scope ends with what its threads do, and what they have of their own goes after that:
+    // on a busy PC some of it was still there. A minute: it never went.)
+    let ended = Instant::now();
+    while DROPPED.load(Ordering::Acquire) - dropped < threads.div_ceil(2) && ended.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     assert_eq!(DROPPED.load(Ordering::Acquire) - dropped, threads.div_ceil(2));
     first
 }
@@ -622,16 +683,24 @@ fn begun_again_and_again(threads: usize, times: usize) {
     // SAFETY: `on_raised` stays for good.
     unsafe { AddVectoredExceptionHandler(1, on_raised) };
     let want = load("jpeg_420.jpg").unwrap();
-    let seen: Vec<(usize, usize)> = (0..times)
+    let seen: Vec<(usize, usize, [usize; 3])> = (0..times)
         .map(|_| {
             let seen = begun_with_nothing(threads);
             assert_eq!(wrong("jpeg_420.jpg", &load("jpeg_420.jpg"), &want), None);
             seen
         })
         .collect();
-    assert!(seen.iter().all(|s| s.1 == 0), "threads told of and held up while there was nothing, in each shortage: {seen:?}");
-    let tried = seen.iter().filter(|s| s.0 > 0).count();
-    assert!(times == 1 || tried >= 20, "threads began in {tried} of the shortages only: {seen:?}");
+    // (Left: what else there is to know where this fails on a PC that isn't here.)
+    let held = |i: usize| {
+        let (kind, now) = (dfv_engine::sys::heap_kind(), dfv_engine::sys::held_for_threads());
+        format!("a {kind} heap; blocks for threads, bytes for the heap and for stacks held then {:?}, now {now:?}; {} KB of commit used", seen[i].2, job::committed() >> 10)
+    };
+    let counts: Vec<_> = seen.iter().map(|s| (s.0, s.1)).collect();
+    if let Some(i) = seen.iter().position(|s| s.1 > 0) {
+        panic!("threads told of and, of all, those that had to wait at their beginning, in each shortage: {counts:?}; in number {i}: {}", held(i));
+    }
+    println!("child ok: {counts:?}; {}", held(0));
+    assert!(seen.iter().all(|s| s.0 > 0), "shortages in which no thread began: {counts:?}");
 }
 
 /// Windows' own heap, refused memory for a list of its own, reads at address 0x24 and ends the program

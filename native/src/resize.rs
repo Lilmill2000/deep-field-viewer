@@ -738,7 +738,7 @@ pub(crate) struct Ready {
     /// Source pixels per output pixel along a row, and how far the kernel reaches.
     sx: f64,
     support: f64,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     whole: Option<(int8::IntWindows, int8::IntWindows)>,
 }
 
@@ -748,22 +748,22 @@ impl Ready {
         let across = Windows::new(kernel, sw, crop.x, sx, dw)?;
         let down = Windows::new(kernel, sh, crop.y, sy, dh)?;
         // The common case of an export, a shrink of up to 8x outside linear
-        // light with SSE4.1, in whole numbers: also unclipped between the
+        // light with SSE4.1 or on Arm, in whole numbers: also unclipped between the
         // passes, and faster (see resize/int8.rs).
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let whole = if int8::takes(job, kernel.direct.is_none(), sx, sy) {
             Some((int8::IntWindows::new(&across)?, int8::IntWindows::new(&down)?)).filter(|(a, d)| int8::fits(a, d))
         } else {
             None
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let _ = job;
         Ok(Ready {
             across,
             down,
             sx,
             support: kernel.support,
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             whole,
         })
     }
@@ -781,7 +781,7 @@ impl Ready {
     /// The output's rows `rows`. (`job` as it was in `new`.)
     pub(crate) fn rows(&self, src: Strided<U8x3>, dst: Strided<U8x3>, rows: (u32, u32), job: &Job, hooks: &Hooks) -> Result<(), pool::Stop> {
         let (across, down, sx) = (&self.across, &self.down, self.sx);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         if let Some((a, d)) = &self.whole {
             return int8::resize(src, dst, rows, across, a, d, sx, self.support, job, hooks);
         }
@@ -995,7 +995,7 @@ pub(crate) fn checked(
     Ok(OK)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod int8;
 
 #[cfg(test)]

@@ -598,7 +598,7 @@ def join(files):
 
 def stages(a, work):
     """Where DFV's time goes, in medians of 5 (JPEG, HEIC and WebP; a conversion to JPEG from its start to its exit, and
-    its clock from the program's start on); and on a Mac where macOS' goes with a HEIC, for a few ways of asking it."""
+    its clock from the program's start on), and a JPEG's stages each alone; and on a Mac where macOS' goes with a HEIC, for a few ways of asking it."""
     found, jpeg = [], ("open", "first_band", "decode", "total", "check")
     for threads in ([], ["--threads", "1"]):
         for name, more, wanted in (("photo.jpg", [], jpeg), ("photo422.jpg", [], jpeg), ("photo.heic", [], jpeg), ("photo.webp", ["--webp-stages"], ("stage_one", "stage_two_one_thread", "decode"))):
@@ -610,6 +610,12 @@ def stages(a, work):
             found.append(dict(file=name, threads=facts.get("threads"), ms=took))
             by = f", {facts['how']}" if name.endswith(".heic") and "how" in facts else ""      # (Who decoded it. On a Mac "HEIC via ImageIO" is the slow way.)
             print(f"STAGES {a.name} | {name} | {facts.get('threads')} threads{by} | " + (wrong or ", ".join(f"{k} {v} ms" for k, v in took.items())))
+    # What a JPEG costs on one thread, stage by stage: for the Arm machines, which are only here (seconds).
+    if os.path.exists(path(work, "photo.jpg")):
+        _, wrong, said = call([a.bench, "--jpeg-stages", "--runs", "5", path(work, "photo.jpg")])
+        took = {} if wrong else {k[:-3]: v for k, v in json.loads(said.splitlines()[0]).items() if k.endswith("_ms")}
+        found.append(dict(file="photo.jpg", threads=1, one_by_one=took))
+        print(f"STAGES {a.name} | photo.jpg, each alone | 1 threads | " + (wrong or ", ".join(f"{k} {v} ms" for k, v in took.items())))
     for name in ("photo.heic", "photo.jpg", "photo.avif"):
         source, runs = path(work, name), []
         if not os.path.exists(source):

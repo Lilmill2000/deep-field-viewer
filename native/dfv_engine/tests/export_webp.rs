@@ -55,6 +55,14 @@ fn folder(tag: &str) -> PathBuf {
     d
 }
 
+/// As `dfv_app` has it (main.rs): what is small and refused is answered from what is held
+/// back. (On Windows on Arm the C libraries take from the same heap as Rust, and empty it;
+/// GitHub, 2026-12-29: 288 and 600 bytes were refused, which ended the child. Linux and
+/// macOS: `job`.)
+#[cfg(windows)]
+#[global_allocator]
+static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
+
 const TAGS: Tags = Tags { icc: None, ppi: 96.0, meta: &Meta::NONE };
 
 fn view(px: &[u8], w: usize) -> View<'_> {
@@ -314,6 +322,7 @@ fn low_memory_child() {
         return;
     }
     const MB: u64 = 1 << 20;
+    dfv_engine::sys::guard();
     let d = folder("memory");
     let job = job::Job::of_this_process();
     let part = d.join("a.part");
@@ -322,9 +331,7 @@ fn low_memory_child() {
         let (settings, px) = (Settings::new(90, lossless), picture(w, h, 30));
         let want = write(&part, &px, w, settings, threads).unwrap();
         let (start, held) = (job::committed(), job::held());
-        // (With none at all there isn't enough to take the half-written file away, on four
-        // processors: the program keeps some back for what is small, this one doesn't.)
-        let (mut spare, mut errors, mut good) = (MB, 0, 0);
+        let (mut spare, mut errors, mut good) = (0, 0, 0);
         while good < 3 {
             assert!(spare < 1500 * MB, "{settings:?}: still an error with {} MB to spare", spare / MB);
             job.set(Some(start + spare));

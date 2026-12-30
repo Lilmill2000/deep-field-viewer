@@ -262,18 +262,18 @@ mod shown {
     }
 
     /// The screens with winit's numbers `ids`, as they stand: how large each is, and at
-    /// which scale, where winit has only a whole one (Wayland). (winit's size is that of
-    /// the screen's mode: of one lying down.)
-    pub fn screens(display: &dyn HasDisplayHandle, ids: &[u64]) -> BTreeMap<u64, ((i32, i32), Option<f64>)> {
+    /// which scale, where winit has only a whole one, and whether that is certain
+    /// (Wayland). (winit's size is that of the screen's mode: of one lying down.)
+    pub fn screens(display: &dyn HasDisplayHandle, ids: &[u64]) -> BTreeMap<u64, ((i32, i32), Option<f64>, Option<i32>)> {
         if let Ok(RawDisplayHandle::Wayland(_)) = display.display_handle().map(|h| h.as_raw()) {
             let said = outputs::ask().unwrap_or_default();
             let all = said.into_iter().filter(|(_, o)| o.mode.0 > 0 && o.mode.1 > 0);
-            return all.map(|(n, o)| (n as u64, o.covered())).map(|(n, (size, scale))| (n, (size, Some(scale)))).collect();
+            return all.map(|(n, o)| (n as u64, o.covered(), o.certain())).map(|(n, (size, scale), certain)| (n, (size, Some(scale), certain))).collect();
         }
         let Some((c, _)) = server(display) else { return BTreeMap::new() };
         let size = |id: u64| {
             let r = c.randr_get_crtc_info(id as u32, 0).ok()?.reply().ok()?;
-            (r.width > 0 && r.height > 0).then_some((id, ((r.width as i32, r.height as i32), None)))
+            (r.width > 0 && r.height > 0).then_some((id, ((r.width as i32, r.height as i32), None, None)))
         };
         ids.iter().filter_map(|id| size(*id)).collect()
     }
@@ -297,6 +297,8 @@ mod shown {
             manager: Option<ZxdgOutputManagerV1>,
             outputs: Vec<(u32, WlOutput)>,
             said: BTreeMap<u32, Output>,
+            /// It has what winit needs for a scale between two whole ones: this many of two.
+            between: usize,
         }
 
         /// By the numbers the desktop gives them, winit's too: two questions and their
@@ -311,7 +313,8 @@ mod shown {
                 manager.get_xdg_output(output, &hand, *name);
             }
             queue.roundtrip(&mut told).ok()?;
-            Some(told.said)
+            let between = told.between == 2;
+            Some(told.said.into_iter().map(|(n, o)| (n, Output { between, ..o })).collect())
         }
 
         impl Dispatch<WlRegistry, ()> for Told {
@@ -319,6 +322,7 @@ mod shown {
                 let wl_registry::Event::Global { name, interface, version } = e else { return };
                 match &*interface {
                     "wl_output" => told.outputs.push((name, all.bind(name, version.min(3), hand, name))),
+                    "wp_fractional_scale_manager_v1" | "wp_viewporter" => told.between += 1,
                     "zxdg_output_manager_v1" => told.manager = Some(all.bind(name, version.min(3), hand, ())),
                     _ => {}
                 }

@@ -16,12 +16,29 @@ pub struct Quant {
     pub half: [u16; 64],
     pub mult: [u16; 64],
     pub scale: [u16; 64],
+    /// The same in fewer steps, for Arm: `half`, and `n * mult15 >> 15 << shift15`.
+    #[cfg(any(test, target_arch = "aarch64"))]
+    pub half15: [i16; 64],
+    #[cfg(any(test, target_arch = "aarch64"))]
+    pub mult15: [i16; 64],
+    #[cfg(any(test, target_arch = "aarch64"))]
+    pub shift15: [i16; 64],
 }
 
 impl Quant {
     /// `zz`: 64 quantiser values in zigzag order, as a DQT segment stores them.
     pub fn new(zz: &[u8]) -> Quant {
-        let mut q = Quant { half: [0; 64], mult: [0; 64], scale: [0; 64] };
+        let mut q = Quant {
+            half: [0; 64],
+            mult: [0; 64],
+            scale: [0; 64],
+            #[cfg(any(test, target_arch = "aarch64"))]
+            half15: [0; 64],
+            #[cfg(any(test, target_arch = "aarch64"))]
+            mult15: [0; 64],
+            #[cfg(any(test, target_arch = "aarch64"))]
+            shift15: [0; 64],
+        };
         for i in 0..64 {
             // libjpeg's DCT leaves its output 8 times too big; the divisor takes that out.
             let d = (zz[i].max(1) as u32) * 8;
@@ -34,6 +51,17 @@ impl Quant {
             q.half[nat] = (d / 2) as u16;
             q.mult[nat] = mult as u16;
             q.scale[nat] = 1 << (16 - shift);
+            #[cfg(any(test, target_arch = "aarch64"))]
+            {
+                // ceil(2^(15 + shift) / d): exact for every numerator below 2^14, and no output
+                // with its half is over 8192 + 1020 and a few. (Of a power of two as above.)
+                let shift = 31 - d.leading_zeros();
+                let mult = (1u32 << (15 + shift)).div_ceil(d);
+                let (mult, shift) = if mult > 0x7FFF { (mult / 2, shift - 1) } else { (mult, shift) };
+                q.half15[nat] = (d / 2) as i16;
+                q.mult15[nat] = mult as i16;
+                q.shift15[nat] = -(shift as i16);
+            }
         }
         q
     }

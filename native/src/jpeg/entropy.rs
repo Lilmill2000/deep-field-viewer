@@ -9,25 +9,32 @@ use super::dct::ZIGZAG;
 pub struct Codes {
     of: [u32; 256],
     /// A symbol of AC with the raw bits that follow it, for up to 15 zeros and then a
-    /// coefficient from -63 to 63 (`place`): the bits of both from bit 8 on, at most 22, and
+    /// coefficient from -63 to 64 (`place`): the bits of both from bit 8 on, at most 23, and
     /// how many below. 0: no code. So nearly every coefficient is one look here.
-    near: [u32; 16 * NEAR],
+    near: [u32; NEAR],
 }
 
-const NEAR: usize = 128;
+/// The places there are, 128 for each number of zeros.
+const NEAR: usize = 16 * 128;
 
 /// Where in `Codes::near` the coefficient `v` after `run` zeros is; None if it is not.
 #[inline(always)]
 fn place(run: u32, v: i32) -> Option<usize> {
     let v = (v + 63) as u32;
-    (run < 16 && v < NEAR as u32 - 1).then_some((run * NEAR as u32 + v) as usize)
+    // (Under 128 is no bit from the seventh on, and under 16 none from the fourth.)
+    ((v | run << 3) < 128).then_some((run << 7 | v) as usize)
 }
+
+/// Coefficients that are 0 are not looked up, but their places are there: after no zeros
+/// is the end of the block, after 15 a run of sixteen.
+const END: usize = 63;
+const SIXTEEN: usize = 15 * 128 + 63;
 
 impl Codes {
     /// From a table as DHT stores it: 16 counts, then the symbols (272 bytes
     /// in all). None if the counts do not describe a prefix code.
     pub fn new(table: &[u8]) -> Option<Codes> {
-        let mut c = Codes { of: [0; 256], near: [0; 16 * NEAR] };
+        let mut c = Codes { of: [0; 256], near: [0; NEAR] };
         let (mut code, mut k) = (0u32, 0usize);
         for len in 1..=16u32 {
             for _ in 0..table[len as usize - 1] {
@@ -43,6 +50,13 @@ impl Codes {
                         let v = if bits >> (nbits - 1) != 0 { bits } else { bits + 1 - (1 << nbits) };
                         c.near[place(run, v).expect("it is near")] = (code << nbits | bits as u32) << 8 | (len + nbits);
                     }
+                }
+                match (nbits, run) {
+                    // (64, the only one of seven bits.)
+                    (7, _) => c.near[place(run, 64).expect("it is near")] = (code << 7 | 64) << 8 | (len + 7),
+                    (0, 0) => c.near[END] = code << 8 | len,
+                    (0, 15) => c.near[SIXTEEN] = code << 8 | len,
+                    _ => {}
                 }
                 code += 1;
                 k += 1;
@@ -63,37 +77,21 @@ pub trait Sink {
     /// What it notes of a block while that is coded: by itself, so that it stays in
     /// registers whatever is written elsewhere.
     type Block;
+    /// Whether it wants a coefficient by its `place` where there is one; else every one
+    /// comes as a `symbol`.
+    const PLACES: bool = true;
     /// A block whose first symbol is from table `t` (0 luma, 2 chroma), the others from
     /// the one after it.
     fn begin(&mut self, t: usize) -> Self::Block;
     /// Its next symbol, from table `t` (0 DC luma, 1 AC luma, 2 DC chroma, 3 AC chroma),
     /// followed by `nbits` raw bits: at most 15, and the low four bits of `symbol`.
     fn symbol(&mut self, block: &mut Self::Block, t: usize, symbol: usize, bits: u32, nbits: u32);
-    /// The coefficients of a block after the first, with table `t`: `mask` says which aren't
-    /// zero, in zigzag order (bit 0 is not set).
+    /// A coefficient or a mark by its `place` in `Codes::near`, from the AC table `t`; the
+    /// second in a row, or the last, is followed by `store`.
+    fn near(&mut self, block: &mut Self::Block, t: usize, place: usize);
+    /// Put away what `near` was given.
     #[inline(always)]
-    fn others<const LZCNT: bool>(&mut self, block: &mut Self::Block, t: usize, coef: &[i16; 64], mut mask: u64) {
-        let mut at = 1u32; // the next coefficient to code
-        while mask != 0 {
-            let k = mask.trailing_zeros();
-            mask &= mask - 1;
-            self.coefficient::<LZCNT>(block, t, k - at, coef[ZIGZAG[k as usize & 63]] as i32);
-            at = k + 1;
-        }
-        if at < 64 {
-            self.symbol(block, t, 0x00, 0, 0);
-        }
-    }
-    /// One of them, after `run` zeros.
-    #[inline(always)]
-    fn coefficient<const LZCNT: bool>(&mut self, block: &mut Self::Block, t: usize, mut run: u32, v: i32) {
-        while run > 15 {
-            self.symbol(block, t, 0xF0, 0, 0);
-            run -= 16;
-        }
-        let (nbits, bits) = magnitude::<LZCNT>(v);
-        self.symbol(block, t, (((run << 4) | nbits) & 255) as usize, bits, nbits);
-    }
+    fn store(&mut self, _block: &mut Self::Block) {}
     fn end(&mut self, block: Self::Block);
     fn restart(&mut self, number: u32);
     fn finish(&mut self);
@@ -148,6 +146,13 @@ pub struct Bits {
     missing: u32,
 }
 
+/// (A call, so that asking for it is a branch that nobody has to wait for.)
+#[cold]
+#[inline(never)]
+fn none() -> u32 {
+    1
+}
+
 impl Bits {
     /// Append the low `size` bits of `code`, at most 32, to those in `waiting`.
     ///
@@ -161,11 +166,13 @@ impl Bits {
         self.store(waiting);
     }
 
-    /// Append one of `Codes::near`, to be stored next.
+    /// Append one of `Codes::near`, to be stored next or after another one.
     #[inline(always)]
     fn add(&mut self, of: u32) {
-        self.missing |= (of == 0) as u32;
-        self.acc = (self.acc << (of & 255)) | (of >> 8) as u64;
+        if of == 0 {
+            self.missing = none();
+        }
+        self.acc = (self.acc << (of & 63)) | (of >> 8) as u64;
         self.bits += of & 255;
     }
 
@@ -175,7 +182,7 @@ impl Bits {
     /// As `put`.
     #[inline(always)]
     unsafe fn store(&mut self, waiting: *mut u8) {
-        debug_assert!(self.bits < 40 && self.held + 8 <= WAITING);
+        debug_assert!(self.bits < 64 && self.held + 8 <= WAITING);
         // (With no bits at all what is stored is of no use, and doesn't count.)
         let bytes = self.acc.wrapping_shl(64 - self.bits).to_be_bytes();
         (waiting.add(self.held) as *mut [u8; 8]).write_unaligned(bytes);
@@ -271,27 +278,13 @@ impl Sink for Writer<'_> {
         unsafe { block.symbol(self.waiting.as_mut_ptr(), &self.codes[t], symbol, bits, nbits) }
     }
     #[inline(always)]
-    fn others<const LZCNT: bool>(&mut self, block: &mut Bits, t: usize, coef: &[i16; 64], mut mask: u64) {
-        let near = &self.codes[t].near;
-        let waiting = self.waiting.as_mut_ptr();
-        let mut at = 1u32;
-        while mask != 0 {
-            let k = mask.trailing_zeros();
-            mask &= mask - 1;
-            let (run, v) = (k - at, coef[ZIGZAG[k as usize & 63]] as i32);
-            at = k + 1;
-            match place(run, v) {
-                // SAFETY: as in `symbol`, which this stands for.
-                Some(place) => unsafe {
-                    block.add(near[place]);
-                    block.store(waiting);
-                },
-                None => self.coefficient::<LZCNT>(block, t, run, v),
-            }
-        }
-        if at < 64 {
-            self.symbol(block, t, 0x00, 0, 0);
-        }
+    fn near(&mut self, block: &mut Bits, t: usize, place: usize) {
+        block.add(self.codes[t].near[place & (NEAR - 1)]);
+    }
+    #[inline(always)]
+    fn store(&mut self, block: &mut Bits) {
+        // SAFETY: as in `symbol`: two of `near` are no more than two symbols.
+        unsafe { block.store(self.waiting.as_mut_ptr()) }
     }
     #[inline(always)]
     fn end(&mut self, block: Bits) {
@@ -321,13 +314,35 @@ impl Sink for Writer<'_> {
     }
 }
 
-/// Counts the symbols instead: 4 x 256 counters.
+/// The symbol of each `place`.
+static SYMBOL: [u8; NEAR] = {
+    let mut t = [0; NEAR];
+    let mut place = 0;
+    while place < NEAR {
+        t[place] = ((place / 128) << 4) as u8 | magnitude_of(place as i32 % 128 - 63).0 as u8;
+        place += 1;
+    }
+    t
+};
+
+/// Counts the symbols instead: 4 x 256 counters. (Straight into them: an export asks for one
+/// MCU row at a time, so what a call costs by itself, such as counters by `place` to be
+/// cleared and added up, is more than a look at `SYMBOL` for each.)
 pub struct Counter<'a> {
-    pub freq: &'a mut [u64; 1024],
+    freq: &'a mut [u64; 1024],
+}
+
+impl<'a> Counter<'a> {
+    pub fn new(freq: &'a mut [u64; 1024]) -> Counter<'a> {
+        Counter { freq }
+    }
 }
 
 impl Sink for Counter<'_> {
     type Block = ();
+    /// (Only the symbol is of use here: x86 has it sooner from the number itself, Arm from
+    /// the place.)
+    const PLACES: bool = FROM_TOP;
 
     #[inline(always)]
     fn begin(&mut self, _t: usize) {}
@@ -335,6 +350,10 @@ impl Sink for Counter<'_> {
     fn symbol(&mut self, _block: &mut (), t: usize, symbol: usize, _bits: u32, _nbits: u32) {
         let f = &mut self.freq[(t & 3) * 256 + (symbol & 255)];
         *f = f.wrapping_add(1);
+    }
+    #[inline(always)]
+    fn near(&mut self, block: &mut (), t: usize, place: usize) {
+        self.symbol(block, t, SYMBOL[place & (NEAR - 1)] as usize, 0, 0);
     }
     #[inline(always)]
     fn end(&mut self, _block: ()) {}
@@ -349,10 +368,11 @@ impl Sink for Counter<'_> {
 /// Counts the symbols and keeps them, so that they can be written (`write_kept`)
 /// without the pixels being looked at again.
 ///
-/// Kept is, for each block, how many symbols it has and `t << 8`, and then the
-/// symbols: each is its number << 8 and the low eight of its raw bits, and where
-/// it has more than eight the others come after it. A 0 between blocks is a
-/// restart marker.
+/// Kept is, for each block, how many numbers it has and `t << 8`, and then these. The
+/// first is the DC symbol << 8 and the low eight of its raw bits, and where it has more
+/// than eight the others come after it. The rest are the `place`s of the others; and what
+/// has none is `FAR` and the symbol, and its raw bits after it. A 0 between blocks is
+/// a restart marker.
 pub struct Keeper<'a> {
     counter: Counter<'a>,
     kept: &'a mut Vec<u16>,
@@ -365,9 +385,10 @@ pub struct Kept {
     /// Where its first number goes, and how many there are so far.
     first: *mut u16,
     numbers: usize,
-    symbols: usize,
     t: usize,
 }
+
+const FAR: u16 = 1 << 15;
 
 /// The most symbols a block has: one for DC, and one for each other coefficient or,
 /// where some are zero, fewer of them with runs of sixteen zeros and an end mark.
@@ -379,7 +400,7 @@ const BLOCK_KEPT: usize = 2 * BLOCK_SYMBOLS + 1;
 impl<'a> Keeper<'a> {
     pub fn new(freq: &'a mut [u64; 1024], kept: &'a mut Vec<u16>, may: &'a dyn Fn(usize) -> bool) -> Keeper<'a> {
         kept.clear();
-        Keeper { counter: Counter { freq }, kept, may }
+        Keeper { counter: Counter::new(freq), kept, may }
     }
 }
 
@@ -391,38 +412,54 @@ impl Sink for Keeper<'_> {
         // (`room` saw to it, before every MCU; it is asked all the same.)
         let free = self.kept.spare_capacity_mut();
         assert!(free.len() >= BLOCK_KEPT);
-        Kept { first: free.as_mut_ptr().cast(), numbers: 1, symbols: 0, t }
+        Kept { first: free.as_mut_ptr().cast(), numbers: 1, t }
     }
     #[inline(always)]
     fn symbol(&mut self, block: &mut Kept, t: usize, symbol: usize, bits: u32, nbits: u32) {
         self.counter.symbol(&mut (), t, symbol, bits, nbits);
-        debug_assert!(block.symbols < BLOCK_SYMBOLS);
-        // SAFETY: `code_block` has no more symbols than that for a block, and for so many
-        // `begin` found room behind `first`.
+        debug_assert!(block.numbers + 2 <= BLOCK_KEPT);
+        // SAFETY: `code_block` has no more symbols than BLOCK_SYMBOLS for a block, and for so
+        // many `begin` found room behind `first`.
         unsafe {
-            block.first.add(block.numbers).write(((symbol << 8) | (bits & 255) as usize) as u16);
-            block.numbers += 1;
-            if nbits > 8 {
-                block.first.add(block.numbers).write((bits >> 8) as u16);
-                block.numbers += 1;
+            let to = block.first.add(block.numbers);
+            if t & 1 == 0 {
+                to.write(((symbol << 8) | (bits & 255) as usize) as u16);
+                if nbits > 8 {
+                    to.add(1).write((bits >> 8) as u16);
+                }
+                block.numbers += 1 + (nbits > 8) as usize;
+            } else {
+                to.write(FAR | symbol as u16);
+                to.add(1).write(bits as u16);
+                block.numbers += 2;
             }
         }
-        block.symbols += 1;
+    }
+    #[inline(always)]
+    fn near(&mut self, block: &mut Kept, t: usize, place: usize) {
+        self.counter.near(&mut (), t, place);
+        debug_assert!(block.numbers < BLOCK_KEPT);
+        // SAFETY: as in `symbol`.
+        unsafe { block.first.add(block.numbers).write(place as u16) };
+        block.numbers += 1;
     }
     #[inline(always)]
     fn end(&mut self, block: Kept) {
         // SAFETY: as in `symbol`; all of these are written now.
         unsafe {
-            block.first.write((block.t << 8 | block.symbols) as u16);
+            block.first.write((block.t << 8 | (block.numbers - 1)) as u16);
             self.kept.set_len(self.kept.len() + block.numbers);
         }
     }
     fn restart(&mut self, _number: u32) {
         self.kept.push(0);
     }
-    fn finish(&mut self) {}
+    fn finish(&mut self) {
+        self.counter.finish();
+    }
     #[inline(always)]
     fn room(&mut self, blocks: usize) -> bool {
+        self.counter.room(blocks);
         // (One more: the restart marker that may come before the next time.)
         let more = blocks * BLOCK_KEPT + 1;
         self.kept.capacity() - self.kept.len() >= more || self.grow(more)
@@ -441,33 +478,56 @@ impl Keeper<'_> {
 /// Write what a `Keeper` kept, with restart markers numbered from `marker` on.
 /// False if the sink ran out of room.
 #[inline(always)]
-pub fn write_kept(sink: &mut Writer, kept: &[u16], mut marker: u32) -> bool {
-    let mut kept = kept.iter();
-    while let Some(&of) = kept.next() {
-        if !sink.room(1) {
+pub fn write_kept(sink: &mut Writer, mut kept: &[u16], mut marker: u32) -> bool {
+    while let [of, others @ ..] = kept {
+        let (mut block, after) = others.split_at((*of as usize & 255).min(others.len()));
+        // (A block that a `Keeper` kept has as many symbols as another. Whatever the numbers
+        // say, one is 23 bits at most, but for the first with its 31: 255 are under three blocks.)
+        const { assert!(BLOCK_KEPT < 256 && 255 * 23 / 8 + 2 < 3 * BLOCK_BYTES / 2) };
+        if !sink.room(if block.len() > BLOCK_SYMBOLS { 3 } else { 1 }) {
             return false;
         }
-        if of == 0 {
+        if *of == 0 {
             sink.restart(marker);
             marker = marker.wrapping_add(1);
+            kept = others;
             continue;
         }
+        kept = after;
         let t = (of >> 8) as usize & 2;
-        let (first, others) = (&sink.codes[t], &sink.codes[t + 1]);
+        let (first, codes) = (&sink.codes[t], &sink.codes[t + 1]);
         // (A copy, which stays in registers while the bytes are written.)
         let (mut at, waiting) = (sink.at, sink.waiting.as_mut_ptr());
-        let mut codes = first;
-        // (No more than a block can have, whatever is said.)
-        for _ in 0..(of & 255).min(BLOCK_SYMBOLS as u16) {
-            let Some(&v) = kept.next() else { break };
-            let (symbol, mut bits) = ((v >> 8) as usize, (v & 255) as u32);
-            let nbits = symbol as u32 & 15;
-            if nbits > 8 {
-                bits |= (*kept.next().unwrap_or(&0) as u32) << 8;
+        let mut next = || {
+            let (v, more) = block.split_first()?;
+            block = more;
+            Some(*v)
+        };
+        let v = next().unwrap_or(0);
+        let nbits = (v >> 8) as u32 & 15;
+        let more = if nbits > 8 { next().unwrap_or(0) } else { 0 };
+        // SAFETY: as in `Writer::symbol`, here and below.
+        unsafe { at.symbol(waiting, first, (v >> 8) as usize, (v & 255) as u32 | (more as u32) << 8 & ((1 << nbits) - 1), nbits) };
+        loop {
+            match block {
+                [a, b, more @ ..] if (*a | *b) < NEAR as u16 => {
+                    at.add(codes.near[*a as usize & (NEAR - 1)]);
+                    at.add(codes.near[*b as usize & (NEAR - 1)]);
+                    unsafe { at.store(waiting) };
+                    block = more;
+                }
+                [far, bits, more @ ..] if *far & FAR != 0 => {
+                    let nbits = *far as u32 & 15;
+                    unsafe { at.symbol(waiting, codes, *far as usize & 255, *bits as u32 & ((1 << nbits) - 1), nbits) };
+                    block = more;
+                }
+                [a, more @ ..] => {
+                    at.add(codes.near[*a as usize & (NEAR - 1)]);
+                    unsafe { at.store(waiting) };
+                    block = more;
+                }
+                [] => break,
             }
-            // SAFETY: as in `Writer::symbol`.
-            unsafe { at.symbol(waiting, codes, symbol, bits, nbits) };
-            codes = others;
         }
         sink.at = at;
     }
@@ -538,8 +598,43 @@ const fn magnitude_of(v: i32) -> (u32, u32) {
     (nbits, bits)
 }
 
-/// Entropy-code one block (natural order; the bits of `used` say which of its
-/// coefficients aren't zero) with tables `t` (DC) and `t + 1` (AC).
+/// The coefficients of a block after the first that aren't zero, in zigzag order.
+///
+/// On Arm `lanes.rs` gives them so, and from the top bit down: there the first set bit is
+/// one instruction to find. Elsewhere from the lowest bit up.
+struct Order {
+    mask: u64,
+    /// The last one given.
+    k: u32,
+}
+
+const FROM_TOP: bool = cfg!(target_arch = "aarch64");
+
+impl Order {
+    #[inline(always)]
+    fn new(used: u64) -> Order {
+        Order { mask: if FROM_TOP { used << 1 } else { in_zigzag(used) & !1 }, k: 0 }
+    }
+
+    /// The zeros before the next one, which becomes `k`. (There must be one.)
+    #[inline(always)]
+    fn next(&mut self) -> u32 {
+        if FROM_TOP {
+            let run = self.mask.leading_zeros();
+            self.mask = self.mask << (run & 63) << 1;
+            self.k += run + 1;
+            return run;
+        }
+        let k = self.mask.trailing_zeros();
+        self.mask &= self.mask - 1;
+        let run = k - self.k - 1;
+        self.k = k;
+        run
+    }
+}
+
+/// Entropy-code one block (natural order; the bits of `used`, as `Steps::blocks` gives them,
+/// say which of its coefficients aren't zero) with tables `t` (DC) and `t + 1` (AC).
 #[inline(always)]
 pub fn code_block<S: Sink, const LZCNT: bool>(sink: &mut S, coef: &[i16; 64], used: u64, last_dc: &mut i32, t: usize) {
     let mut block = sink.begin(t);
@@ -550,8 +645,47 @@ pub fn code_block<S: Sink, const LZCNT: bool>(sink: &mut S, coef: &[i16; 64], us
     *last_dc = dc;
     sink.symbol(&mut block, t, nbits as usize, bits, nbits);
 
-    sink.others::<LZCNT>(&mut block, t + 1, coef, in_zigzag(used) & !1);
+    let mut order = Order::new(used);
+    let t = t + 1;
+    macro_rules! one {
+        () => {
+            if order.mask == 0 {
+                break;
+            }
+            let run = order.next();
+            let v = coef[ZIGZAG[order.k as usize & 63]] as i32;
+            match place(run, v) {
+                Some(place) if S::PLACES => sink.near(&mut block, t, place),
+                _ => far::<S, LZCNT>(sink, &mut block, t, run, v),
+            }
+        };
+    }
+    loop {
+        one!();
+        if FROM_TOP {
+            one!();
+        }
+        sink.store(&mut block);
+    }
+    if order.k < 63 {
+        sink.near(&mut block, t, END);
+    }
+    sink.store(&mut block);
     sink.end(block);
+}
+
+/// The coefficient `v` after `run` zeros, of which one or the other is large
+/// (or neither, for a sink without `PLACES`).
+#[inline(always)]
+fn far<S: Sink, const LZCNT: bool>(sink: &mut S, block: &mut S::Block, t: usize, mut run: u32, v: i32) {
+    sink.store(block);
+    while run > 15 {
+        sink.near(block, t, SIXTEEN);
+        sink.store(block);
+        run -= 16;
+    }
+    let (nbits, bits) = magnitude::<LZCNT>(v);
+    sink.symbol(block, t, (((run << 4) | nbits) & 255) as usize, bits, nbits);
 }
 
 /// Build a Huffman table from symbol counts, the way libjpeg does

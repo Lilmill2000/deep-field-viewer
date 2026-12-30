@@ -22,7 +22,8 @@ pub struct Steps {
     pub shrink: unsafe fn(a: &[u8], b: Option<&[u8]>, out: &mut [u8]),
     /// `n` blocks side by side, the first at `p` (rows `stride` apart): their
     /// quantised coefficients in natural order, and for each block which of
-    /// them aren't zero, as bits.
+    /// them aren't zero, as bits: bit i for coefficient i, or on Arm bit 63 - k
+    /// for the one that is k in zigzag order (as `entropy.rs` wants it).
     pub blocks: unsafe fn(p: *const u8, stride: usize, n: usize, q: &Quant, out: *mut [i16; 64], used: *mut u64),
 }
 
@@ -70,6 +71,7 @@ unsafe fn plain_blocks(p: *const u8, stride: usize, n: usize, q: &Quant, out: *m
 ///
 /// Everything here is `unsafe` for one reason: the CPU must have the
 /// instructions. What else a function needs is said on it.
+#[cfg(not(target_arch = "aarch64"))]
 trait Lanes: Copy {
     const AT_ONCE: usize;
     /// As many numbers of 32 bits.
@@ -97,6 +99,7 @@ trait Lanes: Copy {
 
 /// One pass of the transform (`dct::dct_pass`). `S`: 11 for the first, along
 /// the rows, 15 for the second.
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn pass<L: Lanes, const S: i32>(d: [L; 8]) -> [L; 8] {
     let (tmp0, tmp7) = (d[0].add(d[7]), d[0].sub(d[7]));
@@ -128,6 +131,7 @@ unsafe fn pass<L: Lanes, const S: i32>(d: [L; 8]) -> [L; 8] {
 ///
 /// # Safety
 /// As `blocks`.
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn some<L: Lanes>(a: *const u8, b: *const u8, stride: usize, q: &Quant, out: *mut [i16; 64], used: *mut u64) {
     let mut rows = [L::samples(a, b); 8];
@@ -147,6 +151,7 @@ unsafe fn some<L: Lanes>(a: *const u8, b: *const u8, stride: usize, q: &Quant, o
 /// # Safety
 /// Eight rows of `8 * n` bytes, `stride` apart, must be readable from `p`, `n`
 /// of either writable at `out` and `used`, and the CPU must have what `L` uses.
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 unsafe fn blocks<L: Lanes>(p: *const u8, stride: usize, n: usize, q: &Quant, out: *mut [i16; 64], used: *mut u64) {
     let mut i = 0;
@@ -575,120 +580,223 @@ mod x86 {
 }
 
 /// NEON, which every 64-bit Arm has.
+///
+/// It has steps of its own rather than being one more kind of `Lanes`, as it multiplies,
+/// adds up, rounds and halves the width of numbers in fewer of them (P6-R5n).
 #[cfg(target_arch = "aarch64")]
 mod arm {
+    use super::super::dct::ZIGZAG;
     use super::*;
     use std::arch::aarch64::*;
 
-    impl Lanes for int16x8_t {
-        const AT_ONCE: usize = 1;
-        type Wide = [int32x4_t; 2];
+    /// The transform's constants, as `pass` has them, by lane.
+    static BY: [i16; 16] = [
+        (FIX_0_541196100 + FIX_0_765366865) as i16,
+        FIX_0_541196100 as i16,
+        (FIX_0_541196100 - FIX_1_847759065) as i16,
+        0,
+        (FIX_1_175875602 - FIX_1_961570560) as i16,
+        FIX_1_175875602 as i16,
+        (FIX_1_175875602 - FIX_0_390180644) as i16,
+        0,
+        (FIX_0_298631336 - FIX_0_899976223) as i16,
+        -FIX_0_899976223 as i16,
+        (FIX_2_053119869 - FIX_2_562915447) as i16,
+        -FIX_2_562915447 as i16,
+        (FIX_3_072711026 - FIX_2_562915447) as i16,
+        (FIX_1_501321110 - FIX_0_899976223) as i16,
+        0,
+        0,
+    ];
 
-        #[inline(always)]
-        unsafe fn samples(a: *const u8, _b: *const u8) -> Self {
-            vreinterpretq_s16_u16(vsubl_u8(vld1_u8(a), vdup_n_u8(128)))
+    /// The place in natural order of each coefficient, from the last in zigzag order to the first.
+    static FROM_LAST: [u8; 64] = {
+        let (mut t, mut k) = ([0; 64], 0);
+        while k < 64 {
+            t[63 - k] = ZIGZAG[k] as u8;
+            k += 1;
         }
-        #[inline(always)]
-        unsafe fn add(self, o: Self) -> Self {
-            vaddq_s16(self, o)
-        }
-        #[inline(always)]
-        unsafe fn sub(self, o: Self) -> Self {
-            vsubq_s16(self, o)
-        }
-        #[inline(always)]
-        unsafe fn times4(self) -> Self {
-            vshlq_n_s16::<2>(self)
-        }
-        #[inline(always)]
-        unsafe fn fourth(self) -> Self {
-            vrshrq_n_s16::<2>(self)
-        }
-        #[inline(always)]
-        unsafe fn products(self, o: Self, c: i32, d: i32) -> Self::Wide {
-            let (c, d) = (vdupq_n_s16(c as i16), vdupq_n_s16(d as i16));
-            let low = vmlal_s16(vmull_s16(vget_low_s16(self), vget_low_s16(c)), vget_low_s16(o), vget_low_s16(d));
-            [low, vmlal_high_s16(vmull_high_s16(self, c), o, d)]
-        }
-        #[inline(always)]
-        unsafe fn plus(a: Self::Wide, b: Self::Wide) -> Self::Wide {
-            [vaddq_s32(a[0], b[0]), vaddq_s32(a[1], b[1])]
-        }
-        #[inline(always)]
-        unsafe fn narrow<const S: i32>(w: Self::Wide) -> Self {
-            vrshrn_high_n_s32::<S>(vrshrn_n_s32::<S>(w[0]), w[1])
-        }
-        #[inline(always)]
-        unsafe fn transposed(r: [Self; 8]) -> [Self; 8] {
-            let pair = |a, b| (vreinterpretq_s32_s16(vtrn1q_s16(a, b)), vreinterpretq_s32_s16(vtrn2q_s16(a, b)));
-            let ((a0, a1), (a2, a3)) = (pair(r[0], r[1]), pair(r[2], r[3]));
-            let ((a4, a5), (a6, a7)) = (pair(r[4], r[5]), pair(r[6], r[7]));
-            let pair = |a, b| (vreinterpretq_s64_s32(vtrn1q_s32(a, b)), vreinterpretq_s64_s32(vtrn2q_s32(a, b)));
-            let ((b0, b2), (b1, b3)) = (pair(a0, a2), pair(a1, a3));
-            let ((b4, b6), (b5, b7)) = (pair(a4, a6), pair(a5, a7));
-            let pair = |a, b| (vreinterpretq_s16_s64(vtrn1q_s64(a, b)), vreinterpretq_s16_s64(vtrn2q_s64(a, b)));
-            let ((c0, c4), (c1, c5)) = (pair(b0, b4), pair(b1, b5));
-            let ((c2, c6), (c3, c7)) = (pair(b2, b6), pair(b3, b7));
-            [c0, c1, c2, c3, c4, c5, c6, c7]
-        }
-        #[inline(always)]
-        unsafe fn quantised(self, q: &Quant, row: usize) -> Self {
-            let of = |t: &[u16; 64]| vld1q_u16(t[row * 8..row * 8 + 8].as_ptr());
-            let high = |a, b| {
-                let (low, high) = (vmull_u16(vget_low_u16(a), vget_low_u16(b)), vmull_high_u16(a, b));
-                vuzp2q_u16(vreinterpretq_u16_u32(low), vreinterpretq_u16_u32(high))
-            };
-            let sum = vaddq_u16(vreinterpretq_u16_s16(vabsq_s16(self)), of(&q.half));
-            let n = high(high(sum, of(&q.mult)), of(&q.scale));
-            let sign = vshrq_n_s16::<15>(self);
-            vsubq_s16(veorq_s16(vreinterpretq_s16_u16(n), sign), sign)
-        }
-        #[inline(always)]
-        unsafe fn store(rows: &[Self; 8], out: *mut [i16; 64], used: *mut u64) {
-            let to = out as *mut i16;
-            // A bit for each of 16 numbers, in eight bytes twice; then added side by side.
-            let bit = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
-            let some = |i: usize| {
-                let (a, b) = (rows[2 * i], rows[2 * i + 1]);
-                vst1q_s16(to.add(16 * i), a);
-                vst1q_s16(to.add(16 * i + 8), b);
-                vandq_u8(vuzp1q_u8(vreinterpretq_u8_u16(vtstq_s16(a, a)), vreinterpretq_u8_u16(vtstq_s16(b, b))), bit)
-            };
-            let sums = vpaddq_u8(vpaddq_u8(some(0), some(1)), vpaddq_u8(some(2), some(3)));
-            *used = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(sums, sums)));
-        }
+        t
+    };
+
+    /// The sum of two products, by lanes of the constants: the lower and the upper four.
+    macro_rules! two {
+        ($mull:ident, $mull_high:ident, $mlal:ident, $mlal_high:ident, $a:expr, $k:ident $i:literal, $b:expr, $l:ident $j:literal) => {
+            [
+                $mlal::<$j>($mull::<$i>(vget_low_s16($a), $k), vget_low_s16($b), $l),
+                $mlal_high::<$j>($mull_high::<$i>($a, $k), $b, $l),
+            ]
+        };
+    }
+    macro_rules! sum {
+        ($($t:tt)*) => { two!(vmull_laneq_s16, vmull_high_laneq_s16, vmlal_laneq_s16, vmlal_high_laneq_s16, $($t)*) };
+    }
+    /// (Twice it: then the upper half of a number is what a shift by 15 leaves.)
+    macro_rules! twice {
+        ($($t:tt)*) => { two!(vqdmull_laneq_s16, vqdmull_high_laneq_s16, vqdmlal_laneq_s16, vqdmlal_high_laneq_s16, $($t)*) };
     }
 
+    #[inline(always)]
+    unsafe fn narrow<const S: i32>(w: [int32x4_t; 2]) -> int16x8_t {
+        vrshrn_high_n_s32::<S>(vrshrn_n_s32::<S>(w[0]), w[1])
+    }
+
+    /// The eight rows of eight samples at `p`: sums and differences of their columns 0 and 7,
+    /// 1 and 6, 2 and 5, 3 and 4.
+    #[inline(always)]
+    unsafe fn ends(p: *const u8, stride: usize) -> ([int16x8_t; 4], [int16x8_t; 4]) {
+        let row = |r: usize| vcombine_u8(vld1_u8(p.add(r * stride)), vld1_u8(p.add((r + 4) * stride)));
+        let (a, b, c, d) = (row(0), row(1), row(2), row(3));
+        let wide = |v| vreinterpretq_u16_u8(v);
+        let (even, even2, odd, odd2) = (wide(vtrn1q_u8(a, b)), wide(vtrn1q_u8(c, d)), wide(vtrn2q_u8(a, b)), wide(vtrn2q_u8(c, d)));
+        let wide = |v| vreinterpretq_u32_u16(v);
+        // (Columns 0 and 4, 1 and 5, 2 and 6, 3 and 7, by halves.)
+        let (c0, c1) = (wide(vtrn1q_u16(even, even2)), wide(vtrn1q_u16(odd, odd2)));
+        let (c2, c3) = (wide(vtrn2q_u16(even, even2)), wide(vtrn2q_u16(odd, odd2)));
+        let bytes = |v| vreinterpretq_u8_u32(v);
+        let (c01, c23, c54, c76) = (bytes(vuzp1q_u32(c0, c1)), bytes(vuzp1q_u32(c2, c3)), bytes(vuzp2q_u32(c1, c0)), bytes(vuzp2q_u32(c3, c2)));
+        let low = |v| vget_low_u8(v);
+        let signed = |v| vreinterpretq_s16_u16(v);
+        (
+            [
+                signed(vaddl_u8(low(c01), low(c76))),
+                signed(vaddl_high_u8(c01, c76)),
+                signed(vaddl_u8(low(c23), low(c54))),
+                signed(vaddl_high_u8(c23, c54)),
+            ],
+            [
+                signed(vsubl_u8(low(c01), low(c76))),
+                signed(vsubl_high_u8(c01, c76)),
+                signed(vsubl_u8(low(c23), low(c54))),
+                signed(vsubl_high_u8(c23, c54)),
+            ],
+        )
+    }
+
+    #[inline(always)]
+    unsafe fn transposed(r: [int16x8_t; 8]) -> [int16x8_t; 8] {
+        let pair = |a, b| (vreinterpretq_s32_s16(vtrn1q_s16(a, b)), vreinterpretq_s32_s16(vtrn2q_s16(a, b)));
+        let ((a0, a1), (a2, a3)) = (pair(r[0], r[1]), pair(r[2], r[3]));
+        let ((a4, a5), (a6, a7)) = (pair(r[4], r[5]), pair(r[6], r[7]));
+        let pair = |a, b| (vreinterpretq_s64_s32(vtrn1q_s32(a, b)), vreinterpretq_s64_s32(vtrn2q_s32(a, b)));
+        let ((b0, b2), (b1, b3)) = (pair(a0, a2), pair(a1, a3));
+        let ((b4, b6), (b5, b7)) = (pair(a4, a6), pair(a5, a7));
+        let pair = |a, b| (vreinterpretq_s16_s64(vtrn1q_s64(a, b)), vreinterpretq_s16_s64(vtrn2q_s64(a, b)));
+        let ((c0, c4), (c1, c5)) = (pair(b0, b4), pair(b1, b5));
+        let ((c2, c6), (c3, c7)) = (pair(b2, b6), pair(b3, b7));
+        [c0, c1, c2, c3, c4, c5, c6, c7]
+    }
+
+    /// `Steps::blocks`: `pass` twice.
     pub unsafe fn blocks(p: *const u8, stride: usize, n: usize, q: &Quant, out: *mut [i16; 64], used: *mut u64) {
-        super::blocks::<int16x8_t>(p, stride, n, q, out, used)
+        // (By a road the compiler can't see through: it would make a register of each.)
+        let by = std::ptr::addr_of!(BY).read_volatile();
+        let (k, l) = (vld1q_s16(by.as_ptr()), vld1q_s16(by.as_ptr().add(8)));
+        let order = vld1q_u8_x4(FROM_LAST.as_ptr());
+        let bit = vreinterpretq_u8_u64(vdupq_n_u64(0x8040_2010_0804_0201));
+        for i in 0..n {
+            // The first pass. (The samples are 128 less in it, which only the sum of all shows.)
+            let ([tmp0, tmp1, tmp2, tmp3], [tmp7, tmp6, tmp5, tmp4]) = ends(p.add(i * 8), stride);
+            let (tmp10, tmp13) = (vaddq_s16(tmp0, tmp3), vsubq_s16(tmp0, tmp3));
+            let (tmp11, tmp12) = (vaddq_s16(tmp1, tmp2), vsubq_s16(tmp1, tmp2));
+            let (z3, z4) = (vaddq_s16(tmp4, tmp6), vaddq_s16(tmp5, tmp7));
+            let w3 = sum!(z3, k 4, z4, k 5);
+            let w4 = sum!(z3, k 5, z4, k 6);
+            macro_rules! odd {
+                ($w:ident, $a:expr, $i:literal, $b:expr, $j:literal) => {
+                    narrow::<11>([
+                        vmlal_laneq_s16::<$j>(vmlal_laneq_s16::<$i>($w[0], vget_low_s16($a), l), vget_low_s16($b), l),
+                        vmlal_high_laneq_s16::<$j>(vmlal_high_laneq_s16::<$i>($w[1], $a, l), $b, l),
+                    ])
+                };
+            }
+            let d = transposed([
+                vshlq_n_s16::<2>(vsubq_s16(vaddq_s16(tmp10, tmp11), vdupq_n_s16(1024))),
+                odd!(w4, tmp4, 1, tmp7, 5),
+                narrow::<11>(sum!(tmp13, k 0, tmp12, k 1)),
+                odd!(w3, tmp5, 3, tmp6, 4),
+                vshlq_n_s16::<2>(vsubq_s16(tmp10, tmp11)),
+                odd!(w4, tmp5, 2, tmp6, 3),
+                narrow::<11>(sum!(tmp13, k 1, tmp12, k 2)),
+                odd!(w3, tmp4, 0, tmp7, 1),
+            ]);
+            // The second, and each row quantised.
+            let (tmp0, tmp7) = (vaddq_s16(d[0], d[7]), vsubq_s16(d[0], d[7]));
+            let (tmp1, tmp6) = (vaddq_s16(d[1], d[6]), vsubq_s16(d[1], d[6]));
+            let (tmp2, tmp5) = (vaddq_s16(d[2], d[5]), vsubq_s16(d[2], d[5]));
+            let (tmp3, tmp4) = (vaddq_s16(d[3], d[4]), vsubq_s16(d[3], d[4]));
+            let (tmp10, tmp13) = (vaddq_s16(tmp0, tmp3), vsubq_s16(tmp0, tmp3));
+            let (tmp11, tmp12) = (vaddq_s16(tmp1, tmp2), vsubq_s16(tmp1, tmp2));
+            let (z3, z4) = (vaddq_s16(tmp4, tmp6), vaddq_s16(tmp5, tmp7));
+            let w3 = twice!(z3, k 4, z4, k 5);
+            let w4 = twice!(z3, k 5, z4, k 6);
+            macro_rules! odd {
+                ($w:ident, $a:expr, $i:literal, $b:expr, $j:literal) => {{
+                    let w = twice!($a, l $i, $b, l $j);
+                    vraddhn_high_s32(vraddhn_s32($w[0], w[0]), $w[1], w[1])
+                }};
+            }
+            let to = out.add(i) as *mut i16;
+            // Row `r`, quantised, to `out`. (What is divided is under 2^14; `Quant::mult15`.)
+            macro_rules! row {
+                ($r:literal, $x:expr) => {{
+                    let x = $x;
+                    let of = |t: &[i16; 64]| vld1q_s16(t[$r * 8..$r * 8 + 8].as_ptr());
+                    let n = vshlq_s16(vqdmulhq_s16(vaddq_s16(vabsq_s16(x), of(&q.half15)), of(&q.mult15)), of(&q.shift15));
+                    let sign = vshrq_n_s16::<15>(x);
+                    let v = vsubq_s16(veorq_s16(n, sign), sign);
+                    vst1q_s16(to.add($r * 8), v);
+                    v
+                }};
+            }
+            let c0 = row!(0, vrshrq_n_s16::<2>(vaddq_s16(tmp10, tmp11)));
+            let c1 = row!(1, odd!(w4, tmp4, 1, tmp7, 5));
+            let c2 = row!(2, narrow::<15>(sum!(tmp13, k 0, tmp12, k 1)));
+            let c3 = row!(3, odd!(w3, tmp5, 3, tmp6, 4));
+            let c4 = row!(4, vrshrq_n_s16::<2>(vsubq_s16(tmp10, tmp11)));
+            let c5 = row!(5, odd!(w4, tmp5, 2, tmp6, 3));
+            let c6 = row!(6, narrow::<15>(sum!(tmp13, k 1, tmp12, k 2)));
+            let c7 = row!(7, odd!(w3, tmp4, 0, tmp7, 1));
+            // Which aren't zero: a byte each, put in order, then a bit each, added side by side.
+            let bytes = |a, b| vreinterpretq_u8_s8(vqmovn_high_s16(vqmovn_s16(a), b));
+            let all = uint8x16x4_t(bytes(c0, c1), bytes(c2, c3), bytes(c4, c5), bytes(c6, c7));
+            let some = |of: uint8x16_t| {
+                let v = vqtbl4q_u8(all, of);
+                vandq_u8(vtstq_u8(v, v), bit)
+            };
+            let sums = vpaddq_u8(vpaddq_u8(some(order.0), some(order.1)), vpaddq_u8(some(order.2), some(order.3)));
+            *used.add(i) = vgetq_lane_u64::<0>(vreinterpretq_u64_u8(vpaddq_u8(sums, sums)));
+        }
     }
 
-    /// Sixteen pixels a step.
+    /// Sixteen pixels a step. (The three factors of each sum come to 65536 or 0, so it is one
+    /// of red and blue, both less green.)
     pub unsafe fn convert(rgb: &[u8], y: &mut [u8], cb: &mut [u8], cr: &mut [u8]) {
+        static BY: [i16; 4] = [19595, 7471, 11059, 5329];
         let n = rgb.len() / 3;
         assert!(y.len() >= n && cb.len() >= n && cr.len() >= n);
-        let middle = vdupq_n_u32((128 << 16) + 32767);
+        let k = vld1_s16(std::ptr::addr_of!(BY).read_volatile().as_ptr());
+        let middle = vdupq_n_s32((128 << 16) + 32767);
         let mut x = 0;
         while x + 16 <= n {
-            let px = vld3q_u8(rgb.as_ptr().add(x * 3));
-            let half = |r: uint16x8_t, g: uint16x8_t, b: uint16x8_t| {
-                let four = |r: uint16x4_t, g: uint16x4_t, b: uint16x4_t| {
-                    let y = vmlal_n_u16(vmlal_n_u16(vmull_n_u16(r, 19595), g, 38470), b, 7471);
-                    let cb = vmlsl_n_u16(vmlsl_n_u16(vmlal_n_u16(middle, b, 32768), r, 11059), g, 21709);
-                    let cr = vmlsl_n_u16(vmlsl_n_u16(vmlal_n_u16(middle, r, 32768), g, 27439), b, 5329);
-                    (vrshrn_n_u32::<16>(y), vshrn_n_u32::<16>(cb), vshrn_n_u32::<16>(cr))
-                };
-                let low = four(vget_low_u16(r), vget_low_u16(g), vget_low_u16(b));
-                let high = four(vget_high_u16(r), vget_high_u16(g), vget_high_u16(b));
-                (vcombine_u16(low.0, high.0), vcombine_u16(low.1, high.1), vcombine_u16(low.2, high.2))
+            let uint8x16x3_t(r, g, b) = vld3q_u8(rgb.as_ptr().add(x * 3));
+            let half = |red: int16x8_t, blue: int16x8_t| {
+                let (r, b) = (vget_low_s16(red), vget_low_s16(blue));
+                let y = vrshrn_n_s32::<16>(vmlal_lane_s16::<1>(vmull_lane_s16::<0>(r, k), b, k));
+                let y = vrshrn_high_n_s32::<16>(y, vmlal_high_lane_s16::<1>(vmull_high_lane_s16::<0>(red, k), blue, k));
+                let cb = vaddhn_s32(vmlsl_lane_s16::<2>(vshll_n_s16::<15>(b), r, k), middle);
+                let cb = vaddhn_high_s32(cb, vmlsl_high_lane_s16::<2>(vshll_high_n_s16::<15>(blue), red, k), middle);
+                let cr = vaddhn_s32(vmlsl_lane_s16::<3>(vshll_n_s16::<15>(r), b, k), middle);
+                let cr = vaddhn_high_s32(cr, vmlsl_high_lane_s16::<3>(vshll_high_n_s16::<15>(red), blue, k), middle);
+                (vreinterpretq_u8_s16(y), vreinterpretq_u8_s16(cb), vreinterpretq_u8_s16(cr))
             };
-            let low = |v| vmovl_u8(vget_low_u8(v));
-            let a = half(low(px.0), low(px.1), low(px.2));
-            let b = half(vmovl_high_u8(px.0), vmovl_high_u8(px.1), vmovl_high_u8(px.2));
-            let bytes = |a, b| vuzp1q_u8(vreinterpretq_u8_u16(a), vreinterpretq_u8_u16(b));
-            vst1q_u8(y.as_mut_ptr().add(x), bytes(a.0, b.0));
-            vst1q_u8(cb.as_mut_ptr().add(x), bytes(a.1, b.1));
-            vst1q_u8(cr.as_mut_ptr().add(x), bytes(a.2, b.2));
+            let less = |c: uint8x16_t| vreinterpretq_s16_u16(vsubl_u8(vget_low_u8(c), vget_low_u8(g)));
+            let less_high = |c: uint8x16_t| vreinterpretq_s16_u16(vsubl_high_u8(c, g));
+            let (low, high) = (half(less(r), less(b)), half(less_high(r), less_high(b)));
+            // (The low byte of each: luma's is short of green's.)
+            vst1q_u8(y.as_mut_ptr().add(x), vaddq_u8(vuzp1q_u8(low.0, high.0), g));
+            vst1q_u8(cb.as_mut_ptr().add(x), vuzp1q_u8(low.1, high.1));
+            vst1q_u8(cr.as_mut_ptr().add(x), vuzp1q_u8(low.2, high.2));
             x += 16;
         }
         convert_row(&rgb[x * 3..], &mut y[x..], &mut cb[x..], &mut cr[x..]);

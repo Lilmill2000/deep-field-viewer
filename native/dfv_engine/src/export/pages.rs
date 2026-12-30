@@ -334,7 +334,7 @@ impl Hands<'_> {
                 let ours = req.part.is_none();
                 if ours {
                     // (Its own file is open now, and let go of before it is replaced.)
-                    if !target::same_file(self.out, &h.file) {
+                    if !target::same_file(self.out, &h.file).map_err(Refusal::Words)? {
                         target::check_there(self.out, None).map_err(Refusal::Words)?;
                     }
                     target::check_folder(self.out, req.folder_tried).map_err(Refusal::Words)?;
@@ -345,7 +345,7 @@ impl Hands<'_> {
                 pile.threads = req.threads.max(1);
                 pile.book = Some((Arc::new(Mutex::new(begun)), part, ours));
             }
-            if target::same_file(self.out, &h.file) {
+            if target::same_file(self.out, &h.file).map_err(Refusal::Words)? {
                 keeps_the_rest(h, f.one)?;
             }
             store = Some(first);

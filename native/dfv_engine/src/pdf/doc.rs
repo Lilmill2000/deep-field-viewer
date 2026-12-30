@@ -484,12 +484,10 @@ mod tests {
     use super::*;
     use crate::export::{self, formats, Refusal, Request};
     use crate::how::How;
+    use crate::pdf::tests::ALONE;
     use crate::store::Store;
 
     const BUDGET: Budget = Budget { ram: 8 << 30, workers: 2 };
-
-    /// Only one document is known as the last.
-    static ONE: Mutex<()> = Mutex::new(());
 
     /// Two pages: a red corner, and a green picture whose bytes are the file's last, behind
     /// more of nothing than is read into memory.
@@ -531,7 +529,8 @@ mod tests {
     /// written may be written again and have the same length and time: it is opened anew.
     #[test]
     fn a_file_written_again_at_once() {
-        let _one = lock(&ONE);
+        // Only one document is known as the last: no other test may open one meanwhile.
+        let _one = ALONE.write().unwrap_or_else(|p| p.into_inner());
         let file = std::env::temp_dir().join(format!("dfv_pdf_again_{}.pdf", std::process::id()));
         let pdf = |colour: &str| {
             let page = format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length 25 >>\nstream\n{colour} rg 0 0 20 20 re f \nendstream");
@@ -557,7 +556,8 @@ mod tests {
     /// after that hears so, though another open mapped it (a page shown, saved, or zoomed into).
     #[test]
     fn a_page_of_a_document_that_went_away() {
-        let _one = lock(&ONE);
+        // Only one document is known as the last: no other test may open one meanwhile.
+        let _one = ALONE.write().unwrap_or_else(|p| p.into_inner());
         let dir = std::env::temp_dir().join(format!("dfv_pdf_lost_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (file, out) = (dir.join("a.pdf"), dir.join("a.png"));

@@ -25,6 +25,14 @@ mod job;
 #[path = "common/job_linux.rs"]
 mod job;
 
+/// As `dfv_app` has it (main.rs): what is small and refused is answered from what is held
+/// back. (On Windows on Arm the C libraries take from the same heap as Rust, and empty it;
+/// GitHub, 2026-12-29: 288 and 600 bytes were refused, which ended the child. Linux and
+/// macOS: `job`.)
+#[cfg(windows)]
+#[global_allocator]
+static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
+
 const W: usize = 32;
 const H: usize = 20;
 
@@ -868,15 +876,18 @@ fn clib_low_memory_child() {
     let Some(step) = std::env::var(LOW).ok().map(|kb| kb.parse::<u64>().unwrap() << 10) else {
         return;
     };
+    dfv_engine::sys::guard();
     const MB: u64 = 1 << 20;
     let (w, h) = (1000, 700);
     let px = busy(w, h);
     let mut out = vec![0u8; px.len()];
     let mut back = vec![0u8; px.len()];
-    // The pool's threads that `POOL` uses, each held until all are there.
-    let all = std::sync::Barrier::new(POOL_TASKS);
-    dfv_core::api::pool_for(POOL_TASKS).in_place_scope(|s| {
-        for _ in 0..POOL_TASKS {
+    // The pool's threads that `POOL` uses, each held until all are there. (On one processor
+    // the pool has fewer: four never came, and the test waited for good.)
+    let threads = POOL_TASKS.min(dfv_core::api::pool_threads());
+    let all = std::sync::Barrier::new(threads);
+    dfv_core::api::pool_for(threads).in_place_scope(|s| {
+        for _ in 0..threads {
             s.spawn(|_| {
                 all.wait();
                 grow_stack();

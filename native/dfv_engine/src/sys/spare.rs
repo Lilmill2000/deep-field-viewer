@@ -67,7 +67,10 @@ impl<T> Spin<T> {
         Spin { held: AtomicBool::new(false), of: UnsafeCell::new(of) }
     }
 
-    /// `f` with what it locks; None when another thread had it for `tries` looks.
+    /// `f` with what it locks; None when another thread had it for `tries` looks, or has it for good:
+    /// Windows ends all other threads before what is to be done at the end of the program, wherever
+    /// they are, and one of them may have held this. (The last thread then looked for
+    /// ever, on a core of its own: seen on 2026-12-29 after an `abort`, P6-N3i.)
     pub(super) fn with<R>(&self, tries: usize, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         for i in 0..tries {
             if self.held.compare_exchange_weak(false, true, Acquire, Relaxed).is_ok() {
@@ -77,7 +80,13 @@ impl<T> Spin<T> {
                 return Some(r);
             }
             // (The thread that has it may have to wait for this one's core.)
-            if i % 64 == 63 { std::thread::yield_now() } else { std::hint::spin_loop() }
+            if i % 64 != 63 {
+                std::hint::spin_loop();
+            } else if super::is_ending() {
+                return None;
+            } else {
+                std::thread::yield_now();
+            }
         }
         None
     }
@@ -306,8 +315,11 @@ pub fn refused(again: &dyn Fn() -> *mut u8) -> *mut u8 {
         return null_mut();
     }
     let waits = own.is_some();
+    let from = std::time::Instant::now();
     for i in 0usize.. {
-        if !waits && (i == 500 || UNASKED.load(Acquire) == 0) {
+        // (By the clock: 500 sleeps of 1 ms took 5 to 8 s where all processors were busy, and a DNG
+        // is refused more than once. Twenty looks at the least.)
+        if !waits && (i >= 20 && from.elapsed().as_millis() >= 500 || UNASKED.load(Acquire) == 0) {
             break;
         }
         let ptr = again();
@@ -545,12 +557,72 @@ impl Drop for Work<'_> {
     }
 }
 
+#[cfg(all(test, windows))]
+mod ending {
+    use super::*;
+
+    /// What the program ends with if all went as it should: the last thread has asked.
+    pub const ASKED: i32 = 77;
+    static ASKS: AtomicBool = AtomicBool::new(false);
+
+    /// Windows calls it as the program ends, when there is no other thread any more.
+    #[used]
+    #[unsafe(link_section = ".CRT$XLD")]
+    static LAST: unsafe extern "system" fn(*mut u8, u32, *mut u8) = last;
+
+    unsafe extern "system" fn last(_: *mut u8, why: u32, _: *mut u8) {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        if why == 0 && ASKS.load(Acquire) {
+            let refused = block(Layout::new::<u64>()).is_null();
+            // SAFETY: a plain call.
+            let _ = unsafe { TerminateProcess(GetCurrentProcess(), if refused { ASKED as u32 } else { 1 }) };
+        }
+    }
+
+    #[test]
+    #[ignore = "ends the program: tests::the_last_thread_waits_for_none_that_has_gone runs it"]
+    fn ends_with_a_lock_held() {
+        // SAFETY: a static that nobody writes to. (Read, so that the linker keeps it.)
+        unsafe { (&raw const LAST).read_volatile() };
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            GAPS.with(1, |_| {
+                tell.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            })
+        });
+        told.recv().unwrap();
+        ASKS.store(true, Release);
+        std::process::exit(2);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// The tests here use the one there is.
     static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A program that ends while one of its threads has a lock of `spare`'s ends all the same,
+    /// though what is done last asks for it. (It looked for it for ever, at full speed.)
+    #[cfg(windows)]
+    #[test]
+    fn the_last_thread_waits_for_none_that_has_gone() {
+        use std::os::windows::process::CommandExt;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "--ignored", "sys::spare::ending::ends_with_a_lock_held"]).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = child.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+        let from = std::time::Instant::now();
+        while child.try_wait().unwrap().is_none() && from.elapsed().as_secs() < 30 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let ended = child.try_wait().unwrap();
+        if ended.is_none() {
+            child.kill().unwrap();
+        }
+        assert_eq!(ended.expect("it goes on for ever").code(), Some(ending::ASKED));
+    }
 
     /// The others stop all work there is, also that of the tests beside them.
     #[test]
