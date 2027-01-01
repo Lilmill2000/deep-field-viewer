@@ -196,6 +196,14 @@ RECIPES = [
                Shim("dfv_dav1d_shim", "dav1d_shim.c",
                     include=("b", "s", "s/include/dav1d", "s/include", "b/include/dav1d", "b/include"),
                     flags=("-std=c99",))),
+        # Two faults of its memory that 1.6.0 (22 Dec 2026) mends, as it mends them (1 Jan 2027): a row written below the
+        # block where a movement points just above the picture (cb287e947e), and 16 bytes read at the end of the loop
+        # filter's levels, which had room for 3 more (cc82b78aea). 1.6.0 itself has other threads than dav1d_shim.c knows.
+        edits=(*((f"src/x86/{file}.asm", "    cmp             topextq, bhq\n    cmovg           topextq, r3\n",
+                  "    cmp             topextq, bhq\n    cmovns          topextq, r3\n")
+                 for file in ("mc_avx2", "mc_sse", "mc16_avx2", "mc16_sse")),
+               ("src/decode.c", "dav1d_alloc_aligned(ALLOC_LF, 2 * level_bytes + 3, 64)",
+                "dav1d_alloc_aligned(ALLOC_LF, 2 * level_bytes + 16, 64)")),
     ),
     # JPEG XL decoder and encoder (4.4, 5.3) with highway, brotli and skcms
     # in the places of its submodules. The options are section 9's, checked
@@ -890,6 +898,25 @@ void *dfv_aom_zeroed(size_t align, size_t size) {
                     flags=("-std=c11", "-DOPJ_STATIC", "-DMUTEX_win32")),
                Shim("dfv_probe_openjp2", "probe_openjp2.c", include=("s/src/lib/openjp2", "b/src/lib/openjp2"),
                     flags=("-std=c11", "-DOPJ_STATIC")),),
+        # A damaged file could write past the end of a tile's list of parts (OSV-2025-219): upstream's 91d08b11a7 of
+        # 10 Feb 2026, which is in no release (1 Jan 2027: 2.5.4 is the newest, and the project isn't looked after any more).
+        edits=(("src/lib/openjp2/j2k.c",
+                """        l_cstr_index->tile_index[p_j2k->m_current_tile_number].tp_index[l_current_tile_part].end_header
+            =
+                l_current_pos;
+        l_cstr_index->tile_index[p_j2k->m_current_tile_number].tp_index[l_current_tile_part].end_pos
+            =
+                l_current_pos + p_j2k->m_specific_param.m_decoder.m_sot_length + 2;
+""",
+                """        if (l_cstr_index->tile_index[p_j2k->m_current_tile_number].tp_index &&
+                l_current_tile_part <
+                l_cstr_index->tile_index[p_j2k->m_current_tile_number].nb_tps) {
+            l_cstr_index->tile_index[p_j2k->m_current_tile_number].tp_index[l_current_tile_part].end_header
+                = l_current_pos;
+            l_cstr_index->tile_index[p_j2k->m_current_tile_number].tp_index[l_current_tile_part].end_pos
+                = l_current_pos + p_j2k->m_specific_param.m_decoder.m_sot_length + 2;
+        }
+"""),),
     ),
     # liblzma's decoders (LZMA in TIFF, 4.8). No threads: a strip is one
     # stream.

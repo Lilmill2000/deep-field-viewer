@@ -1,0 +1,18 @@
+THIRD-PARTY NOTICES
+==============================================================================
+
+What Deep Field Viewer contains of others' work, each part with its version,
+its source and its licence, word for word, is in one file for each system:
+
+  native/third_party/notices/windows.txt        Windows
+  native/third_party/notices/windows-arm64.txt  Windows on Arm
+  native/third_party/notices/linux-x64.txt      Linux, x86-64
+  native/third_party/notices/linux-arm64.txt    Linux, 64-bit Arm
+  native/third_party/notices/macos.txt          macOS
+
+Every download holds the one of its system, as licences.txt. They are made by
+native/third_party/notices.py from the sources themselves; nothing of them is
+repeated here. The crates that were changed for this program are in
+native/dfv_engine/vendor/ and native/dfv_app/vendor/, with the licence files
+that their packages hold. jxr-native's holds none: its licence is in the five
+files above.

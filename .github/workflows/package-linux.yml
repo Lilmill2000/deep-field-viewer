@@ -110,7 +110,7 @@ jobs:
           name: linux-program-${{ matrix.arch }}
           path: native/target/package/release/dfv_app
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   package:
     name: package (${{ matrix.arch }})

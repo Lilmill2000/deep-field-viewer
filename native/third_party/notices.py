@@ -55,6 +55,11 @@ PLAIN = {"MIT", "MIT-0", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Z
 COPYLEFT = re.compile(r"^(A?GPL|LGPL|MPL|EUPL|CDDL|EPL|OSL|CC-BY-SA|CECILL|QPL|SSPL|BUSL)\b(?!.*WITH)")
 COMMERCIAL = re.compile(r"commercial|proprietary", re.I)
 
+# Scripts of our own that comments name and that the public copy of this repository lacks (bench/tools/publish_snapshot.py).
+OWN_ELSEWHERE = {"dfv_export.py", "engine_compare.py", "format_check.py", "open_bench.py", "test_coarse_match.py", "test_low_memory_all.py",
+                 *(f"test_viewer_{n}.py" for n in ("coarse", "colour", "first_on_screen", "full_screen", "idle", "next", "paging", "placement", "raw",
+                                                     "reduced", "start", "status", "view"))}
+
 # What a licence's text says, in lower case with single spaces: how a file is known for what it is, whatever its name.
 MARKS = {
     "MIT": ("permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files",
@@ -649,6 +654,7 @@ class Notices:
         # The names of our own source files (of the Python program's and the tests', too: this script's own copy has them).
         ours = {f.name.lower() for root in (self.native, HERE.parents[1]) for g in ("*.*", "src/**/*.*", "dfv_engine/**/*.*", "dfv_app/**/*.*", "third_party/*.py", "ci/*.*",
                 "third_party/shim/*.*", "bench/**/*.*", "packaging/*.*", "tests*/*.py") for f in root.glob(g)}
+        ours |= OWN_ELSEWHERE
         foreign = re.compile(FOREIGN.replace("|rs|", "|").replace("|h|hh|hpp|", "|"))
         for root in ("src", "dfv_engine/src", "dfv_app/src", "third_party/shim"):
             for path in sorted((self.native / root).rglob("*")):

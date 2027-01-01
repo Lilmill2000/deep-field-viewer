@@ -1,5 +1,7 @@
 # Code signing policy
 
+**Version 2.0.0 is not signed yet.** This page says how later versions will be signed, if SignPath Foundation accepts the project.
+
 Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org)
 
 ## What is signed

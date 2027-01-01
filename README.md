@@ -2,7 +2,8 @@
 
 # Deep Field Viewer
 
-A fast Windows viewer for huge images, the multi-gigapixel TIFFs that space telescopes publish, with a crop tool that turns any part of one into a print file or a wallpaper. It opens and saves the other common image formats too (see [Formats](#formats)).
+A photo viewer and converter for Windows, macOS and Linux. It opens every image format in normal use (see [Formats](#formats)), from phone photos and camera RAW files to the multi-gigapixel TIFFs that space telescopes publish, and it converts them to any format it can write. A crop tool turns any part of a picture into a print file or a wallpaper.
+<!-- row: PHASE6_DESIGN 1.1 (systems, the wording about formats), 4.4 (crop tool) -->
 
 <br clear="left">
 
@@ -10,148 +11,291 @@ A fast Windows viewer for huge images, the multi-gigapixel TIFFs that space tele
 
 ## Why
 
-Most viewers either refuse a 50,000 px TIFF or take ten seconds or more to open it, because they decompress it on a single CPU core. Deep Field Viewer decodes it on every core at once into memory and builds a zoom pyramid as it goes, so a 4 GB image is on screen in about 1.5 seconds and zooms and pans with no waiting.
+Many programs read a picture on a single CPU core and refuse the ones that are too big for memory. Deep Field Viewer does most of its reading, shrinking and saving on all cores, and most pictures that don't fit into memory are shown at a smaller size and saved from the file itself.
+<!-- row: PHASE6_DESIGN 6.3 (notes of F20a and F20b), native/dfv_engine/src/budget.rs (cores) -->
 
-| 45,680 × 28,406 px deflate TIFF (3.9 GB of pixels) | Typical single-core viewer | Deep Field Viewer |
+These are times for the whole job on the command line, from starting the program to the finished file:
+
+| Picture | to JPEG | to PNG | to TIFF |
+|---|---|---|---|
+| JPEG photo, 5,202 × 3,464 px (18 MP) | 0.05 s | 0.05 s | 0.07 s |
+| PNG, 10,800 × 7,200 px (78 MP) | 0.19 s | 0.23 s | 0.22 s |
+| Canon CR2 RAW, 5,184 × 3,456 px (18 MP) | 0.10 s | 0.10 s | 0.12 s |
+
+*Measured on 30 December 2026 on a Ryzen 9 9950X3D (16 cores, 32 threads) while other programs were running, with each format's usual settings. The middle one of 7 runs. A PC with fewer cores takes longer.*
+
+The same kind of job against other programs, on GitHub's test machines. The table says how many times as fast Deep Field Viewer was as the fastest of the others:
+
+| 24-megapixel picture | Windows 11 on Arm | Mac, Apple silicon | Mac, Intel | Linux, x86 | Linux, Arm |
+|---|---|---|---|---|---|
+| JPEG to PNG | 2.5× | 2.3× | 2.6× | 10.7× | 11.4× |
+| JPEG to WebP | 4.6× | 2.5× | 3.2× | 2.6× | 4.4× |
+| PNG to JPEG | 4.0× | 2.3× | 4.9× | 5.4× | 4.9× |
+| TIFF to JPEG | 6.5× | 3.3× | 5.7× | 3.2× | 3.4× |
+| WebP to PNG | 2.4× | 1.8× | 2.1× | 6.1× | 6.5× |
+| JPEG to a JPEG of half the size | 3.0× | 2.2× | 2.3× | 2.1× | 2.3× |
+| 100 small JPEGs to JPEG | 1.7× | 1.7× | 1.9× | 2.3× | 2.1× |
+
+*Measured on 30 December 2026 on machines with 4 cores (the Apple silicon Mac: 3), on pictures made for the test (the 100 small ones have 2 megapixels each). Each system was tried twice, and the lower result is shown. The others were Windows' own codecs and ImageMagick 7.1.2 on Windows, sips on both Macs, ImageMagick 7.1.2 and libvips 8.19 on the Apple silicon Mac, ImageMagick 6.9.12 and libvips 8.15.1 on Linux, and cwebp and dwebp for WebP: all of them command-line tools or program libraries that convert pictures. All were set to about the same quality, and to PNG files of about the same size. Only sips can't be set as closely: its JPEGs were about half as large again as ours. An ordinary Windows PC was not among these machines.*
+
+HEIC is not in this table, because on Linux and on Macs we are not faster at converting it: turning one into a JPEG takes as long as with the others on Linux, and about as long as with Apple's sips on a Mac with Apple silicon (in one of two tries a little longer).
+
+And opened in the window, against seven other viewers on a Windows PC, in seconds from starting the program to the whole picture on the screen:
+
+| Picture | Deep Field Viewer | The fastest other |
 |---|---|---|
-| Open to full resolution | ~11 s | ~1.5 s |
-| Export a 36 × 24 in print at 300 PPI (JPEG) | ~12 s | ~1.8 s |
-| Export a 1920 × 1080 wallpaper | ~9 s | ~0.7 s |
+| JPEG photo, 12 MP | 0.06 s | 0.17 s (FastStone) |
+| JPEG photo, 18 MP | 0.06 s | 0.34 s (XnView MP) |
+| HEIC photo, 18 MP | 0.10 s | 0.43 s (XnView MP) |
+| Canon CR2 RAW, 18 MP (the JPEG that the camera put in it) | 0.06 s | 0.32 s (XnView MP) |
+| PNG, 78 MP | 0.12 s | 0.96 s (IrfanView) |
+| TIFF, 604 MP | 0.28 s | 4.93 s (IrfanView) |
+| The next picture in a folder of JPEGs, 18 MP each, from the key press | 0.022 s | 0.030 s (nomacs) |
 
-*Measured with version 1.0 on a 16-core / 32-thread Ryzen 9 9950X3D. Fewer cores means slower loading, but it still scales with whatever the PC has.*
-
-### What version 1.1 made faster
-
-Version 1.1 adds `dfv_core.dll`, a small library of the app's own written in Rust, that does on every core what used to run on one: reading and writing PNG, reading and writing JPEG with restart markers, the half-size copies of the zoom pyramid, and the resizing and turning of crops. The app works without it, only slower; the "without" column is what runs then.
-
-| 10800 × 7200 px RGB picture (78 MP) | Without dfv_core.dll | With it |
-|---|---|---|
-| Open a PNG saved by another program | 0.77 s | 0.08 s |
-| Open a JPEG with restart markers (every JPEG this app saves) | 0.51 s | 0.06 s |
-| Save the whole picture as JPEG, quality 95 | 0.30 s | 0.04 s |
-| Save the whole picture as PNG | 0.26 s (126 MB) | 0.07 s (108 MB) |
-| Shrink 3.3× in linear light and save as TIFF | 0.36 s | 0.06 s |
-
-| galactic-center.tif, 48,751 × 53,910 px (6 GB file) | Without dfv_core.dll | With it |
-|---|---|---|
-| Save the whole picture as PNG | 9.6 s | 3.6 s |
-| Shrink 3.3× in linear light and save as TIFF | 12.4 s | 1.0 s |
-| Turned crop (7.3°) saved as TIFF | 1.4 s | 0.5 s |
-
-Other formats read on every core through their own libraries: a 10800 × 7200 AVIF opens in about 0.2 s (through libvips alone it takes 2.8 s), and a half-float OpenEXR of that size in 0.8 s.
-
-*Measured on the same Ryzen 9 9950X3D (16 cores, 32 threads; the app uses 28 worker threads there), best of 5 runs with the two roads alternating, while other programs were running. JPEGs without restart markers (most cameras' and other programs' files) still open through libvips, at about the same speed as before: 0.45 s for a 10800 × 7200 one.*
+*Measured on 1 January 2027 on the same Ryzen 9 9950X3D, with a screen of 1920 × 1080 and 60 pictures a second. The middle one of 5 runs (the 604-megapixel TIFF: 3; the next picture: 17 key presses), the files already in the PC's memory. The others were Windows Photos, Paint, IrfanView 4.76, XnView MP 1.12.3, FastStone 8.5, ImageGlass 10.0.6 and nomacs 3.22.5. Photos and Paint did not show the 604-megapixel TIFF, and Paint doesn't open CR2. ImageGlass does show that TIFF, but it was not timed here, because its update window lay over the picture (in our earlier tests it took 19 to 24 s); and it did not react to the key that our test pressed for the next picture (Page Down). ImageGlass 10.1, out since 18 December, was not tested. On a PC with fewer cores the lead is smaller.*
+<!-- row: docs/GATE6.md, section 3, "On the PC's screen" -->
+<!-- row: docs/GATE6.md, section 3 (GitHub's Speed run 52824245088); PHASE6_DESIGN 9.6, "R6, second part" for the first table -->
 
 ## Features
 
 **Viewing**
-- Scroll to zoom at the cursor, from the whole image down to single pixels; drag to pan
+- Scroll to zoom at the cursor, from the whole picture down to single pixels; drag to pan
 - Double-click to switch between 100% and fit; full screen (F11)
-- PgUp / PgDn steps through the other images in the folder (a file that won't open is passed over on the next press)
+- PgUp / PgDn steps through the other pictures in the folder
+- Animations play by themselves (GIF, WebP, animated PNG, AVIF, JPEG XL); Space pauses them
+- Files with several pages show a page count, and Ctrl+PgUp / PgDn turns the page (TIFF, PDF and others)
+- SVG drawings and PDF pages are drawn again as you zoom in, so they stay sharp
 - Pixel coordinates and RGB values under the cursor
-- Colour-managed display: a picture with a colour profile (Adobe RGB, Display P3, ProPhoto and so on) is shown converted to sRGB, so its colours look as meant on an ordinary monitor
+- A picture with a colour profile (Adobe RGB, Display P3, ProPhoto and so on) is shown in its right colours. HDR photos in HEIC, AVIF and JPEG XL are brought into the range of an ordinary screen
 - A damaged or cut-short file is shown as far as it can be read, with a warning in the status line
-- Drag and drop, and "Open with" from Explorer
+- Drag and drop, and "Open with" from your file manager
+<!-- row: PHASE6_DESIGN 4.4 (V14, V15), 5.1 (F11, F23), 5.3 (F7, F18, F19), 6.2 (F8, F8b); keys: native/dfv_app/src/viewer/app_input.rs -->
 
 **Crop and export** (press **C**)
 
 ![Crop tool with a turned 4K wallpaper box](docs/crop.jpg)
 
-- **Print:** pick a size in inches (8 × 10 up to 48 × 96, or custom) and a PPI, or keep every source pixel. It shows the real detail you'll get at that size and warns about upsampling or a PPI that's too low for a print lab.
-- **Screen / wallpaper:** pick a resolution (Full HD, 4K, 5K, 8K, ultrawide, phone…) or type your own.
-- Turn the crop box to any angle by dragging its handle (Shift snaps to 15°) or typing the angle; the export is straightened.
-- Thirds grid, and a ¼" trim-safe line that shows what a print lab's edge trim may cut off.
-- Save in any format of the [Save](#formats) column. Lossy formats get a quality setting (one scale for all of them: 90 means about what JPEG quality 90 gives) and, where the format has one, a lossless choice. JPEGs are saved without chroma subsampling.
-- Lanczos resampling, with optional linear-light downsampling that keeps faint stars brighter.
-- Colour profiles: sRGB and Adobe RGB are kept, anything else is converted to sRGB, and untagged images are tagged as sRGB.
+- **Resolution:** pick a screen (Full HD, 4K, 5K, 8K, ultrawide, phone and others) or type your own size in pixels.
+- **Print:** pick a size in inches (8 × 10 up to 48 × 96, or custom) and a PPI, or keep every source pixel. It shows the real detail you get at that size.
+- **Freeform:** drag the edges of the box to any shape.
+- Turn the crop box to any angle by dragging its handle (Shift snaps to 15°) or by typing the angle. The export is straightened.
+- A thirds grid, and a ¼" trim-safe line that shows what a print lab's edge trim may cut off.
+- A preview of the result before you save it, with the settings you chose.
+- Linear-light shrinking, if you want it: it keeps faint stars brighter.
+- Drop several files or a folder on the open panel to convert them all. They go into a folder named Converted beside the first one, and no file that is there is overwritten.
 
-**Save as** (**Ctrl+S**) saves the whole picture, every pixel, in another format. Typing an extension (`.webp`, `.jxl` …) picks the format; otherwise the type chosen in the dialog does.
+**Save as** (**Ctrl+S**) saves the whole picture, every pixel, in another format.
+
+**What a saved file keeps**
+- Transparency, up to 16 bits per channel or floating point, the colour profile, and the photo's details (EXIF, XMP, IPTC), wherever the new format can hold them. The [second table](#formats) says which can. What gets lost is told in one line.
+- Animations stay animations in GIF, WebP and PNG. All pages of a file are kept in TIFF and PDF.
+- The place where a photo was taken is kept too. Tick **Remove location** to leave it out, or **Remove all details** to leave out everything.
+<!-- row: PHASE6_DESIGN 6.1 to 6.5 (E5, F15, M2, B2), words: native/dfv_app/src/viewer/tools/words.rs -->
+
+### On the command line
+
+The same program converts without opening a window. In PowerShell, in the folder where the program is (`%LOCALAPPDATA%\Programs\Deep Field Viewer` after an installation):
+
+```powershell
+& ".\Deep Field Viewer" convert photo.heic photo.jpg
+& ".\Deep Field Viewer" convert C:\Photos --to webp --out C:\Converted --recurse
+& ".\Deep Field Viewer" convert scan1.png scan2.png --out both.pdf
+& ".\Deep Field Viewer" info photo.jpg
+& ".\Deep Field Viewer" --help
+```
+
+On Linux the program is called `dfv` (`dfv convert photo.heic photo.jpg`). On a Mac it is inside the app: `"/Applications/Deep Field Viewer.app/Contents/MacOS/Deep Field Viewer" convert photo.heic photo.jpg`.
+<!-- row: PHASE6_DESIGN 6.5 and 7.4 (R9, R3, R4); native/dfv_app/src/args.rs -->
 
 ## Formats
 
-Everything is opened into an **8 bits per channel RGB** picture, and saved from it:
+<!-- formats: made by packaging/readme_formats.py from the program's own list; don't edit it by hand -->
+It opens 47 kinds of picture, by 108 file extensions, and saves in 31 formats.
 
-- 16-bit pictures (other than FITS) keep their top 8 bits. Saving a 16-bit original says that it is saved with 8 bits per channel.
-- Floating-point pictures (OpenEXR, Radiance HDR, PFM) go through the sRGB curve; values above 1 are clipped, there is no tone mapping.
-- FITS files, and TIFFs that don't say which number is white (floats outside 0–1, 32-bit, signed), are scaled from their darkest to their brightest pixels; data that is still linear (a dark sky with a few bright stars) gets the usual astronomy auto-stretch.
-- Transparency is laid on white. Grey pictures are shown and saved as RGB.
-- Only the first page of a multi-page file and the first frame of an animation are read.
+| Format | Extensions | Open | Save as |
+| --- | --- | --- | --- |
+| JPEG | .jpg .jpeg .jpe .jfif .mpo | yes | .jpg .jpeg .jpe .jfif |
+| PNG | .png | yes | .png |
+| APNG | .apng | yes | .apng |
+| TIFF | .tif .tiff .btf .tf8 | yes | .tif .tiff |
+| WebP | .webp | yes | .webp |
+| GIF | .gif | yes | .gif |
+| AVIF | .avif .avifs | yes | .avif |
+| JPEG XL | .jxl | yes | .jxl |
+| HEIC | .heic .heif .hif .heics | yes | no |
+| JPEG 2000 | .jp2 .j2k .j2c .jpc .jpf .jpx .jph | yes | .jp2 .j2k |
+| JPEG XR | .jxr .wdp .hdp | yes | .jxr .wdp .hdp |
+| Camera RAW | .dng .cr2 .cr3 .nef .nrw .arw .srf .sr2 .raf .orf .rw2 .pef .srw .erf .kdc .dcr .mrw .3fr .x3f .crw .rwl .iiq .mos .mef .fff .gpr .raw | yes | no |
+| BMP | .bmp .dib | yes | .bmp .dib |
+| TGA | .tga | yes | .tga |
+| QOI | .qoi | yes | .qoi |
+| PPM | .ppm .pgm .pbm .pnm | yes | .ppm .pnm .pgm |
+| ICO | .ico | yes | .ico |
+| FITS | .fits .fit .fts | yes | .fits .fit .fts |
+| SVG | .svg .svgz | yes | no |
+| Photoshop | .psd .psb | yes | .psd |
+| OpenEXR | .exr | yes | .exr |
+| Radiance HDR | .hdr | yes | .hdr |
+| PDF | .pdf | yes | .pdf |
+| JPEG-LS | .jls | yes | .jls |
+| PCX | .pcx | yes | .pcx |
+| CUR | .cur | yes | .cur |
+| DDS | .dds | yes | .dds |
+| PFM | .pfm | yes | .pfm |
+| PAM | .pam | yes | .pam |
+| ICNS | .icns | yes | .icns |
+| SGI | .sgi .rgb .bw | yes | .sgi |
+| XBM | .xbm | yes | .xbm |
+| XPM | .xpm | yes | .xpm |
+| Sun raster | .ras | yes | no |
+| IM | .im | yes | no |
+| MSP | .msp | yes | no |
+| DCX | .dcx | yes | no |
+| BLP | .blp | yes | no |
+| Photo CD | .pcd | yes | no |
+| WBMP | .wbmp | yes | .wbmp |
+| DPX | .dpx | yes | no |
+| IFF | .iff .lbm .ilbm | yes | no |
+| XCF | .xcf | yes | no |
+| DICOM | .dcm .dicom | yes | no |
+| ANI | .ani | yes | no |
+| PICT | .pict .pct | yes | no |
+| EPS | .eps .epsi .epsf | yes | no |
 
-| Format | Extensions | Open | Save | Notes |
-|---|---|---|---|---|
-| TIFF, BigTIFF | .tif .tiff .btf .tf8 | ✓ | ✓ LZW | Grey and RGB TIFFs in strips or tiles (deflate, LZW, Zstandard, LZMA, PackBits, LERC, JPEG 2000, JPEG XL, WebP, uncompressed …) are read on every core; other layouts through libvips or tifffile. |
-| JPEG | .jpg .jpeg .jpe .jfif | ✓ | ✓ | Files with restart markers are read on every core, others through libvips. CMYK JPEGs are converted. Up to 65,500 px a side. |
-| PNG | .png | ✓ | ✓ lossless | Read and written on every core with dfv_core.dll. An animated PNG shows its first frame. |
-| APNG | .apng | first frame | | |
-| WebP | .webp | ✓ | ✓ lossy or lossless | Up to 16,383 px a side; lossy up to 150 megapixels. |
-| GIF | .gif | first frame | ✓ | 256 colours: photos show banding. |
-| AVIF | .avif | ✓ | ✓ lossy or lossless | Up to 16,384 px a side. Slow to write and needs a lot of memory for it. |
-| HEIC / HEIF | .heic .heif | ✓ with codecs | | Decoded by Windows: needs Microsoft's **HEIF Image Extensions** and **HEVC Video Extensions** from the Microsoft Store. |
-| JPEG XL | .jxl | ✓ | ✓ lossy or lossless | |
-| JPEG 2000 | .jp2 .j2k .j2c .jpc .jpf .jpx | ✓ | ✓ .jp2, lossy or lossless | |
-| JPEG XR | .jxr .wdp .hdp | ✓ | ✓ | |
-| JPEG-LS | .jls | ✓ | | |
-| FITS | .fits .fit .fts | ✓ | ✓ 8-bit RGB cube | The first image in the file, including tile-compressed ones (Rice, GZIP, as fpack writes them). |
-| Photoshop | .psd .psb | ✓ | | The flattened picture Photoshop stores in the file (8, 16 or 32 bits; RGB, grey, duotone, CMYK; Lab shown as its lightness); layers are not read. |
-| Camera RAW | .dng .cr2 .cr3 .nef .nrw .arw .srf .sr2 .raf .orf .rw2 .pef .srw .erf .kdc .dcr .mrw .3fr .x3f | ✓ with codec | | Decoded by Windows: needs Microsoft's free **Raw Image Extension** from the Microsoft Store. Cameras newer than the extension may not open. |
-| OpenEXR, Radiance HDR, PFM | .exr .hdr .pfm | ✓ | | See the floating-point note above. |
-| BMP | .bmp .dib | ✓ | ✓ uncompressed | Up to 32,767 px a side. |
-| TGA | .tga | ✓ | ✓ uncompressed | |
-| QOI | .qoi | ✓ | ✓ lossless | Up to about 400 megapixels. |
-| Netpbm | .ppm .pgm .pbm .pnm .pam | ✓ | ✓ .ppm | |
-| DDS | .dds | ✓ | | |
-| Icons | .ico .cur .icns | ✓ | ✓ .ico | An ICO is saved as one 256 × 256 px icon, the picture shrunk onto it. |
-| Older formats | .pcx .sgi .rgb .bw .ras .xbm .xpm .im .msp .dcx .blp .pcd | ✓ | | Through Pillow. |
-| SVG | .svg | ✓ | | Drawn as pixels by libvips; a small drawing is drawn enlarged to about 4,000 px on its long side. |
-| PDF | | | ✓ one page | Write-only: one page at the size and PPI chosen. |
+What a saved file keeps:
+
+| Format | `KEY` | Loss | Transparency | Bits per channel | Colours | Colour profile | Photo details | Of several pictures |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| JPEG | `jpeg` | yes | no | 8 | all | kept | EXIF, XMP, IPTC | the first |
+| PNG | `png` | never | yes | 16 | all | kept | EXIF, XMP, IPTC | animation |
+| TIFF | `tiff` | never | yes | 32 (floating point) | all | kept | EXIF, XMP, IPTC | all pages |
+| WebP | `webp` | your choice | yes | 8 | all | kept | EXIF, XMP | animation |
+| GIF | `gif` | yes | on or off | 8 | 256 | made sRGB | XMP | animation |
+| AVIF | `avif` | your choice | yes | 10 | all | kept | EXIF, XMP | the first |
+| JPEG XL | `jxl` | your choice | yes | 32 (floating point) | all | made sRGB | EXIF, XMP | the first |
+| JPEG 2000 | `jp2` | your choice | yes | 16 | all | kept | EXIF, XMP, IPTC | the first |
+| JPEG XR | `jxr` | your choice | yes | 32 (floating point) | all | kept | EXIF, XMP, IPTC | the first |
+| BMP | `bmp` | never | no | 8 | all | made sRGB | no | the first |
+| TGA | `tga` | never | yes | 8 | all | made sRGB | no | the first |
+| QOI | `qoi` | never | yes | 8 | all | made sRGB | no | the first |
+| PPM | `ppm` | never | no | 16 | all | made sRGB | no | the first |
+| PGM | `pgm` | yes | no | 16 | grey only | made sRGB | no | the first |
+| ICO | `ico` | yes, shrunk to 256 px | yes | 8 | all | made sRGB | no | the first |
+| FITS | `fits` | never | no | 8 | all | made sRGB | no | the first |
+| Photoshop | `psd` | never | yes | 16 | all | kept | EXIF, XMP, IPTC | the first |
+| OpenEXR | `exr` | never | yes | 32 (floating point) | all | made sRGB | no | the first |
+| Radiance HDR | `hdr` | yes | no | 32 (floating point) | all | made sRGB | no | the first |
+| PDF | `pdf` | your choice | no | 8 | all | kept | no | all pages |
+| JPEG-LS | `jls` | never | no | 16 | all | made sRGB | no | the first |
+| PCX | `pcx` | never | no | 8 | all | made sRGB | no | the first |
+| CUR | `cur` | yes, shrunk to 256 px | yes | 8 | all | made sRGB | no | the first |
+| DDS | `dds` | never | yes | 8 | all | made sRGB | no | the first |
+| PFM | `pfm` | never | no | 32 (floating point) | all | made sRGB | no | the first |
+| PAM | `pam` | never | yes | 16 | all | made sRGB | no | the first |
+| ICNS | `icns` | yes, shrunk to 1,024 px | yes | 8 | all | kept | no | the first |
+| SGI | `sgi` | never | yes | 8 | all | made sRGB | no | the first |
+| XBM | `xbm` | yes | no | 8 | black and white only | made sRGB | no | the first |
+| XPM | `xpm` | yes | on or off | 8 | 256 | made sRGB | no | the first |
+| WBMP | `wbmp` | yes | no | 8 | black and white only | made sRGB | no | the first |
+<!-- formats: end -->
+
+`KEY` is the name on the command line (`--to KEY`). **Loss** says whether an ordinary photo with 8 bits per channel comes back changed. Icons are square: a larger picture is shrunk to the size in the table, and the rest of the square is left empty or white. OpenEXR rounds each value a little, too little to change a colour of 8 bits. A picture with more bits or with transparency also loses what the format has no room for. Pictures with transparency are laid on white where the format has none. "Made sRGB" means that the colours are converted to sRGB, and no profile is put into the file.
+
+Some notes:
+
+- **HEIC** is read by a decoder that the system has. macOS has one. Windows needs Microsoft's **HEIF Image Extensions** and **HEVC Video Extensions** from the Microsoft Store. Linux needs the package libheif with its HEVC decoder libde265. <!-- row: PHASE6_DESIGN 5.1, notes of P6-F11 -->
+- **Camera RAW** needs nothing else on any system. The camera's own preview is shown first when it is large enough. The sensor's data is read when you zoom past 100%, crop or save. Not every camera could be tried. <!-- row: PHASE6_DESIGN 5.2, F10 and F10b -->
+- **Photoshop** files show the flattened picture stored in them, not the layers. **EPS** shows the preview stored in the file. **PICT** shows the photos inside it, not drawings. **Photo CD** is read up to 768 × 512 px. <!-- row: PHASE6_DESIGN 9.7, F14, F17 and F2 -->
+- **FITS**, and TIFFs that don't say which number is white, are scaled from their darkest to their brightest pixels. Data that is still linear (a dark sky with a few bright stars) gets the usual astronomy stretch. <!-- row: native/dfv_engine/src/fits/mod.rs, native/dfv_engine/src/tiff/tone.rs -->
+- Not read: Krita, OpenRaster and PaintShop Pro files, WMF and EMF drawings, and PostScript pages. <!-- row: PHASE6_DESIGN 6.1, tier 3 -->
 
 ## Download
 
-**[⬇ Download the latest version](https://github.com/Lilmill2000/deep-field-viewer/releases/latest)** for 64-bit Windows 10 or 11. Nothing else is needed: Python and all the libraries are built in.
+**[⬇ Download the latest version](https://github.com/Lilmill2000/deep-field-viewer/releases/latest)**
 
-- **DeepFieldViewer-…-Setup.exe** (recommended, about 42 MB): run it and click through. It installs for your user account only (no admin password), adds a Start menu entry and puts Deep Field Viewer in the right-click **Open with** menu for every type in the table above. It does not change your default apps. You can uninstall it from **Settings > Apps**.
-- **DeepFieldViewer-…-Portable.zip** (about 64 MB): extract it anywhere, even a USB stick, and run `Deep Field Viewer.exe` inside. Nothing is installed. Either way the app takes about 150 MB on disk.
+**Windows** (64-bit Windows 10 or 11, or Windows 11 on Arm)
+- **DeepFieldViewer-…-Setup.exe** (recommended, 23 MB): run it and click through. It installs for your user account only (no admin password), adds a Start menu entry and puts Deep Field Viewer in the **Open with** menu for every type it opens. It does not change your default apps. It also updates version 1.1. It holds the programs for both kinds of PC and installs the right one, so you needn't know which yours is. You can uninstall it from **Settings > Apps**.
+- **DeepFieldViewer-…-Portable.zip** (17 MB): extract it anywhere, even a USB stick, and run `Deep Field Viewer.exe` inside. Nothing is installed. On Windows on Arm take **-Portable-arm64.zip**.
 
-> **"Windows protected your PC"?** Windows SmartScreen warns about new downloads until enough people have run them. Click **More info** > **Run anyway**. Releases are built from this source code by [GitHub Actions](.github/workflows/build.yml); see the [code signing policy](CODE_SIGNING_POLICY.md).
+Either way it takes about 40 MB on disk.
+<!-- row: PHASE6_DESIGN 7.4 (R2), 7.5 (Windows on Arm) and 1.3 (size of the program's folder) -->
 
-To make it your default TIFF viewer, right-click a `.tif` > **Open with** > **Choose another app** > **Deep Field Viewer** > **Always**.
+> **"Windows protected your PC"?** This version is not signed with a certificate, so Windows warns when you start it for the first time. Click **More info** > **Run anyway**. The downloads are built from this source code by [GitHub Actions](.github/workflows/package-windows.yml), not on somebody's PC.
 
-## Run from source
+**macOS** (11 or later, Intel and Apple silicon)
+- **DeepFieldViewer-…-macOS.dmg** (25 MB): open it and drag the app to Applications. It is not signed with an Apple certificate and not checked ("notarised") by Apple, so macOS refuses to open it the first time. Then open **System Settings > Privacy & Security**, scroll down and click **Open Anyway**. You do this once.
 
-If you'd rather run the Python code directly, you need **64-bit Windows 10 or 11** and **[Python 3.10 or newer](https://www.python.org/downloads/)** (64-bit; the releases and the tests use 3.14).
+**Linux** (64-bit x86 or Arm, X11 or Wayland)
+- **DeepFieldViewer-…-Linux-x64.AppImage** or **-arm64.AppImage** (17 to 18 MB): make it executable and run it. It needs FUSE. If it says that it can't mount, start it with `--appimage-extract-and-run`, or take the other file.
+- **DeepFieldViewer-…-Linux-x64.tar.gz** or **-arm64.tar.gz** (17 to 19 MB): unpack it and run `./dfv` inside. `INSTALL.txt` in it says how to put it in your menu.
+<!-- row: PHASE6_DESIGN 7.4, "R3 and R4, first part"; names: packaging/unix.py -->
 
-1. Download this repository (green **Code** button > **Download ZIP**, then extract it) or `git clone` it, and put the folder where you want it to live.
-2. In that folder, right-click **setup.ps1** > **Run with PowerShell**, or run:
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\setup.ps1
-   ```
+`SHA256SUMS.txt` on the download page has the checksum of each file.
+<!-- row: PHASE6_DESIGN 7.4 (R8), packaging/release.py -->
 
-Setup installs the libraries into a private `.venv` folder, builds `dfv_core.dll` if [Rust](https://rustup.rs) is installed (and says it skipped it if not), builds the small `Deep Field Viewer.exe` launcher, adds a Start menu shortcut, and adds the app to the **Open with** list for every type in the [Formats](#formats) table. It does not change your default apps.
+## Build from source
 
-No administrator rights are needed. To remove it, run `.\setup.ps1 -Uninstall` and then delete the folder.
+You need [Rust](https://rustup.rs) (with rustup), Python 3.11 or newer, Git, and the tools below for the C and C++ libraries.
 
-### Building dfv_core.dll
+**Windows:** the C compiler must be the MinGW GCC of [WinLibs](https://winlibs.com) in its msvcrt build. Microsoft's compiler can't be used. The tools are looked for in the folder that `DFV_TOOLS` names, else in `dev-tools` in your user folder, and there under these names:
 
-The Rust source is in `native\`. With Rust installed (`winget install Rustlang.Rustup`, or [rustup.rs](https://rustup.rs)):
+- `mingw64`: GCC 16.2 from WinLibs
+- `cmake`: CMake 4.5.1
+- `nasm-3.02`: NASM 3.02
+
+[fetch.sh](native/ci/windows-tools/fetch.sh) has the address and the hash of each. Then, in PowerShell:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File native\build.ps1 -Test
+python native\third_party\build_deps.py --fetch --tools "$HOME\dev-tools" --perl "$env:ProgramFiles\Git\usr\bin\perl.exe"
+powershell -ExecutionPolicy Bypass -File native\build_app.ps1
 ```
 
-It builds `dfv_core.dll` next to `imaging.py` (and with `-Test` runs the crate's own tests first). It uses Visual Studio's C++ linker when that is installed, and otherwise installs and uses Rust's GNU toolchain, which brings its own linker, so no C compiler is needed. The DLL uses AVX2 when the CPU has it and SSE4.1 or SSE2 otherwise.
+The first line downloads the sources of the C and C++ libraries, each checked by its hash, and builds them. The second builds `dfv_app.exe` in `native\target\release`. `packaging\build.ps1 -X64Only` makes an installer and a zip for this kind of PC; it needs Inno Setup 6 as well.
 
-Without the DLL every job falls back to libvips, numpy or Python code that gives the same pictures, just slower (see the table above). PNGs saved with the DLL open through libvips, more slowly, in a copy of the app that doesn't have it.
+The program for Windows on Arm is built on the same PC, by clang: put [llvm-mingw](native/ci/windows-tools/llvm-mingw.sh) (the address and the hash are there) into the same folder as `llvm-mingw`, run `rustup target add aarch64-pc-windows-gnullvm --toolchain stable-x86_64-pc-windows-gnu`, and add `--target aarch64-pc-windows-gnullvm` to the first line and `-Arm` to the second. Then `packaging\build.ps1` makes the installer for both.
+
+**Linux and macOS:** you need CMake, Ninja, Perl, NASM (not on Arm) and GCC with G++, on a Mac Xcode's command line tools instead of GCC. The first line downloads and builds the libraries, the second the program, as `native/target/release/dfv_app`:
+
+```sh
+python3 -I native/third_party/build_deps.py --fetch
+(cd native && cargo build --release --locked -p dfv_app)
+```
+
+The downloads are made in two steps. They want the version of Rust whose licences are shipped. On Linux they want GCC 14, squashfs-tools and binutils as well, and the libraries and the program must be built on a system with glibc 2.28, or `package` refuses the program. The container manylinux_2_28 is such a system:
+
+```sh
+# Linux
+export RUSTUP_TOOLCHAIN=$(python3 packaging/unix.py rust x64)    # on Arm: arm64
+rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal
+bash packaging/linux/build.sh program
+bash packaging/linux/build.sh package --fetch
+
+# macOS: "half" on an Apple silicon Mac and on an Intel Mac, then "package" with the two programs
+export RUSTUP_TOOLCHAIN=$(python3 packaging/unix.py rust macos)
+rustup toolchain install $RUSTUP_TOOLCHAIN --profile minimal
+bash packaging/macos/build.sh half
+bash packaging/macos/build.sh package ARM64_PROGRAM INTEL_PROGRAM
+```
+
+[package-linux.yml](.github/workflows/package-linux.yml) and [package-macos.yml](.github/workflows/package-macos.yml) show every step, with that container.
+<!-- row: PHASE6_DESIGN 7.1 and 7.4; native/build_app.ps1, native/ci/windows-tools/fetch.sh and llvm-mingw.sh, native/third_party/build_deps.py, packaging/linux/build.sh, packaging/macos/build.sh -->
+
+Versions 1.0 and 1.1 were a Python program. It is no longer what you download. Its code is under the tag [v1.1.0](https://github.com/Lilmill2000/deep-field-viewer/tree/v1.1.0), and it is still in this folder (`deep_field_viewer.py`, `imaging.py` and others), because the tests compare the new program with it.
 
 ## Will it run on my PC?
 
-It adapts to the machine:
-
-- **CPU cores:** loading uses all but one or two threads, so 4 threads uses 3 and 32 threads uses 28. A 4-thread PC opens the image above in about 3–6 seconds.
-- **Memory:** before loading it checks free RAM. The image above needs about 5 GB to hold at full resolution, and a 55,000 × 58,000 px one about 13 GB. If an image doesn't fit, it keeps a half- or quarter-size copy for viewing (still sharp at normal zoom), and exports read the file from disk instead. That's slower (10–20 s for a big print) but gives the same result.
-- **Fast paths:** grey and RGB TIFFs in strips or tiles and FITS are decoded on every core, and so are PNGs and JPEGs with restart markers when `dfv_core.dll` is there. Other JPEGs, WebP, GIF and SVG go through libvips (streamed, on fewer cores); the other formats are decoded whole by the library that reads them best.
-- **Display:** works with any display scaling, and over Remote Desktop (it doesn't need a GPU). Colours are converted for an sRGB monitor; the monitor's own profile is not applied.
+- **System:** 64-bit Windows 10 or 11; macOS 11 or later; Linux with glibc 2.28 or later (Debian 10, Ubuntu 20.04, RHEL 8 and newer). For Windows 11 on Arm there is a program of its own. Not 32-bit systems, Windows 7 or 8, Windows 10 on Arm, or Alpine Linux. <!-- row: PHASE6_DESIGN 1.1 and 7.5 -->
+- **Tried on:** the downloads were installed or unpacked, started and used to convert a picture on Windows Server 2025, Windows 11 on Arm, macOS 26 (Intel and Apple silicon), and Debian 10, Ubuntu 24.04 and Fedora 45 (x86 and Arm each). All of this was on GitHub's test machines, the Linux systems in containers and without a real screen. The program itself is also tested on a PC with Windows 11. Nobody has tried it on Windows 10 yet. <!-- row: docs/GATE6.md, section 2 -->
+- **Macs:** it is built for macOS 11 but tested on macOS 26 only. Support for Intel Macs is temporary: it ends when there are no machines left to test it on. <!-- row: PHASE6_DESIGN 1.1 and 7.1 -->
+- **CPU:** any 64-bit one. It uses faster instructions (AVX2) where they are there, and works without. Of up to 8 CPU threads it uses all, and the window goes first; of more it leaves some free: of 32 it uses 28. <!-- row: native/dfv_engine/src/budget.rs, worker_count_for -->
+- **With 2 cores and 2 GB of memory:** on GitHub's Linux machines, held to that, a 12-megapixel JPEG, PNG, WebP, AVIF, TIFF or JPEG XL is opened in 0.03 to 0.23 s (without the time to show it), and a PNG, WebP, AVIF, TIFF or JPEG XL of that size becomes a JPEG in 0.06 to 0.28 s. HEIC takes about 1 s for either. A real old PC takes longer: these machines have few cores, not slow ones. <!-- row: docs/GATE6.md, section 4 (GitHub's Speed run 52824245088, weak PC) -->
+- **A very large picture on such a PC:** a JPEG of 600 megapixels is saved as a new JPEG in 2.0 s (x86) and 2.3 s (Arm), in less than 70 MB of memory; the program library libvips took 2.6 and 3.4 s. But Deep Field Viewer doesn't open such a picture at full size there, it shows a smaller copy. Two program libraries, libvips and libjpeg-turbo, do open it. <!-- row: docs/GATE6.md, section 4 -->
+- **Memory:** before opening a picture it looks how much is free. A picture of 45,680 × 28,406 px needs about 5 GB at full size. If it doesn't fit, a copy of half the size, a quarter or less is kept for viewing, and what you save is read from the file, at full detail. That is slower. <!-- row: native/dfv_engine/src/budget.rs, LevelPlan: 3 bytes a pixel and a third more for the smaller copies -->
+- **Display:** it needs no graphics card, works with any display scaling, and works over Remote Desktop. <!-- row: PHASE6_DESIGN 4.1 and 4.2; native/dfv_app/src/viewer/remote.rs -->
 
 ## Keys
+
+On a Mac, Command takes the place of Ctrl, and Control+Command+F is full screen too.
 
 | | View | Crop tool on |
 |---|---|---|
@@ -159,41 +303,48 @@ It adapts to the machine:
 | Shift + scroll | | resize the box |
 | Ctrl + scroll | | turn the box |
 | Drag | pan | move the box / a corner / the turn handle; outside the box pans |
-| Arrow keys | pan | nudge the box (Shift = 10×) |
+| Double-click | 100% · fit | |
+| Arrow keys | pan (Shift = 5×) | nudge the box (Shift = 10×) |
 | `[` `]` / `{` `}` | | turn 0.1° / 1° |
 | F or 0 · 1 | fit · 100% | |
 | `+` · `-` | zoom in · out | |
-| C · Esc | crop tool on · off | |
+| C | crop tool on | crop tool off |
+| Esc | | crop tool off |
 | Ctrl+O · Ctrl+S | open · save as another format | |
-| PgUp / PgDn | previous / next image | |
-| F11 | full screen | |
+| PgUp / PgDn | previous / next picture | |
+| Ctrl+PgUp / PgDn | previous / next page | |
+| Ctrl+Home / End | first / last page | |
+| Space | pause or play an animation | |
+| F11 · Esc | full screen on or off · leave it | |
 
 ## Limitations
 
-- 8 bits per channel throughout: 16-bit and floating-point pictures are viewed and saved as 8-bit. There is no 16-bit output.
-- Only the first page or frame of multi-page and animated files.
+- The screen shows 8 bits per channel. Files with more are shown with 8, and saved with all they have where the format can. HDR is not sent to HDR screens.
+- On Windows and Linux colours are made for an sRGB screen; the screen's own profile is not applied. macOS applies it. <!-- row: PHASE6_DESIGN 4.2 -->
 - No editing beyond cropping, turning and resizing.
-- HEIC and camera RAW open only with Microsoft's Store extensions installed, and RAW files are developed by Windows' codec with its default settings.
-- Some formats cap the size of a saved picture (WebP 16,383 px a side, AVIF 16,384 px, BMP 32,767 px, JPEG 65,500 px); the app says so before saving.
-- Pictures larger than free memory are viewed from a half- or quarter-size copy, and their exports are read from disk, which is slower.
-- 64-bit Windows 10 or 11 only.
+- Animated AVIF and JPEG XL files play, but only GIF, WebP and PNG can be written as animations.
+- A few rare sorts of picture can't be opened when they don't fit into memory, such as layered JPEG XL files. An AVIF that is stored in one piece, not in tiles, has to be decoded whole: on a PC with 2 GB of free memory up to about 700 megapixels. <!-- row: PHASE6_DESIGN 6.3, F20a and F20b -->
+- Some formats cap the size of a saved picture: JPEG 65,500 px a side, BMP 32,767, Photoshop 30,000, WebP 16,383, AVIF 16,384. The program refuses a larger picture and says why.
+- Icons are small: a larger picture is shrunk to 256 px a side for ICO and CUR, and to 1,024 px for ICNS. An icon file is no copy of a photo. <!-- row: native/dfv_engine/src/export/formats.rs and extra.rs -->
+- Screen readers, high-contrast themes and the system's text size are supported on Windows only. <!-- row: PHASE6_DESIGN 9.6, R7; R7b is open -->
 
 ## How it works
 
-- `imaging.py` is the engine. It decodes TIFF strips or tiles in parallel with [tifffile](https://github.com/cgohlke/tifffile) and [imagecodecs](https://github.com/cgohlke/imagecodecs) straight into a NumPy array, builds a 2× pyramid band by band as it goes, and resamples, turns and saves crops. [libvips](https://www.libvips.org/) (through [pyvips](https://github.com/libvips/pyvips)) streams the formats it reads best, colour-manages, and takes over for pictures too big for memory.
-- `formats.py` recognises a file from its first bytes and picks the reader for it (imagecodecs, Pillow, small readers of its own for Photoshop, PFM and PAM, or Windows' own codecs), and holds the table of save formats and every encoder's settings.
-- `dfv_core.dll` (Rust, in `native\`, loaded by `native.py`) has the multi-core routines: the half-size copies (it replaced OpenCV, which is no longer needed), PNG reading and writing, Lanczos resizing and the turned-crop resampling, and the JPEG strip encoder and damage check that `jpeg_parallel.py` uses to write and read JPEGs on every core (it decodes each stretch between restart markers with libjpeg-turbo, through imagecodecs).
-- `deep_field_viewer.py` is the window ([Qt](https://www.qt.io/) through PySide6). It draws only the visible part of the right pyramid level, straight from memory with no copying, so a frame takes a few milliseconds. The engine is imported on a thread while the window opens. `previews.py` finds the small preview (3,000 px) the engine caches for each picture, so a picture opened again shows at once while it loads.
-- `launcher.cs` is the tiny `Deep Field Viewer.exe` that gives Windows a real program for "Open with" and the taskbar when running from source. `setup.ps1` compiles it with the C# compiler built into Windows.
-- `packaging\` builds the release downloads: [PyInstaller](https://pyinstaller.org/) bundles Python and the libraries into a standalone app (`bundle.py` lists the codec modules it takes and checks that every one the code calls is there), and [Inno Setup](https://jrsoftware.org/isinfo.php) wraps it into the installer. To build locally, run `native\build.ps1`, then `packaging\build.ps1 -SelfTest` (after `pip install pyinstaller` in the `.venv`, and `winget install JRSoftware.InnoSetup`). `-SelfTest` runs the built app's `--self-test`, which opens a test picture, exports it several ways and saves and reopens it in every format, and fails unless `dfv_core.dll` and every codec did their part.
+- `native/dfv_engine` reads and writes the pictures. It is written in Rust and uses open-source libraries for some formats: libjpeg-turbo, dav1d and libaom (AVIF), libjxl (JPEG XL), libwebp and OpenJPEG (JPEG 2000). They are built from source and are part of the program, so nothing else has to be installed.
+- `native/src` (`dfv_core`) is the part below it that works on all cores: PNG, resizing and the smaller copies that make zooming quick.
+- `native/dfv_app` is the program: the window, the crop tool and the command line. The window is drawn by the CPU.
+- `packaging` makes the downloads, and the format list above comes from the program itself (`packaging/readme_formats.py`).
+- A small preview of large pictures is kept so that they show at once the next time (at most 100 files or 400 MB). On Windows it is in `%LOCALAPPDATA%\DeepFieldViewer`. The program sends nothing over the network.
+<!-- row: native/dfv_app/src/viewer/previews.rs; CODE_SIGNING_POLICY.md, privacy policy -->
 
-**Tests:** `tests\` holds plain Python scripts. Run them all with `.venv\Scripts\python.exe tests\run_all.py` (about two minutes; pass part of a file name to run only some).
+**Tests:** once the libraries are built (see [Build from source](#build-from-source)), `native\build_app.ps1 -Test` on Windows, elsewhere `cargo test --release --locked -p dfv_core -p dfv_engine -p dfv_app` in `native`, and `python tests_native/run_all.py --headless` for the finished program.
 
-**Making a release:** raise `__version__` in `deep_field_viewer.py`, commit, then `git tag v1.2.3` and `git push --tags`. GitHub Actions builds and tests `dfv_core.dll`, runs the tests, builds the app and self-tests it, signs it (after approval in SignPath), builds the installer, installs, runs and uninstalls it, and publishes the release. Every push and pull request runs the same steps short of signing and publishing.
+**Making a release:** raise the version in `native/dfv_app/Cargo.toml`, commit and tag it (`v2.0.0`), then start the workflow [release.yml](.github/workflows/release.yml) on that tag. It builds and tries all downloads and makes a draft. Nothing is public until somebody presses **Publish release** on GitHub.
+<!-- row: PHASE6_DESIGN 7.4 (R8) -->
 
 ## Code signing policy
 
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). Details, team roles and privacy policy: [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
+Version 2.0.0 is not signed. Planned for later versions: free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org). Details, team roles and privacy policy: [CODE_SIGNING_POLICY.md](CODE_SIGNING_POLICY.md).
 
 ## Credits
 
@@ -201,6 +352,8 @@ Screenshot image: *Gum 31*. Image: NASA, STScI, Caltech/IPAC; image processing: 
 
 This project is not affiliated with NASA or STScI.
 
+The open-source parts of the program and their licences: [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
+
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE), except for parts that others made and that keep their own licences. Of the RAW reader some files are under the CDDL 1.0 (after LibRaw) and its list of cameras is under CC-BY-SA 3.0 (after RawSpeed). `licences.txt` beside the program, or [the same text here](native/third_party/notices/windows.txt) ([Windows on Arm](native/third_party/notices/windows-arm64.txt)), names every part.
