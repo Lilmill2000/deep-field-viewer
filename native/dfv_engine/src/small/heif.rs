@@ -328,10 +328,17 @@ impl Own {
             said.push(format!("{OWN}: {NOBODY}"));
         }
         for road in who {
-            let got = match self {
+            let mut once = || match self {
                 Own::Tiles(p) => p.decode(road, data, out, cancel, workers, rows),
                 Own::Any(p) => p.decode(road, data, out, cancel, workers, rows),
             };
+            let mut got = once();
+            // (As `heic::decode_apart`: memory may have been short for a moment that nobody saw, and
+            // the next reader shows the picture with other pixels.)
+            if !road.always_says_why() && matches!(got, Err(heic::Stopped::Failed(ref f)) if !matches!(f, Failed::Memory)) {
+                rows.again();
+                got = once();
+            }
             match got {
                 Ok(()) => return Ok(Tried::Done(if let Own::Any(p) = self { p.warning.map(String::from) } else { None })),
                 Err(heic::Stopped::Cancelled) => return Err(Error::cancelled()),

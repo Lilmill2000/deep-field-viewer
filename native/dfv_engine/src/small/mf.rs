@@ -98,6 +98,14 @@ fn wrong(what: &str) -> Failed {
 
 /// As if no decoder were installed (`hevc_decoder::windows_decoder_missing`).
 pub static FAILS: AtomicBool = AtomicBool::new(false);
+/// So many starts more find none, and so many pictures more are refused, as when memory is for a
+/// moment (`hevc_decoder::windows_decoder_falters`).
+pub static MISSED: AtomicUsize = AtomicUsize::new(0);
+pub static REFUSED: AtomicUsize = AtomicUsize::new(0);
+
+fn one_less(of: &AtomicUsize) -> bool {
+    of.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok()
+}
 
 /// Media Foundation running, and the HEVC decoder found. Used on threads of
 /// one multithreaded apartment, which must outlive it.
@@ -121,7 +129,7 @@ impl Running {
     /// # Safety
     /// The calling thread is in the multithreaded apartment.
     pub unsafe fn start(pin: &dyn Fn() -> bool) -> Result<Arc<Running>, Failed> {
-        if FAILS.load(Ordering::Relaxed) {
+        if FAILS.load(Ordering::Relaxed) || one_less(&MISSED) {
             return Err(wrong("is not installed"));
         }
         unsafe {
@@ -400,7 +408,8 @@ impl Decoder<'_> {
                 while self.picture(take)? {}
                 hr = input(&self.t)?;
             }
-            check("ProcessInput", hr)?;
+            // (E_FAIL: what it says itself when it was refused memory.)
+            check("ProcessInput", if one_less(&REFUSED) { HRESULT(0x80004005u32 as i32) } else { hr })?;
             while self.picture(take)? {}
             Ok(())
         }

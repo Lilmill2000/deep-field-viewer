@@ -658,8 +658,12 @@ pub(super) fn decode_apart(road: Road, data: &[u8], todo: &[One], cancel: &Atomi
     let stopped = || cancel.load(Ordering::Acquire) != 0 || stop.load(Ordering::Acquire);
     let through = |session: &Session| -> Result<(), Failed> {
         let mut open: [Option<Decoder>; 2] = [None, None];
-        let mut mine: [Vec<&One>; 2] = Default::default();
-        let taken = |one: &One, px: Coded| taken(one, px).inspect(|()| _ = done.fetch_add(1, Ordering::AcqRel));
+        let mut mine: [Vec<Option<&One>>; 2] = Default::default();
+        // (Each once: one given twice would stand for one that is missing, and nobody was told.)
+        let taken = |one: &mut Option<&One>, px: Coded| {
+            let one = one.take().ok_or_else(|| Failed::NotPorted("the HEVC decoder gave a tile twice".to_string()))?;
+            taken(one, px).inspect(|()| _ = done.fetch_add(1, Ordering::AcqRel))
+        };
         while let Some(one) = todo.get(next.fetch_add(1, Ordering::Relaxed)).filter(|_| !stopped()) {
             let d = match &mut open[one.layer] {
                 Some(d) => d,
@@ -667,15 +671,15 @@ pub(super) fn decode_apart(road: Road, data: &[u8], todo: &[One], cancel: &Atomi
                 none => none.insert(unsafe { session.decoder((one.size.0 as u32, one.size.1 as u32), one.format, threads) }?),
             };
             let mine = &mut mine[one.layer];
-            mine.push(one);
+            mine.push(Some(one));
             let coded = joined(data, one.pieces)?;
             // SAFETY: as above.
-            unsafe { d.give(one.head, &nal_units(&coded, one.length_size)?, &mut |k, px| taken(mine[k], px)) }?;
+            unsafe { d.give(one.head, &nal_units(&coded, one.length_size)?, &mut |k, px| taken(&mut mine[k], px)) }?;
         }
-        for (d, mine) in open.iter_mut().zip(&mine) {
+        for (d, mine) in open.iter_mut().zip(&mut mine) {
             if let Some(d) = d.as_mut().filter(|_| !stopped()) {
                 // SAFETY: as above.
-                unsafe { d.finish(&mut |k, px| taken(mine[k], px)) }?;
+                unsafe { d.finish(&mut |k, px| taken(&mut mine[k], px)) }?;
             }
         }
         Ok(())

@@ -726,11 +726,12 @@ def journey(place, name):
         zoom = v.shows("1.jpg")["zoom"]
         pointer(middle)
         place.wheel(3)
-        zoomed = v.until("the wheel", lambda s: s["zoom"] > zoom * 1.3)
+        # (All three notches, 1.25 each: one still on its way would come into the drag.)
+        zoomed = v.until("the wheel", lambda s: abs(s["zoom"] / (zoom * 1.25 ** 3) - 1) < 0.01)
         same(v, place, name + "-3-zoomed", but)
         place.drag(middle, (middle[0] - 160, middle[1] - 90))
         moved = v.until("the drag", lambda s: abs(s["cx"] - zoomed["cx"]) > 20 and abs(s["cy"] - zoomed["cy"]) > 20 and not s["dragging"])
-        must(moved["zoom"] == zoomed["zoom"], "the drag changed the zoom")
+        must(moved["zoom"] == zoomed["zoom"], f"the drag changed the zoom: {zoomed['zoom']} to {moved['zoom']}")
         but = (middle[0] - 160, middle[1] - 90) if place.wayland else None
         same(v, place, name + "-4-moved", but)
         place.keys("1")

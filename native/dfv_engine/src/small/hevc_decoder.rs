@@ -59,9 +59,19 @@ pub enum Road {
     Libheif,
 }
 
-/// Windows' decoder did not start: nobody asks for it again.
+/// Windows' decoder is not there: nobody asks for it again.
 #[cfg(windows)]
 static NO_WINDOWS: AtomicBool = AtomicBool::new(false);
+
+/// It has started before, so it is there.
+#[cfg(windows)]
+static WINDOWS: AtomicBool = AtomicBool::new(false);
+
+/// How long after a start without it the next is tried. (Refused memory, Media Foundation says that
+/// all is well and has no decoder to name; by the time anybody looks there may be enough again. The
+/// system's codec then read this picture, or the rest of it, and every later one: with other pixels.)
+#[cfg(windows)]
+const ANOTHER_START: [std::time::Duration; 2] = [std::time::Duration::from_millis(20), std::time::Duration::from_millis(100)];
 
 /// For tests: as if Windows' decoder didn't start (no extension installed), or no
 /// longer so.
@@ -70,6 +80,16 @@ static NO_WINDOWS: AtomicBool = AtomicBool::new(false);
 pub fn windows_decoder_missing(missing: bool) {
     mf::FAILS.store(missing, Ordering::Relaxed);
     NO_WINDOWS.store(false, Ordering::Relaxed);
+    WINDOWS.store(false, Ordering::Relaxed);
+}
+
+/// For tests: as if Windows' decoder weren't found at the next `starts`, and refused the next
+/// `pictures`, as it does when it is refused memory.
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn windows_decoder_falters(starts: usize, pictures: usize) {
+    mf::MISSED.store(starts, Ordering::Relaxed);
+    mf::REFUSED.store(pictures, Ordering::Relaxed);
 }
 
 /// For tests: how many of Windows' decoders were made so far, a picture that its codec
@@ -245,21 +265,36 @@ pub fn with_session(road: Road, crew: &Crew, work: &(dyn Fn(&Session) -> Result<
     match road {
         #[cfg(windows)]
         Road::Windows => {
-            let (mut ran, before) = (None, spare::times());
-            let ended = super::wic::in_apartment(|ole, own| {
-                // SAFETY: this thread is in the multithreaded apartment, and so,
-                // while it is, is every thread of the crew (none enters another).
-                let running = own.call(|| unsafe { mf::Running::start(&|| ole.pin()) })??;
-                ran = Some(super::crew::run(crew, &|| _ = ole.pin(), &|seat| work(&Session::Windows(mf::Session { running: running.clone(), seat: seat.clone() }))));
-                own.last(|| drop(running))
-            });
-            // (Not when it may have been for want of memory: another time there is some.)
-            let short = ran.is_none() && (matches!(ended, Err(Failed::Memory)) || spare::times() != before || spare::short() || mf::STALE.load(Ordering::Acquire));
-            if ran.is_none() && !short {
+            let mut again = ANOTHER_START.iter();
+            loop {
+                let (mut ran, before) = (None, spare::times());
+                let ended = super::wic::in_apartment(|ole, own| {
+                    // SAFETY: this thread is in the multithreaded apartment, and so,
+                    // while it is, is every thread of the crew (none enters another).
+                    let running = own.call(|| unsafe { mf::Running::start(&|| ole.pin()) })??;
+                    WINDOWS.store(true, Ordering::Relaxed);
+                    ran = Some(super::crew::run(crew, &|| _ = ole.pin(), &|seat| work(&Session::Windows(mf::Session { running: running.clone(), seat: seat.clone() }))));
+                    own.last(|| drop(running))
+                });
+                // (What the crew made stands, however Media Foundation ended.)
+                if let Some(ran) = ran {
+                    return ran;
+                }
+                // (Not when it may have been for want of memory: another time there is some.)
+                if matches!(ended, Err(Failed::Memory)) || spare::times() != before || spare::short() || mf::STALE.load(Ordering::Acquire) {
+                    return Err(Failed::Memory);
+                }
+                if let Some(&wait) = again.next() {
+                    std::thread::sleep(wait);
+                    continue;
+                }
+                // (One that was there hasn't gone: nobody else may read the picture for that.)
+                if WINDOWS.load(Ordering::Relaxed) {
+                    return Err(Failed::Memory);
+                }
                 NO_WINDOWS.store(true, Ordering::Relaxed);
+                return ended.and(Err(Failed::Memory));
             }
-            // (What the crew made stands, however Media Foundation ended.)
-            ran.unwrap_or(if short { Err(Failed::Memory) } else { ended.and(Err(Failed::Memory)) })
         }
         #[cfg(any(target_os = "macos", all(test, windows)))]
         Road::Mac => here(&Session::Mac(videotoolbox::Session::start(crew.cancel)?), crew, work),

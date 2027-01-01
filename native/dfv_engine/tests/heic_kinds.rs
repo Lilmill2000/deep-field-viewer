@@ -13,6 +13,10 @@
 //! asks for a refusal in words.
 
 mod common;
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "common/tiles.rs"]
+mod tiles;
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -904,6 +908,56 @@ fn a_dependent_slice_segment_is_no_slice_of_its_own() {
         .unwrap();
         assert_eq!(hash.into_inner().unwrap(), "0e0b7da7a9b8c3e82416f25c9fcefad3613f146a97d4c070832a4995f7a9e3d2", "{road:?}");
     }
+}
+
+/// Refused memory for a moment, Media Foundation says that there is no decoder, and the decoder
+/// that it failed, in no word that names memory; then there is enough again. The picture was the
+/// system's codec's then, whole or from some row on, and so was every later one: with other
+/// pixels, and nobody was told (2027-01-01; perhaps what was seen once on GitHub, on Windows on Arm).
+#[cfg(windows)]
+#[test]
+fn a_decoder_that_falters_for_a_moment_leaves_the_picture_to_nobody_else() {
+    use dfv_engine::small::hevc_decoder::{windows_decoder_falters, windows_decoder_missing};
+
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            windows_decoder_falters(0, 0);
+            windows_decoder_missing(false);
+        }
+    }
+
+    let _one = alone();
+    if roads(&[Format::PLAIN]).is_empty() {
+        eprintln!("Windows' own HEVC decoder isn't on this machine: skipped");
+        return;
+    }
+    let _back = Back;
+    let file = tiles::repeated(stream!("plain.heic"), (512, 384), &[]);
+    let path = std::env::temp_dir().join(format!("dfv-heic-falters-{}.heic", std::process::id()));
+    std::fs::write(&path, &file).unwrap();
+    let whole = || Store::open(&path, common::fixture::PLENTY)?.load_frame().map(|(mut f, _)| f.rows().to_vec());
+    let rows = || heic_rows(&file, 2, 0, 96).expect("read by rows").map(|(_, _, px)| px);
+    let want = whole().unwrap();
+    assert!(rows().unwrap() == want);
+    assert!(heic_rows(&file, 2, 2, 96).expect("by the system's codec").unwrap().2 != want, "the codec's pixels are the same: this test sees nothing");
+    for (starts, pictures) in [(1, 0), (2, 0), (0, 1)] {
+        // (As in a program that has read no HEIC yet.)
+        windows_decoder_missing(false);
+        windows_decoder_falters(starts, pictures);
+        assert!(rows().unwrap() == want, "{starts}, {pictures}: another picture by rows");
+        windows_decoder_missing(false);
+        windows_decoder_falters(starts, pictures);
+        assert!(whole().unwrap() == want, "{starts}, {pictures}: another picture");
+    }
+    // One that was there is never called missing, however long it isn't found.
+    windows_decoder_falters(1000, 0);
+    let (by_rows, all) = (rows(), whole());
+    windows_decoder_falters(0, 0);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(by_rows.map(|_| ()).unwrap_err(), format!("{}: ", messages::NO_MEMORY_TO_READ));
+    assert_eq!(all.map(|_| ()).unwrap_err().kind, dfv_engine::ErrorKind::Memory);
+    assert!(rows().unwrap() == want);
 }
 
 /// 5.1, rule 11: a Windows PC where Media Foundation has no HEVC decoder opens a
