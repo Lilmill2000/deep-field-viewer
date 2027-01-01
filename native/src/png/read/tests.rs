@@ -285,9 +285,14 @@ const FORMATS: [(u8, u8); 15] =
 // Decoding them
 // ---------------------------------------------------------------------------
 
+/// Knobs that have one pool thread inflate even a tiny file, a little at a time.
+fn helped() -> Knobs {
+    Knobs { chunk: 1024, serial_seg: 128, road: 2, ..Knobs::default() }
+}
+
 /// Knobs that send even a tiny file down the many-thread path, in small pieces.
 fn tiny_pieces() -> Knobs {
-    Knobs { seg: 256, unit_out: 2048, cap: 8192, chunk: 1024, par_min: 1, serial_seg: 128, no_crc: false }
+    Knobs { seg: 256, unit_out: 2048, cap: 8192, chunk: 1024, par_min: 1, serial_seg: 128, no_crc: false, inflate: 0, road: 0 }
 }
 
 struct Run {
@@ -304,9 +309,11 @@ fn run(file: &[u8], w: usize, h: usize, page: [u8; 3], level: cpu::Level, thread
     let job = Job {
         out: px.as_mut_ptr(),
         stride: pitch as isize,
+        step: 3,
         width: w,
         height: h,
         page,
+        more: None,
         threads,
         band_rows: 0,
         watch: unsafe { Watch::new(std::ptr::null(), None, std::ptr::null_mut()) },
@@ -360,7 +367,7 @@ fn every_format_decodes_to_the_definition() {
                     for page in [[255u8, 255, 255], [0, 0, 0], [10, 200, 90]] {
                         let want = expected(&s, &px, page);
                         for &level in &levels {
-                            for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces())] {
+                            for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces()), (2, helped())] {
                                 let r = run(&file, w, h, page, level, threads, knobs, 5);
                                 assert!(r.code == Ok(true), "{what}: {:?} at {level:?}, {threads} threads", r.code);
                                 assert_eq!(r.rows as usize, h, "{what}");
@@ -418,7 +425,7 @@ fn a_long_stream_is_inflated_in_pieces() {
             let want = expected(&s, &px, [255, 255, 255]);
             for (seg, unit_out, cap, chunk) in [(4096usize, 16384usize, 65536usize, 8192usize), (1024, 4096, 4096, 512), (32768, 1 << 20, 1 << 22, 1 << 18), (700, 2000, 100_000, 100)] {
                 for threads in [2, 5, 0] {
-                    let knobs = Knobs { seg, unit_out, cap, chunk, par_min: 1, serial_seg: 0, no_crc: false };
+                    let knobs = Knobs { seg, unit_out, cap, chunk, par_min: 1, serial_seg: 0, no_crc: false, inflate: 0, road: 0 };
                     let r = run(&file, s.w, s.h, [255, 255, 255], cpu::detected(), threads, knobs, 0);
                     assert!(r.code == Ok(true), "{deflate:?} seg {seg}: {:?}", r.code);
                     assert!(r.px == want, "{deflate:?} interlace {interlace} seg {seg} threads {threads}: wrong pixels");
@@ -430,24 +437,42 @@ fn a_long_stream_is_inflated_in_pieces() {
     assert!(used > 500, "the workers contributed only {used} pieces");
 }
 
+/// `samples`, seven rows of eight noise: a stream that inflates to less than
+/// twice its size, as a photo's does. (What compresses better isn't inflated
+/// in pieces where there are 3 or 4 CPUs: `road_for`.)
+fn noisy(s: &Spec, seed: u64) -> Vec<u8> {
+    let (mut px, mut rng) = (samples(s, seed), Rng(seed | 1));
+    let row = px.len() / s.h;
+    px.chunks_exact_mut(row).enumerate().filter(|(y, _)| y % 8 != 0).for_each(|(_, r)| r.fill_with(|| rng.next() as u8));
+    px
+}
+
+/// Whether a 1500 x 1000 RGB file of `noisy` (4.5 MB inflated) goes to many
+/// threads by itself. On 1 or 2 CPUs only much bigger ones do (`road_for`), though
+/// the pool is padded to `MIN_POOL` threads there: its size doesn't tell.
+fn goes_to_many_threads() -> bool {
+    crate::pool::usable_cpus() >= 3
+}
+
 /// Through the exported function with nothing tuned: a picture big enough
 /// for the many-thread path by itself, from memory and from a file.
 #[test]
 fn the_exports_decode_from_memory_and_from_a_file() {
     let mut s = spec(1500, 1000, 2, 8, false, 3);
     s.extra.push((*b"pHYs", [2945u32.to_be_bytes(), 2945u32.to_be_bytes()].concat().into_iter().chain([1]).collect()));
-    let px = samples(&s, 4);
+    let px = noisy(&s, 4);
     let file = make_png(&s, &px, 4);
     let want = expected(&s, &px, [1, 2, 3]);
     for threads in [0, 1, 3] {
-        let (code, rows, got) = export(&file, 1500, 1000, 4500, 0x010203, threads, 128, std::ptr::null(), None, std::ptr::null_mut());
-        assert_eq!((code, rows), (OK, 1000));
-        assert!(got == want, "{threads} threads");
-        if threads != 1 && pool().current_num_threads() >= 4 {
-            assert!(dfv_png_decode_units() > 0, "{threads} threads: nothing was inflated ahead");
-        } else if threads == 1 {
-            assert_eq!(dfv_png_decode_units(), 0);
-        }
+        let many = threads != 1 && goes_to_many_threads();
+        // (A busy machine may give no worker its turn before the picture is done: seldom, and not twenty times.)
+        let ahead = (0..if many { 20 } else { 1 }).any(|_| {
+            let (code, rows, got) = export(&file, 1500, 1000, 4500, 0x010203, threads, 128, std::ptr::null(), None, std::ptr::null_mut());
+            assert_eq!((code, rows), (OK, 1000));
+            assert!(got == want, "{threads} threads");
+            dfv_png_decode_units() > 0
+        });
+        assert_eq!(ahead, many, "{threads} threads: pieces inflated ahead");
     }
     let path = std::env::temp_dir().join(format!("dfv_core_read_test_{}.png", std::process::id()));
     std::fs::write(&path, &file).unwrap();
@@ -471,6 +496,9 @@ fn the_exports_decode_from_memory_and_from_a_file() {
     let code = unsafe { dfv_png_decode(missing.as_ptr(), got.as_mut_ptr(), 4500, 1500, 1000, 0, 0, 0, std::ptr::null(), None, std::ptr::null_mut(), &mut rows) };
     assert_eq!((code, rows), (ERR_IO, 0));
     assert_eq!(unsafe { dfv_png_probe(missing.as_ptr(), &mut info) }, ERR_IO);
+    // (Not opened for want of memory it isn't damaged: P6-N3g.)
+    let refused = std::io::Error::from(std::io::ErrorKind::OutOfMemory);
+    assert_eq!(crate::Fail::io(&refused, "").code, crate::ERR_MEMORY);
 }
 
 #[test]
@@ -629,16 +657,97 @@ fn the_stop_flag_stops_it() {
     let px = samples(&big, 9);
     let file = make_png(&big, &px, 9);
     for threads in [1, 0] {
-        let stop = AtomicI32::new(0);
-        let flag = &stop;
-        let (code, rows) = std::thread::scope(|scope| {
-            scope.spawn(move || flag.store(1, Ordering::Relaxed));
-            let (code, rows, _) = export(&file, 2000, 1500, 6000, 0, threads, 0, stop.as_ptr(), None, std::ptr::null_mut());
-            (code, rows)
+        crate::tries::tried("a flag, and no bands", 2, || {
+            // (0 and 1: who sets it is there, the decode begins.)
+            let [stop, at] = [0, -1].map(AtomicI32::new);
+            let wait = |n| {
+                while at.load(Ordering::Acquire) < n {
+                    std::hint::spin_loop();
+                }
+            };
+            let (code, rows) = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    at.store(0, Ordering::Release);
+                    wait(1);
+                    stop.store(1, Ordering::Relaxed);
+                });
+                wait(0);
+                at.store(1, Ordering::Release);
+                let (code, rows, _) = export(&file, 2000, 1500, 6000, 0, threads, 0, stop.as_ptr(), None, std::ptr::null_mut());
+                (code, rows)
+            });
+            match (code, rows) {
+                (CANCELLED, 0..1500) => Ok(()),
+                // (Set after the last row, or after the end: its core was taken from it.)
+                (CANCELLED | OK, 1500) => Err(crate::tries::raced("the flag came too late")),
+                _ => panic!("code {code}, {rows} rows"),
+            }
         });
-        // (a decode that got through before the flag was set is fine too)
-        assert!(code == CANCELLED && rows < 1500 || code == OK && rows == 1500, "code {code}, {rows} rows");
     }
+}
+
+/// The same while a helper inflates, as it does by itself for a picture that
+/// compresses well: told to stop from a band, by the flag and by the answer.
+#[test]
+fn a_helper_is_stopped_too() {
+    unsafe extern "C" fn stop_at_96(user: *mut c_void, _y0: i32, y1: i32) -> i32 {
+        if y1 >= 96 && !user.is_null() {
+            (*(user as *const AtomicI32)).store(1, Ordering::Relaxed);
+        }
+        (y1 >= 96 && user.is_null()) as i32
+    }
+    let s = spec(2000, 1500, 2, 8, false, 9);
+    let px = vec![200u8; 2000 * 1500 * 3];
+    let file = make_png(&s, &px, 9);
+    assert_eq!(road_for(4, 2, 9_001_500, file.len() as u64), Road::Helper);
+    let (code, rows, got) = export(&file, 2000, 1500, 6000, 0, 0, 0, std::ptr::null(), None, std::ptr::null_mut());
+    assert_eq!((code, rows, dfv_png_decode_units()), (OK, 1500, 0));
+    assert!(got == px);
+    for by_flag in [true, false] {
+        let stop = AtomicI32::new(0);
+        let user = if by_flag { stop.as_ptr() as *mut c_void } else { std::ptr::null_mut() };
+        let (code, rows, _) = export(&file, 2000, 1500, 6000, 0, 0, 16, stop.as_ptr(), Some(stop_at_96), user);
+        assert_eq!(code, CANCELLED);
+        assert!((96..300).contains(&rows), "{rows} rows");
+    }
+}
+
+/// Paeth rows are done in twos, and step over every row that a look at the
+/// flag might be due at: it is looked at all the same.
+#[test]
+fn the_stop_flag_is_seen_between_pairs_of_rows() {
+    /// Three rows at a time; the flag is set when the fifth three are asked for.
+    struct Threes<'a>(Vec<u8>, usize, &'a AtomicI32);
+    impl pipe::ChunkSource for Threes<'_> {
+        fn next(&mut self) -> Result<Option<pipe::Parts>, inflate::Error> {
+            self.1 += 1;
+            if self.1 == 5 {
+                self.2.store(1, Ordering::Relaxed);
+            }
+            self.0[0] = if self.1 == 1 { 0 } else { 4 };
+            Ok(Some([(self.0.as_ptr(), self.0.len()), (std::ptr::null(), 0)]))
+        }
+        fn sum_bad(&self) -> bool {
+            false
+        }
+    }
+    let (w, h) = (100, 128);
+    let more = rich::PngMore { alpha: true, sixteen: false };
+    let head = Header { width: w as u32, height: h as u32, bit_depth: 8, color_type: 6, ..Header::default() };
+    let conv = Conv::rich(&head, more).unwrap();
+    let mut rows = vec![0u8; 3 * (4 * w + 1)];
+    rows.iter_mut().step_by(4 * w + 1).for_each(|filter| *filter = 4);
+    let stop = AtomicI32::new(0);
+    let mut out = vec![0u8; 4 * w * h];
+    let mut done = 0;
+    let r = unsafe {
+        let watch = Watch::new(&stop, None, std::ptr::null_mut());
+        let t = Target { dst: out.as_mut_ptr(), stride: 4 * w as isize, step: 4, band: usize::MAX, watch: &watch };
+        let scratch = rows::Scratch::new(&head, &conv, &t).unwrap();
+        rows::decode_rows(&head, &conv, Unfilter::new(crate::cpu::level()), &mut Threes(rows, 0, &stop), &t, scratch, &mut done)
+    };
+    assert_eq!(r, Err(inflate::Error::Cancelled));
+    assert!(done <= 66, "{done} rows");
 }
 
 /// Cut the file anywhere: an error (or, past the last row, a warning), the
@@ -657,7 +766,7 @@ fn a_cut_file_gives_its_rows_and_an_error() {
         let mut cuts: Vec<usize> = (0..60).map(|_| rng.below(file.len())).collect();
         cuts.extend([0, 7, 8, 20, 33, 40, file.len() - 1, file.len() - 4, file.len() - 12, file.len() - 13, file.len() - 17]);
         for cut in cuts {
-            for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces())] {
+            for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces()), (2, helped())] {
                 let r = run(&file[..cut], s.w, s.h, [255, 255, 255], cpu::detected(), threads, knobs, 0);
                 let rows = r.rows as usize;
                 assert!(rows <= s.h);
@@ -691,7 +800,7 @@ fn damage_is_noticed() {
         let mut bad = file.clone();
         let at = if round % 4 == 0 { rng.below(first_idat) } else { first_idat + rng.below(file.len() - first_idat - 12) };
         bad[at] ^= 1 << rng.below(8);
-        for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces())] {
+        for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces()), (2, helped())] {
             let r = run(&bad, s.w, s.h, [255, 255, 255], cpu::detected(), threads, knobs, 0);
             assert!(r.rows as usize <= s.h);
             if at >= first_idat {
@@ -733,7 +842,7 @@ fn streams_of_the_wrong_length_or_kind() {
     long[23] = 30;
     let crc = zl::crc32(0, &long[12..29]);
     long[29..33].copy_from_slice(&crc.to_be_bytes());
-    for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces())] {
+    for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces()), (2, helped())] {
         let r = run(&long, 40, 30, [0, 0, 0], cpu::detected(), threads, knobs, 0);
         assert!(r.code == Ok(true) && r.rows == 30, "{:?}", r.code);
         assert!(r.px == expected(&taller, &samples(&taller, 2), [0, 0, 0])[..40 * 30 * 3]);
@@ -743,7 +852,7 @@ fn streams_of_the_wrong_length_or_kind() {
     short[23] = 31;
     let crc = zl::crc32(0, &short[12..29]);
     short[29..33].copy_from_slice(&crc.to_be_bytes());
-    for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces())] {
+    for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces()), (2, helped())] {
         let r = run(&short, 40, 31, [0, 0, 0], cpu::detected(), threads, knobs, 0);
         assert!(r.code == Err(ERR_DATA) && r.rows == 30, "{:?} {}", r.code, r.rows);
         assert!(r.px[..40 * 30 * 3] == expected(&s, &px, [0, 0, 0])[..]);
@@ -756,7 +865,7 @@ fn streams_of_the_wrong_length_or_kind() {
     let at = idat + 2 + 5 + 3 * 121; // zlib header, stored-block header, three rows on
     assert!(file[at] <= 4);
     file[at] = 9;
-    for (threads, knobs) in [(1, Knobs { no_crc: true, ..Knobs::default() }), (4, Knobs { no_crc: true, ..tiny_pieces() })] {
+    for (threads, knobs) in [(1, Knobs { no_crc: true, ..Knobs::default() }), (4, Knobs { no_crc: true, ..tiny_pieces() }), (2, Knobs { no_crc: true, ..helped() })] {
         let r = run(&file, 40, 30, [0, 0, 0], cpu::detected(), threads, knobs, 0);
         assert!(r.code == Err(ERR_DATA) && r.rows == 3, "{:?} {}", r.code, r.rows);
     }
@@ -790,7 +899,7 @@ fn decodes_side_by_side_share_the_pool() {
             let (file, want) = (&file, &want);
             scope.spawn(move || {
                 for round in 0..4 {
-                    let knobs = Knobs { seg: 2048, unit_out: 8192, cap: 65536, chunk: 4096, par_min: 1, serial_seg: 0, no_crc: false };
+                    let knobs = Knobs { seg: 2048, unit_out: 8192, cap: 65536, chunk: 4096, par_min: 1, serial_seg: 0, no_crc: false, inflate: 0, road: 0 };
                     let r = run(file, 800, 600, [255, 255, 255], cpu::detected(), [0, 2, 16, 31][(t + round) % 4], knobs, 0);
                     assert!(r.code == Ok(true) && r.px == *want);
                 }
@@ -898,7 +1007,7 @@ fn the_streams_own_checksum_is_compared() {
     let px = samples(&s, 5);
     let file = make_png(&s, &px, 5);
     let want = expected(&s, &px, [255, 255, 255]);
-    let both = || [(1, Knobs::default()), (4, tiny_pieces())];
+    let both = || [(1, Knobs::default()), (4, tiny_pieces()), (2, helped())];
     for idat in [2048usize, 1, 100_000] {
         let whole = restream(&file, idat, |_| {});
         for (threads, knobs) in both() {
@@ -960,7 +1069,7 @@ fn the_streams_own_checksum_is_compared() {
         });
         for (seg, unit_out, cap, chunk) in [(4096usize, 16384usize, 65536usize, 8192usize), (1024, 4096, 4096, 512), (700, 2000, 100_000, 100)] {
             for threads in [2, 5, 0] {
-                let knobs = Knobs { seg, unit_out, cap, chunk, par_min: 1, serial_seg: 0, no_crc: false };
+                let knobs = Knobs { seg, unit_out, cap, chunk, par_min: 1, serial_seg: 0, no_crc: false, inflate: 0, road: 0 };
                 let r = run(&file, s.w, s.h, [0, 0, 0], cpu::detected(), threads, knobs, 0);
                 assert!(r.code == Ok(true), "{deflate:?} seg {seg} threads {threads}: {:?}", r.code);
                 ahead += LAST_UNITS.with(|u| u.get());
@@ -982,7 +1091,7 @@ fn the_sums_of_pieces_made_ahead_were_joined() {
     s.deflate = (6, 0, 1);
     let px = samples(&s, 10);
     let file = make_png(&s, &px, 1);
-    let knobs = Knobs { seg: 4096, unit_out: 16384, cap: 65536, chunk: 8192, par_min: 1, serial_seg: 0, no_crc: false };
+    let knobs = Knobs { seg: 4096, unit_out: 16384, cap: 65536, chunk: 8192, par_min: 1, serial_seg: 0, no_crc: false, inflate: 0, road: 0 };
     let mut ahead = 0;
     for _ in 0..20 {
         let r = run(&file, s.w, s.h, [0, 0, 0], cpu::detected(), 0, knobs, 0);
@@ -1054,7 +1163,7 @@ fn a_copy_from_before_the_start_is_an_error_on_any_number_of_threads() {
         let (file, h) = build(&head_short, &[&short[..], &rest[..]].concat(), empty_blocks);
         let one = run(&file, w, h, [0, 0, 0], cpu::detected(), 1, Knobs::default(), 0);
         assert!(one.code == Err(ERR_DATA) && one.rows == 16, "one thread, gap {empty_blocks}: {:?} after {} rows", one.code, one.rows);
-        for (threads, knobs) in [(4, tiny_pieces()), (0, tiny_pieces()), (9, Knobs { seg: 128, unit_out: 512, cap: 2048, chunk: 256, ..tiny_pieces() })] {
+        for (threads, knobs) in [(2, helped()), (4, tiny_pieces()), (0, tiny_pieces()), (9, Knobs { seg: 128, unit_out: 512, cap: 2048, chunk: 256, ..tiny_pieces() })] {
             for _ in 0..3 {
                 let r = run(&file, w, h, [0, 0, 0], cpu::detected(), threads, knobs, 0);
                 assert!(r.code == Err(ERR_DATA) && r.rows == 16, "{threads} threads, gap {empty_blocks}: {:?} after {} rows", r.code, r.rows);
@@ -1091,7 +1200,7 @@ unsafe extern "C" fn decode_inside(user: *mut c_void, _y0: i32, _y1: i32) -> i32
 #[test]
 fn a_decode_from_inside_a_band_callback_keeps_off_the_pool() {
     let s = spec(1500, 1000, 2, 8, false, 3);
-    let px = samples(&s, 4);
+    let px = noisy(&s, 4);
     let file = make_png(&s, &px, 4);
     let want = expected(&s, &px, [255, 255, 255]);
     let mut inner = Inner { file: file.clone(), want: want.clone(), calls: 0 };
@@ -1106,11 +1215,14 @@ fn a_decode_from_inside_a_band_callback_keeps_off_the_pool() {
         assert!(!crate::pool::in_callback());
     }
     // (outside a callback the same call does use the pool)
-    if pool().current_num_threads() >= 4 {
+    let many = goes_to_many_threads();
+    // (On a busy machine perhaps not the first time: see `the_exports_decode_from_memory_and_from_a_file`.)
+    let ahead = (0..if many { 20 } else { 1 }).any(|_| {
         let (code, ..) = export(&file, 1500, 1000, 4500, 0xFFFFFF, 0, 0, std::ptr::null(), None, std::ptr::null_mut());
         assert_eq!(code, OK);
-        assert!(dfv_png_decode_units() > 0);
-    }
+        dfv_png_decode_units() > 0
+    });
+    assert_eq!(ahead, many);
 }
 
 /// As many decodes at once as the pool has threads, each one's first task
@@ -1139,7 +1251,7 @@ fn decodes_that_fill_the_pool_with_their_first_tasks_all_finish() {
             std::thread::spawn(move || {
                 pipe::tests_hook::PAUSE_MS.with(|p| p.set(60));
                 start.wait();
-                let knobs = Knobs { seg: 2048, unit_out: 8192, cap: 65536, chunk: 4096, par_min: 1, serial_seg: 0, no_crc: false };
+                let knobs = Knobs { seg: 2048, unit_out: 8192, cap: 65536, chunk: 4096, par_min: 1, serial_seg: 0, no_crc: false, inflate: 0, road: 0 };
                 let r = run(&file, 800, 600, [255, 255, 255], cpu::detected(), [2, 0, 31][(t + round) % 3], knobs, 0);
                 let _ = tx.send(r.code == Ok(true) && r.px == *want);
             });
@@ -1169,7 +1281,7 @@ fn a_damaged_chunk_name_is_noticed() {
     for bit in 0..32 {
         let mut bad = file.clone();
         bad[name + bit / 8] ^= 1 << (bit % 8);
-        for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces())] {
+        for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces()), (2, helped())] {
             let r = run(&bad, 60, 40, [9, 99, 199], cpu::detected(), threads, knobs, 0);
             assert!(r.code == Ok(false), "bit {bit} of the name: {:?}", r.code);
             assert!(r.rows == 40 && r.px == plain, "bit {bit}: every row, without the key");
@@ -1187,7 +1299,7 @@ fn a_damaged_chunk_name_is_noticed() {
     odd.extra.push((*b"prVt", (0..70_000u32).map(|i| (i * 7) as u8).collect()));
     odd.extra.push((*b"biGg", vec![5u8; (1 << 20) + 3]));
     let file = make_png(&odd, &px, 3);
-    for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces())] {
+    for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces()), (2, helped())] {
         let r = run(&file, 60, 40, [9, 99, 199], cpu::detected(), threads, knobs, 0);
         assert!(r.code == Ok(true) && r.px == with_key, "{:?}", r.code);
     }
@@ -1311,7 +1423,7 @@ fn rows_the_file_cannot_hold_are_refused_before_memory_is_taken() {
         for (name, data) in &list[1..] {
             chunk(&mut file, name, data);
         }
-        for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces())] {
+        for (threads, knobs) in [(1, Knobs::default()), (4, tiny_pieces()), (2, helped())] {
             let r = run(&file, w, h, [0, 0, 0], cpu::detected(), threads, knobs, 0);
             assert!(r.code == Err(ERR_DATA) && r.rows == 0, "{w} wide: {:?}", r.code);
         }
@@ -1329,4 +1441,262 @@ fn rows_the_file_cannot_hold_are_refused_before_memory_is_taken() {
         assert!(r.code == Ok(true) && r.rows == 3, "{:?}", r.code);
         assert!(r.px.chunks(3).all(|p| p == [1, 2, 3]));
     }
+}
+
+/// Who inflates (P4-14, P6-N3d): the calling thread alone what is small, a
+/// helper what compresses well (and on 2 CPUs all but the very big), the
+/// workers in pieces the rest.
+#[test]
+fn the_ratio_and_the_cpus_choose_the_road() {
+    use Road::*;
+    const M: u64 = 1 << 20;
+    for (cpus, workers, total, len, want) in [
+        (1, 1, 900 * M, 500 * M, Alone),
+        (32, 1, 90 * M, 50 * M, Alone),
+        (32, 14, 3 * M, 2 * M, Alone),
+        (2, 2, 72 * M, 45 * M, Helper),
+        (2, 2, 233 * M, 140 * M, Pieces),
+        (2, 2, 233 * M, 20 * M, Helper),
+        // (GitHub's Apple-chip Macs have 3 CPUs: a photo, a soft picture, a page of text)
+        (3, 2, 72 * M, 45 * M, Pieces),
+        (3, 2, 72 * M, 25 * M, Helper),
+        (3, 2, 52 * M, M, Helper),
+        (4, 2, 72 * M, 45 * M, Pieces),
+        (4, 2, 72 * M, 9 * M, Helper),
+        (6, 3, 72 * M, 25 * M, Pieces),
+        (6, 3, 72 * M, 10 * M, Helper),
+        (8, 4, 72 * M, 18 * M, Pieces),
+        (32, 4, 108 * M, 20 * M, Pieces),
+        (32, 14, 233 * M, 60 * M, Pieces),
+        (32, 14, 233 * M, 30 * M, Helper),
+        // (a length nobody could ask for)
+        (32, 4, 72 * M, 0, Helper),
+    ] {
+        assert_eq!(road_for(cpus, workers, total, len), want, "{cpus} CPUs, {workers} workers, {total} bytes from {len}");
+    }
+}
+
+/// `Road::Helper`: pixels, rows and errors as on the calling thread alone,
+/// for sound files, cut ones and changed ones, with nothing inflated ahead.
+#[test]
+fn a_helper_answers_as_the_calling_thread_alone() {
+    let mut rng = Rng(77);
+    for n in 0..24usize {
+        let (ct, bd) = [(2u8, 8u8), (6, 16), (3, 4), (0, 1)][n % 4];
+        let mut s = spec(300, 200, ct, bd, false, n as u64);
+        s.deflate = [(6, 0, 8), (1, 0, 1), (0, 0, 8), (6, 2, 8), (6, 3, 1)][n % 5];
+        s.interlace = n % 3 == 0;
+        s.idat = [8192usize, 333, 100_000][n % 3];
+        let good = make_png(&s, &samples(&s, n as u64), n as u64);
+        for change in 0..12 {
+            let mut file = good.clone();
+            match change {
+                0 => (),
+                1..=4 => file.truncate(60 + rng.below(good.len() - 60)),
+                _ => file[60 + rng.below(good.len() - 60)] ^= 1 << rng.below(8),
+            }
+            for (threads, knobs) in [(2, helped()), (0, Knobs { road: 2, ..Knobs::default() })] {
+                let alone = run(&file, s.w, s.h, [1, 2, 3], cpu::detected(), 1, Knobs { road: 0, ..knobs }, 0);
+                let r = run(&file, s.w, s.h, [1, 2, 3], cpu::detected(), threads, knobs, 0);
+                assert!(r.code == alone.code && r.rows == alone.rows, "file {n}, change {change}: {:?} after {}, alone {:?} after {}", r.code, r.rows, alone.code, alone.rows);
+                assert!(tight(&r, s.w, r.rows as usize) == tight(&alone, s.w, r.rows as usize), "file {n}, change {change}");
+                assert_eq!(LAST_UNITS.with(|u| u.get()), 0);
+            }
+        }
+    }
+}
+
+/// Table entries that hold two literals (inflate.rs) change nothing: codes
+/// of every length, blocks from tiny to long, stopped wherever the output is
+/// full, as bytes and as symbols, and cut within the last bytes.
+#[test]
+fn literals_two_at_a_time_are_the_same_bytes() {
+    use inflate::{Inflater, OutBuf, Stop, Sym, OUT_SLACK, WSIZE};
+    /// All of the stream, at most `most` symbols a run; and how it ended.
+    fn all<T: Sym + Into<u32> + Default>(z: &[u8], s: usize, most: usize, rng: &mut Rng) -> (Vec<u8>, Result<Stop, Error>) {
+        let mut inf = Inflater::new(super::timed::segs(z, s), 16).unwrap();
+        let mut o = OutBuf { buf: vec![T::default(); WSIZE + most + OUT_SLACK], pos: WSIZE, valid_start: WSIZE, marker_bound: 0 };
+        let mut got = Vec::new();
+        loop {
+            let keep = WSIZE.min(o.pos - o.valid_start);
+            o.buf.copy_within(o.pos - keep..o.pos, WSIZE - keep);
+            (o.valid_start, o.pos) = (WSIZE - keep, WSIZE);
+            let stop = inf.run(&mut o, u64::MAX, WSIZE + 1 + rng.below(most));
+            got.extend(o.buf[WSIZE..o.pos].iter().map(|&v| v.into() as u8));
+            if stop != Ok(Stop::OutFull) {
+                return (got, stop);
+            }
+        }
+    }
+    let mut rng = Rng(4711);
+    for alphabet in [2usize, 6, 17, 60, 256] {
+        // (The smaller numbers more often: codes of many lengths.)
+        let data: Vec<u8> = (0..90_000).map(|_| (rng.below(alphabet).min(rng.below(alphabet)).min(rng.below(alphabet)) * 255 / (alphabet - 1)) as u8).collect();
+        // Strategy 2 is literals alone; 0 has matches between them.
+        for (strategy, mem) in [(2, 9), (2, 5), (0, 8), (0, 1), (2, 1)] {
+            let mut z = vec![0x78, 0x9C];
+            zl::Deflater::new(6, strategy, mem).run(&data, true, &mut z, None);
+            for (s, most) in [(128, 700), (1000, 5), (1 << 16, 1 << 17)] {
+                assert!(all::<u8>(&z, s, most, &mut rng) == (data.clone(), Ok(Stop::Done)), "{alphabet} {strategy} {mem}: bytes, segments of {s}");
+                assert!(all::<u16>(&z, s, most, &mut rng) == (data.clone(), Ok(Stop::Done)), "{alphabet} {strategy} {mem}: symbols, segments of {s}");
+            }
+            for cut in 1..24 {
+                let (got, end) = all::<u8>(&z[..z.len() - cut], 128, 700, &mut rng);
+                assert_eq!(end, Err(Error::Truncated), "{alphabet} {strategy} {mem}, cut by {cut}");
+                assert!(data.starts_with(&got) && got.len() + 24 * 8 * 258 > data.len());
+            }
+        }
+    }
+}
+
+/// The system's zlib (system.rs) and our own loop, on one thread: the same
+/// pixels, rows, answers and words for sound files, and for files cut short,
+/// changed anywhere, with a wrong sum or with none.
+#[cfg(unix)]
+#[test]
+fn the_systems_zlib_answers_as_our_loop_does() {
+    if system::version().is_none() {
+        assert!(!cfg!(target_os = "macos"), "macOS always has one");
+        return;
+    }
+    let mut rng = Rng(77);
+    let mut errors = std::collections::BTreeSet::new();
+    let mut both = |file: &[u8], s: &Spec, what: &str| {
+        let by = |inflate, serial_seg, chunk| {
+            let knobs = Knobs { inflate, serial_seg, chunk, ..Knobs::default() };
+            let r = run(file, s.w, s.h, [1, 2, 3], cpu::level(), 1, knobs, 0);
+            let words = match r.code {
+                Err(_) => crate::LAST_ERROR.with(|e| e.borrow().clone()),
+                _ => String::new(),
+            };
+            (r.code, r.rows, words, tight(&r, s.w, r.rows as usize))
+        };
+        for (seg, chunk) in [(0, 0), (128, 300)] {
+            let (own, system) = (by(1, seg, chunk), by(2, seg, chunk));
+            assert!(own == system, "{what}, segments of {seg}: {:?} {} {:?}, the system's {:?} {} {:?}", own.0, own.1, own.2, system.0, system.1, system.2);
+            errors.insert(own.2);
+        }
+    };
+    for (n, deflate) in [(6, 0, 8), (1, 0, 1), (0, 0, 8), (9, 0, 9), (6, 4, 8), (6, 2, 8)].into_iter().enumerate() {
+        for (ct, bd, interlace) in [(2, 8, false), (6, 16, true), (0, 1, false)] {
+            let seed = n as u64 * 10 + bd as u64;
+            let mut s = spec(61, 83, ct, bd, false, seed);
+            (s.deflate, s.interlace) = (deflate, interlace);
+            let file = make_png(&s, &samples(&s, seed), seed);
+            both(&file, &s, "sound");
+            for _ in 0..12 {
+                let at = 41 + rng.below(file.len() - 41);
+                both(&file[..at], &s, &format!("cut at {at}"));
+            }
+            for _ in 0..60 {
+                // (the chunks stay whole: only the stream is damaged)
+                let bad = restream(&file, 500, |z| {
+                    for _ in 0..1 + rng.below(3) {
+                        let at = 2 + rng.below(z.len() - 2);
+                        z[at] ^= 1 << rng.below(8);
+                    }
+                });
+                both(&bad, &s, "changed");
+            }
+            for cut in 1..6 {
+                both(&restream(&file, 500, |z| z.truncate(z.len() - cut)), &s, "without its sum");
+            }
+            both(&restream(&file, 500, |z| z.extend_from_slice(&[7; 40])), &s, "with more behind it");
+        }
+    }
+    assert!(errors.len() >= 3, "too few kinds of damage: {errors:?}");
+}
+
+// ---------------------------------------------------------------------------
+// The rich road: all that the file holds (rich.rs)
+// ---------------------------------------------------------------------------
+
+/// By the book: every sample of the picture, RGB or RGBA; None when 8-bit
+/// RGB holds all of it.
+fn expected_rich(s: &Spec, px: &[u8]) -> Option<(rich::PngMore, Vec<u16>)> {
+    let wide = s.bd == 16;
+    let more = rich::PngMore { alpha: s.trns.is_some() || s.ct >= 4, sixteen: wide };
+    let most = if wide { 0xFFFF } else { 255 };
+    let mut out = Vec::new();
+    for p in px.chunks_exact(s.spp()) {
+        let v = |i: usize| if wide { u16::from_be_bytes([p[2 * i], p[2 * i + 1]]) } else { p[i] as u16 };
+        let key = |n: usize| s.trns.as_ref().is_some_and(|t| (0..n).all(|i| u16::from_be_bytes([t[2 * i], t[2 * i + 1]]) == v(i)));
+        let grey = if s.bd < 8 { v(0) * 255 / ((1 << s.bd) - 1) } else { v(0) };
+        let four = match s.ct {
+            0 => [grey, grey, grey, if key(1) { 0 } else { most }],
+            2 => [v(0), v(1), v(2), if key(3) { 0 } else { most }],
+            3 => {
+                let c = |c: usize| s.palette.get(3 * p[0] as usize + c).copied().unwrap_or(0) as u16;
+                [c(0), c(1), c(2), s.trns.as_ref().and_then(|t| t.get(p[0] as usize).copied()).unwrap_or(255) as u16]
+            }
+            4 => [v(0), v(0), v(0), v(1)],
+            _ => [v(0), v(1), v(2), v(3)],
+        };
+        out.extend_from_slice(&four[..3 + more.alpha as usize]);
+    }
+    (more.alpha || wide).then_some((more, out))
+}
+
+/// Pixel (x, y) as stored, of w x h, in a picture turned as `turn` says.
+fn turned(turn: usize, w: usize, h: usize, x: usize, y: usize) -> usize {
+    let (x, y) = if turn & 1 != 0 { (w - 1 - x, y) } else { (x, y) };
+    let (x, y) = if turn & 2 != 0 { (x, h - 1 - y) } else { (x, y) };
+    if turn & 4 != 0 { x * h + y } else { y * w + x }
+}
+
+#[test]
+fn every_format_keeps_all_it_holds() {
+    let mut files = 0;
+    for (n, (ct, bd)) in FORMATS.into_iter().enumerate() {
+        for (trns, interlace) in [(false, false), (false, true), (true, false), (true, true)] {
+            for (w, h) in [(1, 1), (5, 3), (3, 40), (67, 35)] {
+                let seed = (n * 100 + w) as u64;
+                let mut s = spec(w, h, ct, bd, trns && ct < 4, seed);
+                s.interlace = interlace;
+                let px = samples(&s, seed);
+                let file = make_png(&s, &px, seed);
+                let src = Source::Mem(file.as_ptr(), file.len());
+                let want = expected_rich(&s, &px);
+                let more = unsafe { rich::of_file(&src) }.unwrap_or_else(|_| panic!("no header"));
+                assert_eq!(more, want.as_ref().map(|w| w.0), "{ct} {bd} {trns}");
+                let Some((more, want)) = want else { continue };
+                files += 1;
+                let c = 3 + more.alpha as usize;
+                for (turn, threads) in (0..8).flat_map(|t| [(t, 1), (t, 4)]) {
+                    // Room for a pixel more on each side: nothing is written there.
+                    let mut out = vec![0xC3C3u16; (w * h + 2) * 4];
+                    let place = |x, y| turned(turn, w, h, x, y) as isize;
+                    let (first, size) = (place(0, 0), more.size() as isize);
+                    let job = Job {
+                        out: unsafe { (out.as_mut_ptr() as *mut u8).offset((first + 1) * size) },
+                        step: if w > 1 { place(1, 0) - first } else { 1 } * size,
+                        stride: if h > 1 { place(0, 1) - first } else { 1 } * size,
+                        width: w,
+                        height: h,
+                        page: [9; 3],
+                        more: Some(more),
+                        threads,
+                        band_rows: 0,
+                        watch: unsafe { Watch::new(std::ptr::null(), None, std::ptr::null_mut()) },
+                        level: cpu::level(),
+                        knobs: tiny_pieces(),
+                    };
+                    let done = unsafe { decode(&src, &job, &mut 0) }.map_err(|f| guard(|| Err(f)));
+                    assert_eq!(done, Ok(true), "{ct} {bd} {trns} {interlace} {w} x {h} turn {turn}");
+                    let bytes = unsafe { std::slice::from_raw_parts(out.as_ptr() as *const u8, out.len() * 2) };
+                    let got = |at: usize| if more.sixteen { out[at] } else { bytes[at] as u16 };
+                    let blank = if more.sixteen { 0xC3C3 } else { 0xC3 };
+                    for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+                        let at = (place(x, y) as usize + 1) * c;
+                        for k in 0..c {
+                            assert_eq!(got(at + k), want[(y * w + x) * c + k], "{ct} {bd} {trns} {interlace} {w} x {h} turn {turn}: {x}, {y}");
+                        }
+                    }
+                    assert!((0..c).all(|k| got(k) == blank && got((w * h + 1) * c + k) == blank), "written outside");
+                }
+            }
+        }
+    }
+    // Of 15 formats, 9 only with a tRNS chunk, 6 without one too; 4 sizes.
+    assert_eq!(files, (9 * 2 + 6 * 4) * 4);
 }

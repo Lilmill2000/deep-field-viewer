@@ -8,7 +8,9 @@
 //! Nearly all of a PNG decoder's time goes into inflating, and a PNG is one
 //! zlib stream, so that one stream is inflated in pieces on the shared pool
 //! (pipe.rs, inflate.rs); undoing the row filters and converting the colours
-//! (rows.rs, unfilter.rs, convert.rs) is done by the thread that called.
+//! (rows.rs, unfilter.rs, convert.rs) is done by the thread that called. (A
+//! stream that compresses well is quicker inflated in order, by one pool
+//! thread, and a small one by the calling thread: `road_for`.)
 //! Memory stays bounded whatever the picture's size: the file is read a few
 //! segments ahead of the decoder (store.rs), never as a whole.
 //!
@@ -19,12 +21,17 @@ mod container;
 mod convert;
 mod inflate;
 mod pipe;
+pub(crate) mod rich;
 mod rows;
 mod store;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod system;
 mod unfilter;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod timed;
 
 use crate::pool::pool;
 use super::decode::MOST_INFLATION;
@@ -35,7 +42,7 @@ use pipe::{Band, ChunkSource, SerialSource, Tuning, Watch};
 use rows::{Conv, Target};
 use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr};
-use std::io::BufReader;
+use std::path::{Path, PathBuf};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -74,6 +81,54 @@ pub struct PngProbe {
 /// what holds a decode back, so more would only take threads from the app.
 const AUTO_THREADS: usize = 16;
 
+/// The least inflated size that takes a second thread at all (`road_for`).
+const HELP_MIN: u64 = 4 << 20;
+
+/// The least inflated size inflated in pieces on a PC with 2 CPUs: there the
+/// pieces share the CPUs with the calling thread's filters and the app's
+/// drawing and only pay on big pictures (P4-14, small2: carina.png, 233 MB
+/// inflated, decoded in 0.34 s against 0.55 s on one thread; photo8.png,
+/// 54 MB, took 0.116 s against 0.092 s, with 84 MB more commit for the
+/// look-ahead).
+const TWO_CPU_PIECES_MIN: u64 = 128 << 20;
+
+/// Which threads do what for one PNG.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Road {
+    /// The calling thread does everything.
+    Alone,
+    /// One pool thread reads and inflates the stream in order, the calling
+    /// thread undoes the filters.
+    Helper,
+    /// The workers inflate pieces of the stream ahead (pipe.rs).
+    Pieces,
+}
+
+/// The road of a stream of `src_len` bytes that inflates to `total`, for a
+/// process that may use `cpus` CPUs and has `workers` threads to inflate on.
+///
+/// Inflating a piece ahead costs more per byte than inflating in order (two
+/// bytes a symbol until its window is known, fresh memory), and a file that
+/// compresses well inflates quickly anyway. So how many times the stream
+/// grows decides. Measured in P6-N3d (3, 4, 6, 8 and 32 CPUs, 24 pictures,
+/// core alone): with 2 workers pieces win up to about 2.3 times (photos: 24
+/// megapixels 160 ms alone, 144 with a helper, 86 in pieces) and lose from
+/// 2.9 on (a soft one of 7.5 times: 74, 41 and 96 ms); with 4 or more the two
+/// are about even from 4 to 7 times, but for 16 bits a sample (5.4 times: 73
+/// and 50 ms); with 3 likewise, from 3 times on. A helper was slower than the
+/// calling thread alone on none, 2 CPUs included.
+fn road_for(cpus: usize, workers: usize, total: u64, src_len: u64) -> Road {
+    if workers < 2 || total < HELP_MIN {
+        return Road::Alone;
+    }
+    let most = if workers == 2 { 2.5 } else { 6.0 };
+    if (cpus < 3 && total < TWO_CPU_PIECES_MIN) || total as f64 > most * src_len as f64 {
+        Road::Helper
+    } else {
+        Road::Pieces
+    }
+}
+
 // Sizing knobs, for tests (dfv_png_tune); 0 = choose automatically.
 static TUNE_SEG: AtomicUsize = AtomicUsize::new(0);
 static TUNE_UNIT_OUT: AtomicUsize = AtomicUsize::new(0);
@@ -82,6 +137,8 @@ static TUNE_CHUNK: AtomicUsize = AtomicUsize::new(0);
 static TUNE_PAR_MIN: AtomicUsize = AtomicUsize::new(0);
 static TUNE_SERIAL_SEG: AtomicUsize = AtomicUsize::new(0);
 static TUNE_NO_CRC: AtomicUsize = AtomicUsize::new(0);
+static TUNE_INFLATE: AtomicUsize = AtomicUsize::new(0);
+static TUNE_ROAD: AtomicUsize = AtomicUsize::new(0);
 
 /// The sizes one decode works with; 0 = choose automatically.
 #[derive(Clone, Copy, Default)]
@@ -93,6 +150,11 @@ struct Knobs {
     par_min: usize,
     serial_seg: usize,
     no_crc: bool,
+    /// 1 inflate.rs, 2 the system's zlib where there is one (system.rs).
+    #[cfg_attr(not(any(target_os = "macos", all(test, unix))), allow(dead_code))]
+    inflate: usize,
+    /// 1 `Road::Alone`, 2 `Road::Helper`, 3 `Road::Pieces`.
+    road: usize,
 }
 
 impl Knobs {
@@ -106,6 +168,8 @@ impl Knobs {
             par_min: get(&TUNE_PAR_MIN),
             serial_seg: get(&TUNE_SERIAL_SEG),
             no_crc: get(&TUNE_NO_CRC) != 0,
+            inflate: get(&TUNE_INFLATE),
+            road: get(&TUNE_ROAD),
         }
     }
 }
@@ -113,10 +177,12 @@ impl Knobs {
 thread_local! {
     /// Pieces the pool's workers contributed to this thread's last decode.
     static LAST_UNITS: Cell<u64> = const { Cell::new(0) };
+    /// What `api::png_was_opaque` says.
+    pub(crate) static LAST_OPAQUE: Cell<bool> = const { Cell::new(false) };
 }
 
-enum Source {
-    Path(String),
+pub(crate) enum Source {
+    Path(PathBuf),
     Mem(*const u8, usize),
 }
 
@@ -128,10 +194,10 @@ impl Source {
             return Err(Fail::args("PNG: the file name is NULL"));
         }
         let name = CStr::from_ptr(path).to_str().map_err(|_| Fail::args("PNG: the file name is not UTF-8"))?;
-        Ok(Source::Path(name.to_owned()))
+        Ok(Source::Path(PathBuf::from(name)))
     }
 
-    fn mem(data: *const u8, len: usize) -> Result<Source, Fail> {
+    pub(crate) fn mem(data: *const u8, len: usize) -> Result<Source, Fail> {
         if data.is_null() || len > isize::MAX as usize {
             return Err(Fail::args("PNG: the file pointer is NULL or the length is impossible"));
         }
@@ -145,14 +211,14 @@ impl Source {
     unsafe fn open(&self) -> Result<(Input, u64), Fail> {
         match self {
             Source::Path(p) => {
-                let f = std::fs::File::open(p).map_err(|e| Fail::new(ERR_IO, format!("{p}: {e}")))?;
+                let f = std::fs::File::open(p).map_err(|e| Fail::io(&e, format!("{}: {e}", p.display())))?;
                 let len = f.metadata().map(|m| m.len()).unwrap_or(0);
                 let b: Box<dyn ReadSeek> = Box::new(f);
-                Ok((BufReader::with_capacity(256 << 10, b), len))
+                Ok((Input::new(b, 256 << 10).map_err(fail)?, len))
             }
             Source::Mem(p, n) => {
                 let b: Box<dyn ReadSeek> = Box::new(RawCursor::new(*p, *n));
-                Ok((BufReader::with_capacity(64 << 10, b), *n as u64))
+                Ok((Input::new(b, 64 << 10).map_err(fail)?, *n as u64))
             }
         }
     }
@@ -205,9 +271,13 @@ unsafe fn probe(src: &Source, info: *mut PngProbe) -> Result<i32, Fail> {
 struct Job {
     out: *mut u8,
     stride: isize,
+    /// Bytes from a pixel to the next: see `rows::Target`.
+    step: isize,
     width: usize,
     height: usize,
     page: [u8; 3],
+    /// Not RGB on the page, but all that the file holds (rich.rs).
+    more: Option<rich::PngMore>,
     threads: i32,
     band_rows: i32,
     watch: Watch,
@@ -243,12 +313,17 @@ unsafe fn decode(src: &Source, job: &Job, done: &mut u32) -> Result<bool, Fail> 
     if src_len > 0 && h.row_bytes(job.width) as u64 + 1 > src_len.saturating_mul(MOST_INFLATION) {
         return Err(fail(Error::Truncated));
     }
-    let conv = Conv::new(&h, job.page, job.level).map_err(fail)?;
+    let conv = match job.more {
+        None => Conv::new(&h, job.page, job.level),
+        Some(more) => Conv::rich(&h, more),
+    }
+    .map_err(fail)?;
     let unf = Unfilter::new(job.level);
     let total = h.inflated_size();
     let target = Target {
         dst: job.out,
         stride: job.stride,
+        step: job.step,
         band: if job.band_rows <= 0 { usize::MAX } else { job.band_rows as usize },
         watch: &job.watch,
     };
@@ -256,7 +331,7 @@ unsafe fn decode(src: &Source, job: &Job, done: &mut u32) -> Result<bool, Fail> 
     let knob = |k: usize, d: usize| if k == 0 { d } else { k };
     // The pool also carries the task that reads the file and the one that
     // puts the pieces in order; on a PC too small for that, or for a picture
-    // too small to be worth it, the calling thread does everything.
+    // too small to be worth it, the calling thread does everything (`road_for`).
     //
     // One call's tasks never take every thread of the pool where that can be
     // helped (from five threads on: the workers, the reader and the stitcher
@@ -266,20 +341,65 @@ unsafe fn decode(src: &Source, job: &Job, done: &mut u32) -> Result<bool, Fail> 
     let pool_threads = pool().current_num_threads();
     let wanted = if job.threads <= 0 { AUTO_THREADS } else { job.threads as usize };
     let threads = wanted.min(pool_threads.saturating_sub(if pool_threads >= 5 { 3 } else { 2 }));
-    let par_min = knob(knobs.par_min, 4 << 20) as u64;
+    let road = match (knobs.road, knobs.par_min) {
+        _ if threads < 2 || crate::pool::in_callback() => Road::Alone,
+        (1, _) => Road::Alone,
+        (2, _) => Road::Helper,
+        (3, _) => Road::Pieces,
+        (_, 0) => road_for(crate::pool::usable_cpus(), threads, total, src_len),
+        (_, min) if total < min as u64 => Road::Alone,
+        _ => Road::Pieces,
+    };
     let check = !knobs.no_crc;
     let idat = IdatReader::new(r, h.first_idat_len, check);
     LAST_UNITS.with(|u| u.set(0));
+    LAST_OPAQUE.with(|o| o.set(false));
     // (before any task is started on the pool: see rows::Scratch)
-    let scratch = rows::Scratch::new(&h, &conv).map_err(fail)?;
-    if threads < 2 || total < par_min || crate::pool::in_callback() {
+    let scratch = rows::Scratch::new(&h, &conv, &target).map_err(fail)?;
+    if road == Road::Alone {
         let s = knob(knobs.serial_seg, 128 << 10).max(128);
         let store = Arc::new(Store::new(s, 0, Feeder::new(idat, s), true));
+        #[cfg(any(target_os = "macos", all(test, unix)))]
+        if if knobs.inflate == 0 { system::SYSTEM_FIRST } else { knobs.inflate == 2 } {
+            let again = Box::new(|| {
+                // SAFETY: as for the first time, above.
+                let (mut r, _) = unsafe { src.open() }.map_err(|_| Error::Io)?;
+                let h = container::read_header(&mut r)?;
+                Ok(Arc::new(Store::new(s, 0, Feeder::new(IdatReader::new(r, h.first_idat_len, check), s), true)))
+            });
+            if let Some(mut source) = system::SystemSource::new(store.clone(), knob(knobs.chunk, 128 << 10), check, &job.watch, again).map_err(fail)? {
+                rows::decode_rows(&h, &conv, unf, &mut source, &target, scratch, done).map_err(fail)?;
+                LAST_OPAQUE.with(|o| o.set(conv.opaque()));
+                let ended = finish(&mut source);
+                return Ok(ended && !(h.crc_bad || store.crc_bad() || source.crc_bad() || source.sum_bad()));
+            }
+        }
         let mut source = SerialSource::new(store.clone(), knob(knobs.chunk, 128 << 10), check).map_err(fail)?;
         rows::decode_rows(&h, &conv, unf, &mut source, &target, scratch, done).map_err(fail)?;
+        LAST_OPAQUE.with(|o| o.set(conv.opaque()));
         let ended = finish(&mut source);
         return Ok(ended && !(h.crc_bad || store.crc_bad() || source.sum_bad()));
     }
+    let (store, tune) = if road == Road::Helper {
+        let s = knob(knobs.serial_seg, 128 << 10).max(128);
+        let chunk = knob(knobs.chunk, 128 << 10);
+        (Store::new(s, 0, Feeder::new(idat, s), true), Tuning { workers: 0, ahead: 0, seg: s, unit_cap: chunk, chunk, check })
+    } else {
+        pieces(knobs, threads, total, src_len, idat)
+    };
+    let store = Arc::new(store);
+    let (result, units) = pipe::with_parallel(store.clone(), tune, &job.watch, |source| {
+        rows::decode_rows(&h, &conv, unf, source, &target, scratch, done).map(|()| finish(source) && !source.sum_bad())
+    });
+    LAST_UNITS.with(|u| u.set(units as u64));
+    let ended = result.map_err(fail)?;
+    LAST_OPAQUE.with(|o| o.set(conv.opaque()));
+    Ok(ended && !(h.crc_bad || store.crc_bad()))
+}
+
+/// The sizes for `Road::Pieces`.
+fn pieces(knobs: &Knobs, threads: usize, total: u64, src_len: u64, idat: IdatReader) -> (Store, Tuning) {
+    let knob = |k: usize, d: usize| if k == 0 { d } else { k };
     // Units of compressed bytes sized so that each inflates to about
     // `unit_out` bytes, going by the file's overall compression ratio.
     let unit_out = knob(knobs.unit_out, 1 << 20);
@@ -289,22 +409,21 @@ unsafe fn decode(src: &Source, job: &Job, done: &mut u32) -> Result<bool, Fail> 
     seg = knob(knobs.seg, seg).max(128);
     let units = (src_len as usize).div_ceil(seg).max(1);
     let workers = threads.min(units).max(1);
+    // Up to three workers keep less ahead of the calling thread, in buffers
+    // half the size: 60 to 85 MB less set aside, in the same time (P6-N3d, a
+    // photo of 24 megapixels and four others on 3 CPUs; units of half the size
+    // took 5 to 20% longer).
+    let few = workers <= 3;
     let tune = Tuning {
         workers,
+        ahead: if few { workers + 1 } else { workers + workers / 2 + 2 },
         seg,
-        unit_cap: knob(knobs.cap, (unit_out * 4).max(1 << 20)),
+        unit_cap: knob(knobs.cap, (unit_out * if few { 2 } else { 4 }).max(1 << 20)),
         chunk: knob(knobs.chunk, 256 << 10),
-        check,
+        check: !knobs.no_crc,
     };
     let tune = Tuning { chunk: tune.chunk.min(tune.unit_cap), ..tune };
-    let ahead = workers + workers / 2 + 2;
-    let store = Arc::new(Store::new(seg, ahead + 6, Feeder::new(idat, seg), false));
-    let (result, units) = pipe::with_parallel(store.clone(), tune, &job.watch, |source| {
-        rows::decode_rows(&h, &conv, unf, source, &target, scratch, done).map(|()| finish(source) && !source.sum_bad())
-    });
-    LAST_UNITS.with(|u| u.set(units as u64));
-    let ended = result.map_err(fail)?;
-    Ok(ended && !(h.crc_bad || store.crc_bad()))
+    (Store::new(seg, tune.ahead + 6, Feeder::new(idat, seg), false), tune)
 }
 
 /// Every row is done; read the little that is left of the stream, so that
@@ -359,9 +478,11 @@ unsafe fn decode_call(
         let job = Job {
             out,
             stride,
+            step: 3,
             width,
             height,
             page: [(page >> 16) as u8, (page >> 8) as u8, page as u8],
+            more: None,
             threads,
             band_rows,
             watch: Watch::new(cancel as *const AtomicI32, band, user),
@@ -490,12 +611,38 @@ pub unsafe extern "C" fn dfv_png_decode_mem(
     decode_call(Source::mem(data, len), out, stride, width, height, page, threads, band_rows, cancel, band, user, rows_out)
 }
 
+/// As dfv_png_decode, for a file named by a Rust path (any name Windows
+/// takes, not only UTF-8): what `api::png_decode_file` calls. Rust only, not
+/// a DLL export (PHASE4_DESIGN 6.5, decision 20): the export list stays as it is.
+///
+/// # Safety
+/// As dfv_png_decode, without its `path`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn decode_path(
+    path: &Path,
+    out: *mut u8,
+    stride: isize,
+    width: i32,
+    height: i32,
+    page: u32,
+    threads: i32,
+    band_rows: i32,
+    cancel: *const i32,
+    band: Option<Band>,
+    user: *mut c_void,
+    rows_out: *mut u32,
+) -> i32 {
+    decode_call(Ok(Source::Path(path.to_path_buf())), out, stride, width, height, page, threads, band_rows, cancel, band, user, rows_out)
+}
+
 /// For tests: override the decoder's sizing, so that small files go through
 /// the many-thread path and its corner cases (0 = automatic again).
 /// 0 unit size in compressed bytes, 1 target inflated bytes per unit, 2 most
 /// inflated bytes per unit, 3 inflated bytes per piece handed on, 4 smallest
-/// inflated size decoded on many threads, 5 segment size of the one-thread
-/// decoder, 6 non-zero = do not verify chunk checksums.
+/// inflated size decoded in pieces (whatever the CPUs and the ratio), 5
+/// segment size of the one-thread decoder, 6 non-zero = do not verify chunk checksums, 7 what one thread
+/// inflates with on macOS: 1 our own loop, 2 the system's zlib, 8 who
+/// inflates: 1 the calling thread, 2 one pool thread, 3 the pool in pieces.
 #[no_mangle]
 pub extern "C" fn dfv_png_tune(key: i32, value: usize) {
     let knob = match key {
@@ -506,6 +653,8 @@ pub extern "C" fn dfv_png_tune(key: i32, value: usize) {
         4 => &TUNE_PAR_MIN,
         5 => &TUNE_SERIAL_SEG,
         6 => &TUNE_NO_CRC,
+        7 => &TUNE_INFLATE,
+        8 => &TUNE_ROAD,
         _ => return,
     };
     knob.store(value, Ordering::Relaxed);

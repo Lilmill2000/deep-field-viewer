@@ -14,7 +14,7 @@
 //! the first pass's result has been clipped to 0..255 in between (pixels
 //! around saturated star cores then come out up to 47 levels wrong). So
 //! nothing is clipped or rounded before the very end. (The common case, a
-//! shrink of up to 8x outside linear light on a CPU with AVX2, is done in
+//! shrink of up to 8x outside linear light on a CPU with SSE4.1, is done in
 //! whole numbers instead, with the same rule: resize/int8.rs.) The kernels that are
 //! positive throughout go to fast_image_resize on the 8-bit pixels (AVX2 /
 //! SSE4.1 with a plain fallback), tile by tile with a fractional crop box.
@@ -279,6 +279,7 @@ fn luts() -> &'static Luts {
 
 /// A resizer held to `level` (which the CPU must support).
 fn resizer(level: Level) -> Resizer {
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
     let mut rz = Resizer::new();
     #[cfg(target_arch = "x86_64")]
     {
@@ -315,11 +316,12 @@ struct Tile {
     y1: u32,
 }
 
-fn tiles(dst_w: u32, dst_h: u32, tile_w: u32, tile_h: u32) -> Vec<Tile> {
+/// The output's rows `rows` cut in tiles.
+fn tiles(dst_w: u32, rows: (u32, u32), tile_w: u32, tile_h: u32) -> Vec<Tile> {
     let mut v = Vec::new();
-    let mut y0 = 0;
-    while y0 < dst_h {
-        let y1 = y0.saturating_add(tile_h).min(dst_h);
+    let (mut y0, end) = rows;
+    while y0 < end {
+        let y1 = y0.saturating_add(tile_h).min(end);
         let mut x0 = 0;
         while x0 < dst_w {
             let x1 = x0.saturating_add(tile_w).min(dst_w);
@@ -393,8 +395,8 @@ impl Windows {
         let reach = kernel.support * wide;
         let most = (2.0 * reach).ceil() as usize + 2;
         let mut w = Windows::default();
-        w.spans.try_reserve_exact(n_out as usize).map_err(|_| NoMemory)?;
-        w.weights.try_reserve_exact(most.checked_mul(n_out as usize).ok_or(NoMemory)?).map_err(|_| NoMemory)?;
+        crate::reserve(&mut w.spans, n_out as usize)?;
+        crate::reserve(&mut w.weights, most.checked_mul(n_out as usize).ok_or(NoMemory)?)?;
         for i in 0..n_out {
             let centre = from + (i as f64 + 0.5) * scale;
             let lo = ((centre - reach).floor().max(0.0) as u32).min(n_in - 1);
@@ -409,6 +411,7 @@ impl Windows {
     }
 
     /// The source samples that output samples `a..b` are made from.
+    /// (`source_rows` says the same without the windows.)
     fn reach(&self, a: u32, b: u32) -> (u32, u32) {
         let spans = &self.spans[a as usize..b as usize];
         let first = spans.iter().map(|s| s.0).min().unwrap_or(0);
@@ -422,9 +425,13 @@ impl Windows {
     }
 }
 
+/// So many source rows are added to an output row's sums in one go, one after the
+/// other in the same step: the sums are read and written once for them all.
+const ROWS: usize = 4;
+
 /// What a task of our own passes keeps between tiles.
 struct Scratch {
-    /// One source row as numbers: levels, or linear light.
+    /// `ROWS` source rows as numbers: levels, or linear light.
     row: Vec<f32>,
     /// The weighted sums of source rows: one row of them for each output row
     /// of the tile, as wide as the source columns the tile reads.
@@ -432,7 +439,7 @@ struct Scratch {
 }
 
 // The inner loops of the pass down the columns: a row of levels as
-// single-precision numbers, and sums += weight * row. Plain loops that the
+// single-precision numbers, and sums += weight * row, for one row and for `ROWS`. Plain loops that the
 // compiler turns into SIMD; the copies below are the same code built for
 // AVX2 and SSE4.1, picked by the CPU level. Every version does the same
 // single-precision multiply and add for each value, so all give the same bits.
@@ -448,6 +455,25 @@ fn add(sums: &mut [f32], row: &[f32], weight: f32) {
     for (s, v) in sums.iter_mut().zip(row) {
         *s += weight * *v;
     }
+}
+
+/// `add` of `ROWS` rows, `sums.len()` numbers each and one after the other in
+/// `rows`, in that order.
+#[inline(always)]
+fn add_rows(sums: &mut [f32], rows: &[f32], weights: &[f32; ROWS]) {
+    let n = sums.len();
+    let (a, rest) = rows.split_at(n);
+    let (b, rest) = rest.split_at(n);
+    let (c, d) = rest.split_at(n);
+    for ((((s, a), b), c), d) in sums.iter_mut().zip(a).zip(b).zip(c).zip(d) {
+        *s = (((*s + weights[0] * *a) + weights[1] * *b) + weights[2] * *c) + weights[3] * *d;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_rows_avx2(sums: &mut [f32], rows: &[f32], weights: &[f32; ROWS]) {
+    add_rows(sums, rows, weights)
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -515,6 +541,16 @@ impl Simd {
             _ => add(sums, row, weight),
         }
     }
+
+    #[inline]
+    fn add_rows(self, sums: &mut [f32], rows: &[f32], weights: &[f32; ROWS]) {
+        match self {
+            // SAFETY: as above.
+            #[cfg(target_arch = "x86_64")]
+            Simd::Avx2 => unsafe { add_rows_avx2(sums, rows, weights) },
+            _ => add_rows(sums, rows, weights),
+        }
+    }
 }
 
 /// One output pixel of the pass along a row: the weighted sum of the pixels
@@ -555,7 +591,9 @@ unsafe fn along(px: *const f32, weights: &[f32]) -> Quad {
 
 #[cfg(target_arch = "x86_64")]
 type Quad = std::arch::x86_64::__m128;
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+type Quad = std::arch::aarch64::float32x4_t;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 type Quad = [f32; 4];
 
 /// The four numbers rounded to whole numbers and held to 0..=`most`
@@ -571,14 +609,48 @@ unsafe fn rounded(v: Quad, most: f32) -> [u16; 4] {
     out
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn rounded(v: Quad, most: f32) -> [u16; 4] {
+    use std::arch::aarch64::*;
+    let v = vminq_f32(vmaxq_f32(vaddq_f32(v, vdupq_n_f32(0.5)), vdupq_n_f32(0.0)), vdupq_n_f32(most));
+    let mut out = [0u16; 4];
+    vst1_u16(out.as_mut_ptr(), vmovn_u32(vcvtq_u32_f32(v)));
+    out
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline(always)]
 unsafe fn rounded(v: Quad, most: f32) -> [u16; 4] {
     v.map(|v| (v + 0.5).max(0.0).min(most) as u16)
 }
 
+/// The same with NEON (and no fused multiply-add, whose bits are others).
+///
+/// # Safety
+/// As above; every 64-bit Arm has NEON.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn along(px: *const f32, weights: &[f32]) -> Quad {
+    use std::arch::aarch64::*;
+    let mut sums = [vdupq_n_f32(0.0); 4];
+    let mut p = px;
+    let fours = weights.chunks_exact(4);
+    let rest = fours.remainder();
+    for w in fours {
+        for (k, sum) in sums.iter_mut().enumerate() {
+            *sum = vaddq_f32(*sum, vmulq_n_f32(vld1q_f32(p.add(k * 3)), w[k]));
+        }
+        p = p.add(12);
+    }
+    for (k, w) in rest.iter().enumerate() {
+        sums[k] = vaddq_f32(sums[k], vmulq_n_f32(vld1q_f32(p.add(k * 3)), *w));
+    }
+    vaddq_f32(vaddq_f32(sums[0], sums[1]), vaddq_f32(sums[2], sums[3]))
+}
+
 /// The same arithmetic in the same order, for other CPUs.
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[inline(always)]
 unsafe fn along(px: *const f32, weights: &[f32]) -> Quad {
     let mut acc = [[0f32; 4]; 4];
@@ -601,7 +673,27 @@ fn no_memory<E>(_: E) -> String {
 
 /// Resize the part of `src` inside `crop` to fill `dst`. The edge of `src`
 /// is the edge of the picture: the kernels never read past it.
+#[cfg(test)]
 pub(crate) fn resize(src: Strided<U8x3>, crop: Crop, dst: Strided<U8x3>, job: &Job, hooks: &Hooks) -> Result<(), pool::Stop> {
+    resize_rows(src, crop, dst, (0, dst.h), job, hooks)
+}
+
+/// The rows of a source of `src_h` that the output rows `rows` are made from
+/// with Lanczos3, when the output's `dst_h` rows are made from the stretch
+/// `y .. y + h`: what `Windows::reach` says of them.
+pub(crate) fn source_rows(src_h: u32, y: f64, h: f64, dst_h: u32, rows: (u32, u32)) -> (u32, u32) {
+    let scale = h / dst_h as f64;
+    let reach = 3.0 * scale.max(1.0);
+    let centre = |i: u32| y + (i as f64 + 0.5) * scale;
+    let lo = ((centre(rows.0) - reach).floor().max(0.0) as u32).min(src_h - 1);
+    let last = ((centre(rows.1 - 1) - reach).floor().max(0.0) as u32).min(src_h - 1);
+    (lo, ((centre(rows.1 - 1) + reach).ceil().min(src_h as f64) as u32).max(last + 1))
+}
+
+/// `resize`, for the output's rows `rows` only: each comes out as it does in
+/// the whole. No other row of `dst` is touched, and of `src` only those that
+/// `source_rows` names are read (with Lanczos3).
+pub(crate) fn resize_rows(src: Strided<U8x3>, crop: Crop, dst: Strided<U8x3>, rows: (u32, u32), job: &Job, hooks: &Hooks) -> Result<(), pool::Stop> {
     let kernel = filter_of(job.filter).ok_or_else(|| pool::Stop::Failed("unknown resize filter".into()))?;
     let (dst_w, dst_h) = (dst.w, dst.h);
     let (sx, sy) = (crop.w / dst_w as f64, crop.h / dst_h as f64);
@@ -613,7 +705,7 @@ pub(crate) fn resize(src: Strided<U8x3>, crop: Crop, dst: Strided<U8x3>, job: &J
         let picked = default_tile(sx, sy);
         let tile_w = if job.tile.0 == 0 { picked.0 } else { job.tile.0 };
         let tile_h = if job.tile.1 == 0 { picked.1 } else { job.tile.1 };
-        let tiles = tiles(dst_w, dst_h, tile_w, tile_h);
+        let tiles = tiles(dst_w, rows, tile_w, tile_h);
         let failed = |e: fir::ResizeError| format!("the resize failed: {e}");
         return pool::for_each(job.threads, tiles.len(), hooks, (0.0, 100.0), || resizer(job.level), |rz, i| {
             let t = &tiles[i];
@@ -635,25 +727,76 @@ pub(crate) fn resize(src: Strided<U8x3>, crop: Crop, dst: Strided<U8x3>, job: &J
     // of the source pixels under its kernels, which grows with the SQUARE of
     // the shrink factor (it once did: 115 MB a thread for a 250x shrink, and
     // no limit).
-    let across = Windows::new(&kernel, src.w, crop.x, sx, dst_w).map_err(|_| pool::Stop::NoMemory)?;
-    let down = Windows::new(&kernel, src.h, crop.y, sy, dst_h).map_err(|_| pool::Stop::NoMemory)?;
+    Ready::new(&kernel, (src.w, src.h), crop, (dst_w, dst_h), job).map_err(|_| pool::Stop::NoMemory)?.rows(src, dst, rows, job, hooks)
+}
 
-    // The common case of an export, a shrink of up to 8x outside linear
-    // light with AVX2, in whole numbers: also unclipped between the passes,
-    // and faster (see resize/int8.rs).
-    #[cfg(target_arch = "x86_64")]
-    if int8::takes(job, kernel.direct.is_none(), sx, sy) {
-        let ia = int8::IntWindows::new(&across).map_err(|_| pool::Stop::NoMemory)?;
-        let id = int8::IntWindows::new(&down).map_err(|_| pool::Stop::NoMemory)?;
-        if int8::fits(&ia, &id) {
-            return int8::resize(src, dst, &across, &ia, &id, sx, kernel.support, job, hooks);
-        }
+/// A resize of our own passes, its weights worked out: any of its rows can
+/// be made then, in as many calls as there are.
+pub(crate) struct Ready {
+    across: Windows,
+    down: Windows,
+    /// Source pixels per output pixel along a row, and how far the kernel reaches.
+    sx: f64,
+    support: f64,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    whole: Option<(int8::IntWindows, int8::IntWindows)>,
+}
+
+impl Ready {
+    fn new(kernel: &Kernel, (sw, sh): (u32, u32), crop: Crop, (dw, dh): (u32, u32), job: &Job) -> Result<Ready, NoMemory> {
+        let (sx, sy) = (crop.w / dw as f64, crop.h / dh as f64);
+        let across = Windows::new(kernel, sw, crop.x, sx, dw)?;
+        let down = Windows::new(kernel, sh, crop.y, sy, dh)?;
+        // The common case of an export, a shrink of up to 8x outside linear
+        // light with SSE4.1 or on Arm, in whole numbers: also unclipped between the
+        // passes, and faster (see resize/int8.rs).
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let whole = if int8::takes(job, kernel.direct.is_none(), sx, sy) {
+            Some((int8::IntWindows::new(&across)?, int8::IntWindows::new(&down)?)).filter(|(a, d)| int8::fits(a, d))
+        } else {
+            None
+        };
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = job;
+        Ok(Ready {
+            across,
+            down,
+            sx,
+            support: kernel.support,
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            whole,
+        })
     }
 
-    let picked = wide_tile(sx, kernel.support);
+    /// With Lanczos3, for pictures and a box that `checked` would take.
+    pub(crate) fn lanczos(src: (u32, u32), crop: Crop, dst: (u32, u32), job: &Job) -> Result<Ready, NoMemory> {
+        Ready::new(&filter_of(0).expect("Lanczos3"), src, crop, dst, job)
+    }
+
+    /// The source rows that the output rows `rows` are made from.
+    pub(crate) fn source_rows(&self, rows: (u32, u32)) -> (u32, u32) {
+        self.down.reach(rows.0, rows.1)
+    }
+
+    /// The output's rows `rows`. (`job` as it was in `new`.)
+    pub(crate) fn rows(&self, src: Strided<U8x3>, dst: Strided<U8x3>, rows: (u32, u32), job: &Job, hooks: &Hooks) -> Result<(), pool::Stop> {
+        let (across, down, sx) = (&self.across, &self.down, self.sx);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if let Some((a, d)) = &self.whole {
+            return int8::resize(src, dst, rows, across, a, d, sx, self.support, job, hooks);
+        }
+        own_rows(src, dst, rows, across, down, wide_tile(sx, self.support), job, hooks)
+    }
+}
+
+/// `Ready::rows` in single-precision numbers, in tiles of `picked` unless `job` says others.
+#[allow(clippy::too_many_arguments)]
+fn own_rows(src: Strided<U8x3>, dst: Strided<U8x3>, rows: (u32, u32), across: &Windows, down: &Windows, picked: (u32, u32), job: &Job,
+            hooks: &Hooks) -> Result<(), pool::Stop> {
+    let dst_w = dst.w;
     let tile_w = if job.tile.0 == 0 { picked.0 } else { job.tile.0 };
     let tile_h = if job.tile.1 == 0 { picked.1 } else { job.tile.1 };
-    let tiles = tiles(dst_w, dst_h, tile_w, tile_h);
+    let tiles = tiles(dst_w, rows, tile_w, tile_h);
     let linear = job.linear;
     let l = luts();
     let simd = Simd::of(job.level);
@@ -670,27 +813,41 @@ pub(crate) fn resize(src: Strided<U8x3>, crop: Crop, dst: Strided<U8x3>, job: &J
         // not the end of the process, when the memory is not there.
         let wide = w.checked_mul(3).ok_or_else(|| pool::NO_MEMORY.to_string())?;
         let cells = wide.checked_mul(th).and_then(|n| n.checked_add(1)).ok_or_else(|| pool::NO_MEMORY.to_string())?;
-        grow(&mut sc.row, wide).map_err(no_memory)?;
+        let held = wide.checked_mul(ROWS).ok_or_else(|| pool::NO_MEMORY.to_string())?;
+        grow(&mut sc.row, held).map_err(no_memory)?;
         grow(&mut sc.sums, cells).map_err(no_memory)?;
-        let row = &mut sc.row[..wide];
+        let row = &mut sc.row[..held];
         let sums = &mut sc.sums[..cells];
         sums.fill(0.0);
 
         // Down the columns.
-        for r in r0..r1 {
-            // SAFETY: r < src.h, and columns c0..c1 lie inside the source.
-            let s = unsafe { std::slice::from_raw_parts(src.row_ptr(r).add(c0 as usize * 3), wide) };
-            if linear {
-                for (o, i) in row.iter_mut().zip(s) {
-                    *o = l.to_light[*i as usize];
+        for r in (r0..r1).step_by(ROWS) {
+            let some = (r1 - r).min(ROWS as u32);
+            for (row, r) in row.chunks_exact_mut(wide).zip(r..r + some) {
+                // SAFETY: r < src.h, and columns c0..c1 lie inside the source.
+                let s = unsafe { std::slice::from_raw_parts(src.row_ptr(r).add(c0 as usize * 3), wide) };
+                if linear {
+                    for (o, i) in row.iter_mut().zip(s) {
+                        *o = l.to_light[*i as usize];
+                    }
+                } else {
+                    simd.spread(row, s);
                 }
-            } else {
-                simd.spread(row, s);
             }
             for (y, into) in sums.chunks_exact_mut(wide).enumerate() {
                 let (first, weights) = down.of(t.y0 + y as u32);
-                if r >= first && ((r - first) as usize) < weights.len() {
-                    simd.add(into, row, weights[(r - first) as usize]);
+                // (Those of these rows that lie in its window.)
+                let (from, to) = (first.clamp(r, r + some), (first + weights.len() as u32).clamp(r, r + some));
+                if from >= to {
+                    continue;
+                }
+                let weights = &weights[(from - first) as usize..(to - first) as usize];
+                if let Ok(weights) = weights.try_into() {
+                    simd.add_rows(into, row, weights);
+                } else {
+                    for (row, w) in row[(from - r) as usize * wide..].chunks_exact(wide).zip(weights) {
+                        simd.add(into, row, *w);
+                    }
                 }
             }
         }
@@ -740,7 +897,7 @@ pub(crate) fn resize(src: Strided<U8x3>, crop: Crop, dst: Strided<U8x3>, job: &J
 /// threads     most threads of the shared pool to use at once
 /// tile_w/h    output tile size; 0 = pick
 /// cancel      NULL, or an int the caller sets non-zero (from any thread) to stop
-/// progress    NULL, or a callback run on the calling thread every 20 ms or
+/// progress    NULL, or a callback run on the calling thread every ms or
 ///             so with 0..100; non-zero from it also stops the work
 /// Returns 0 done, 1 cancelled (the output is then unfinished), negative on
 /// error (see dfv_last_error).
@@ -771,43 +928,74 @@ pub unsafe extern "C" fn dfv_resize_rgb8(
     user: *mut c_void,
 ) -> i32 {
     guard(|| {
-        let (sw, sh) = check_image("resize: source", src, src_stride, src_w as i64, src_h as i64)?;
-        let (dw, dh) = check_image("resize: output", dst, dst_stride, dst_w as i64, dst_h as i64)?;
-        // Written so that a NaN anywhere fails the test.
-        let inside = crop_w > 0.0
-            && crop_h > 0.0
-            && crop_x >= 0.0
-            && crop_y >= 0.0
-            && crop_x + crop_w <= sw as f64 + 1e-6
-            && crop_y + crop_h <= sh as f64 + 1e-6;
-        if !inside {
-            return Err(Fail::args(format!(
-                "resize: the box {crop_x}, {crop_y}, {crop_w} x {crop_h} is not inside the {sw} x {sh} source"
-            )));
-        }
-        if filter_of(filter).is_none() || flags & !FLAG_LINEAR != 0 || tile_w < 0 || tile_h < 0 {
-            return Err(Fail::args("resize: unknown filter or flag, or a negative tile size"));
-        }
-        let crop = Crop { x: crop_x, y: crop_y, w: crop_w.min(sw as f64 - crop_x), h: crop_h.min(sh as f64 - crop_y) };
-        if !(crop.w > 0.0 && crop.h > 0.0) {
-            return Err(Fail::args("resize: the box has no area inside the source"));
-        }
-        let job = Job {
-            level: cpu::level(),
+        let hooks = Hooks { cancel: cancel as *const AtomicI32, progress, user, told: None };
+        checked(
+            (src, src_stride, src_w, src_h),
+            [crop_x, crop_y, crop_w, crop_h],
+            (dst, dst_stride, dst_w, dst_h),
+            None,
             filter,
-            linear: flags & FLAG_LINEAR != 0,
+            flags,
             threads,
-            tile: (tile_w as u32, tile_h as u32),
-        };
-        let s = Strided::<U8x3>::new(src as *mut u8, src_stride, sw as u32, sh as u32);
-        let d = Strided::<U8x3>::new(dst, dst_stride, dw as u32, dh as u32);
-        let hooks = Hooks { cancel: cancel as *const AtomicI32, progress, user };
-        resize(s, crop, d, &job, &hooks)?;
-        Ok(OK)
+            (tile_w, tile_h),
+            &hooks,
+        )
     })
 }
 
-#[cfg(target_arch = "x86_64")]
+/// The resize that is asked for, once it is known to be one that can be done;
+/// `rows`: only these of the output (`resize_rows`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn checked(
+    (src, src_stride, src_w, src_h): (*const u8, isize, i32, i32),
+    [crop_x, crop_y, crop_w, crop_h]: [f64; 4],
+    (dst, dst_stride, dst_w, dst_h): (*mut u8, isize, i32, i32),
+    rows: Option<(u32, u32)>,
+    filter: i32,
+    flags: u32,
+    threads: i32,
+    (tile_w, tile_h): (i32, i32),
+    hooks: &Hooks,
+) -> Result<i32, Fail> {
+    let (sw, sh) = check_image("resize: source", src, src_stride, src_w as i64, src_h as i64)?;
+    let (dw, dh) = check_image("resize: output", dst, dst_stride, dst_w as i64, dst_h as i64)?;
+    // Written so that a NaN anywhere fails the test.
+    let inside = crop_w > 0.0
+        && crop_h > 0.0
+        && crop_x >= 0.0
+        && crop_y >= 0.0
+        && crop_x + crop_w <= sw as f64 + 1e-6
+        && crop_y + crop_h <= sh as f64 + 1e-6;
+    if !inside {
+        return Err(Fail::args(format!(
+            "resize: the box {crop_x}, {crop_y}, {crop_w} x {crop_h} is not inside the {sw} x {sh} source"
+        )));
+    }
+    if filter_of(filter).is_none() || flags & !FLAG_LINEAR != 0 || tile_w < 0 || tile_h < 0 {
+        return Err(Fail::args("resize: unknown filter or flag, or a negative tile size"));
+    }
+    let rows = rows.unwrap_or((0, dh as u32));
+    if rows.0 >= rows.1 || rows.1 > dh as u32 {
+        return Err(Fail::args(format!("resize: there are no rows {} to {} in an output of {dh}", rows.0, rows.1)));
+    }
+    let crop = Crop { x: crop_x, y: crop_y, w: crop_w.min(sw as f64 - crop_x), h: crop_h.min(sh as f64 - crop_y) };
+    if !(crop.w > 0.0 && crop.h > 0.0) {
+        return Err(Fail::args("resize: the box has no area inside the source"));
+    }
+    let job = Job {
+        level: cpu::level(),
+        filter,
+        linear: flags & FLAG_LINEAR != 0,
+        threads,
+        tile: (tile_w as u32, tile_h as u32),
+    };
+    let s = Strided::<U8x3>::new(src as *mut u8, src_stride, sw as u32, sh as u32);
+    let d = Strided::<U8x3>::new(dst, dst_stride, dw as u32, dh as u32);
+    resize_rows(s, crop, d, rows, &job, hooks)?;
+    Ok(OK)
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod int8;
 
 #[cfg(test)]

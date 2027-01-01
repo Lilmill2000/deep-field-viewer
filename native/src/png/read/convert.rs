@@ -2,7 +2,8 @@
 //! what is transparent laid over the page colour. Each routine converts as
 //! many pixels as it can a vector at a time and returns how many it did;
 //! rows.rs finishes the row (and does everything at the plain CPU level) with
-//! ordinary code that gives the same bytes.
+//! ordinary code that gives the same bytes. Of pixels with opacity they also
+//! say whether all of it was whole.
 #![cfg(target_arch = "x86_64")]
 
 use std::arch::x86_64::*;
@@ -36,8 +37,9 @@ unsafe fn page_lanes(page: [u8; 3]) -> __m128i {
 /// # Safety
 /// `src` holds `w * 4` bytes and `dst` `w * 3`; the CPU has SSSE3.
 #[target_feature(enable = "ssse3")]
-pub unsafe fn rgba8(src: *const u8, w: usize, dst: *mut u8, page: [u8; 3]) -> usize {
+pub unsafe fn rgba8(src: *const u8, w: usize, dst: *mut u8, page: [u8; 3]) -> (usize, bool) {
     let zero = _mm_setzero_si128();
+    let mut whole = true;
     let page = page_lanes(page);
     let drop_a = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
     let mut x = 0;
@@ -50,12 +52,13 @@ pub unsafe fn rgba8(src: *const u8, w: usize, dst: *mut u8, page: [u8; 3]) -> us
         } else {
             let lo = flatten(_mm_unpacklo_epi8(v, zero), page);
             let hi = flatten(_mm_unpackhi_epi8(v, zero), page);
+            whole = false;
             _mm_packus_epi16(lo, hi)
         };
         _mm_storeu_si128(dst.add(x * 3) as *mut __m128i, _mm_shuffle_epi8(v, drop_a));
         x += 4;
     }
-    x
+    (x, whole)
 }
 
 /// 16-bit RGBA: the high bytes, over the page. 2 pixels a step.
@@ -63,7 +66,8 @@ pub unsafe fn rgba8(src: *const u8, w: usize, dst: *mut u8, page: [u8; 3]) -> us
 /// # Safety
 /// `src` holds `w * 8` bytes and `dst` `w * 3`; the CPU has SSSE3.
 #[target_feature(enable = "ssse3")]
-pub unsafe fn rgba16(src: *const u8, w: usize, dst: *mut u8, page: [u8; 3]) -> usize {
+pub unsafe fn rgba16(src: *const u8, w: usize, dst: *mut u8, page: [u8; 3]) -> (usize, bool) {
+    let mut all = _mm_set1_epi8(-1);
     let page = page_lanes(page);
     let high = _mm_setr_epi8(0, -1, 2, -1, 4, -1, 6, -1, 8, -1, 10, -1, 12, -1, 14, -1);
     let drop_a = _mm_setr_epi8(0, 2, 4, 8, 10, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
@@ -71,11 +75,12 @@ pub unsafe fn rgba16(src: *const u8, w: usize, dst: *mut u8, page: [u8; 3]) -> u
     // 8 bytes are written for 6 wanted
     while x + 3 <= w {
         let v = _mm_shuffle_epi8(_mm_loadu_si128(src.add(x * 8) as *const __m128i), high);
+        all = _mm_and_si128(all, v);
         let v = flatten(v, page);
         _mm_storel_epi64(dst.add(x * 3) as *mut __m128i, _mm_shuffle_epi8(v, drop_a));
         x += 2;
     }
-    x
+    (x, _mm_movemask_epi8(_mm_cmpeq_epi8(all, _mm_set1_epi8(-1))) & 0x4040 == 0x4040)
 }
 
 /// 16-bit RGB: the high bytes. 2 pixels a step.
@@ -132,7 +137,8 @@ pub unsafe fn gray16(src: *const u8, w: usize, dst: *mut u8) -> usize {
 /// # Safety
 /// `src` holds `w * 2` bytes and `dst` `w * 3`; the CPU has SSSE3.
 #[target_feature(enable = "ssse3")]
-pub unsafe fn ga8(src: *const u8, w: usize, dst: *mut u8, page: u8) -> usize {
+pub unsafe fn ga8(src: *const u8, w: usize, dst: *mut u8, page: u8) -> (usize, bool) {
+    let mut all = _mm_set1_epi8(-1);
     let page = _mm_set1_epi16(page as i16);
     let rep0 = _mm_setr_epi8(0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5);
     let rep1 = _mm_setr_epi8(5, 5, 6, 6, 6, 7, 7, 7, -1, -1, -1, -1, -1, -1, -1, -1);
@@ -140,13 +146,14 @@ pub unsafe fn ga8(src: *const u8, w: usize, dst: *mut u8, page: u8) -> usize {
     // 32 bytes are written for 24 wanted
     while x + 11 <= w {
         let v = _mm_loadu_si128(src.add(x * 2) as *const __m128i);
+        all = _mm_and_si128(all, v);
         let g = over(_mm_and_si128(v, _mm_set1_epi16(0xff)), _mm_srli_epi16(v, 8), page);
         let g = _mm_packus_epi16(g, g);
         _mm_storeu_si128(dst.add(x * 3) as *mut __m128i, _mm_shuffle_epi8(g, rep0));
         _mm_storeu_si128(dst.add(x * 3 + 16) as *mut __m128i, _mm_shuffle_epi8(g, rep1));
         x += 8;
     }
-    x
+    (x, _mm_movemask_epi8(_mm_cmpeq_epi8(all, _mm_set1_epi8(-1))) & 0xAAAA == 0xAAAA)
 }
 
 /// 16-bit grey + alpha: the high bytes, over a grey page of level `page`,
@@ -155,7 +162,8 @@ pub unsafe fn ga8(src: *const u8, w: usize, dst: *mut u8, page: u8) -> usize {
 /// # Safety
 /// `src` holds `w * 4` bytes and `dst` `w * 3`; the CPU has SSSE3.
 #[target_feature(enable = "ssse3")]
-pub unsafe fn ga16(src: *const u8, w: usize, dst: *mut u8, page: u8) -> usize {
+pub unsafe fn ga16(src: *const u8, w: usize, dst: *mut u8, page: u8) -> (usize, bool) {
+    let mut all = _mm_set1_epi8(-1);
     let page = _mm_set1_epi16(page as i16);
     let grey = _mm_setr_epi8(0, -1, 4, -1, 8, -1, 12, -1, -1, -1, -1, -1, -1, -1, -1, -1);
     let alpha = _mm_setr_epi8(2, -1, 6, -1, 10, -1, 14, -1, -1, -1, -1, -1, -1, -1, -1, -1);
@@ -164,9 +172,10 @@ pub unsafe fn ga16(src: *const u8, w: usize, dst: *mut u8, page: u8) -> usize {
     // 16 bytes are written for 12 wanted
     while x + 6 <= w {
         let v = _mm_loadu_si128(src.add(x * 4) as *const __m128i);
+        all = _mm_and_si128(all, v);
         let g = over(_mm_shuffle_epi8(v, grey), _mm_shuffle_epi8(v, alpha), page);
         _mm_storeu_si128(dst.add(x * 3) as *mut __m128i, _mm_shuffle_epi8(g, rep));
         x += 4;
     }
-    x
+    (x, _mm_movemask_epi8(_mm_cmpeq_epi8(all, _mm_set1_epi8(-1))) & 0x4444 == 0x4444)
 }

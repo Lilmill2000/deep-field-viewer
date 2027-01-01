@@ -7,6 +7,8 @@
 //! inflate.rs); a single "stitcher" walks the stream in order, checks that
 //! each unit starts exactly where the one before it ended (anything else is
 //! thrown away and decoded again the ordinary way), and hands the pieces on.
+//! With no workers the stitcher inflates it all: one thread for the stream,
+//! the calling one for the filters.
 //!
 //! The stitcher, the reader and the workers are tasks on the crate's shared
 //! pool, alive for one call (`with_parallel`); the thread that called into the
@@ -29,7 +31,8 @@ use super::inflate::{
     check_zlib_header, find_candidate, Error, Inflater, OutBuf, SegSource, Stop, OUT_SLACK, WSIZE,
 };
 use super::store::Store;
-use crate::pool::{lock, pool, InCallback, TICK};
+use crate::pool::{lock, pool_for, InCallback, TICK};
+use crate::{zeroed, NoMemory};
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -128,7 +131,7 @@ impl SerialSource {
         let inf = Inflater::new(src, 16)?;
         Ok(SerialSource {
             inf,
-            out: OutBuf { buf: vec![0u8; WSIZE + chunk + OUT_SLACK], pos: WSIZE, valid_start: WSIZE, marker_bound: 0 },
+            out: OutBuf { buf: zeroed(WSIZE + chunk + OUT_SLACK)?, pos: WSIZE, valid_start: WSIZE, marker_bound: 0 },
             chunk,
             done: false,
             err: None,
@@ -194,7 +197,11 @@ const STARVED: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy)]
 pub struct Tuning {
+    /// Threads that inflate pieces ahead. 0: the stitcher inflates the whole
+    /// stream itself, in order (`Road::Helper`), from a `Store` made `alone`.
     pub workers: usize,
+    /// Units handed to the workers beyond the one the front is at.
+    pub ahead: usize,
     /// Compressed bytes per unit.
     pub seg: usize,
     /// Most inflated bytes one unit may produce before it stops.
@@ -298,24 +305,24 @@ struct Shared {
 }
 
 impl Shared {
-    fn buf8(&self) -> Vec<u8> {
+    fn buf8(&self) -> Result<Vec<u8>, NoMemory> {
         if let Some(b) = lock(&self.pool8).pop() {
-            return b;
+            return Ok(b);
         }
-        vec![0u8; WSIZE + self.tune.unit_cap + OUT_SLACK]
+        zeroed(WSIZE + self.tune.unit_cap + OUT_SLACK)
     }
     fn put8(&self, b: Vec<u8>) {
         lock(&self.pool8).push(b);
     }
-    fn buf16(&self) -> Vec<u16> {
+    fn buf16(&self) -> Result<Vec<u16>, NoMemory> {
         if let Some(b) = lock(&self.pool16).pop() {
-            return b;
+            return Ok(b);
         }
-        let mut b = vec![0u16; WSIZE + self.tune.unit_cap + OUT_SLACK];
+        let mut b = zeroed(WSIZE + self.tune.unit_cap + OUT_SLACK)?;
         for (i, v) in b.iter_mut().take(WSIZE).enumerate() {
             *v = 256 + i as u16;
         }
-        b
+        Ok(b)
     }
     fn put16(&self, b: Vec<u16>) {
         lock(&self.pool16).push(b);
@@ -354,7 +361,8 @@ impl Shared {
 }
 
 /// Decode unit `k`: from the first block that starts inside segment `k` to the
-/// first block boundary at or after the end of that segment.
+/// first block boundary at or after the end of that segment. (Without the
+/// memory for it there is no unit, and the front decodes the stretch itself.)
 fn decode_unit(sh: &Shared, k: usize) -> Option<Box<UnitResult>> {
     let s = sh.tune.seg;
     let s8 = s as u64 * 8;
@@ -398,7 +406,7 @@ fn decode_unit(sh: &Shared, k: usize) -> Option<Box<UnitResult>> {
         }
         sh.set_prog(k, Prog::Cand(region_start + cand));
         let mut o16 = OutBuf {
-            buf: sym_buf.take().unwrap_or_else(|| sh.buf16()),
+            buf: sym_buf.take().map_or_else(|| sh.buf16(), Ok).ok()?,
             pos: WSIZE,
             valid_start: 0,
             marker_bound: WSIZE,
@@ -428,7 +436,7 @@ fn decode_unit(sh: &Shared, k: usize) -> Option<Box<UnitResult>> {
             Err(e) => Err(e),
             Ok(Some(_)) => Ok(()),
             Ok(None) => {
-                let mut b = sh.buf8();
+                let mut b = sh.buf8().ok()?;
                 for (d, s) in b[..WSIZE].iter_mut().zip(&o16.buf[o16.pos - WSIZE..o16.pos]) {
                     *d = *s as u8;
                 }
@@ -486,13 +494,16 @@ fn decode_unit(sh: &Shared, k: usize) -> Option<Box<UnitResult>> {
 fn resolve(sh: &Shared, job: ResolveJob, lut: &mut Vec<u8>) {
     if lut.is_empty() {
         // 65536 entries so that any u16 is a valid index
-        lut.resize(65536, 0);
+        match zeroed(65536) {
+            Ok(room) => *lut = room,
+            Err(NoMemory) => return sh.fail(Error::NoMemory),
+        }
         for (i, v) in lut.iter_mut().take(256).enumerate() {
             *v = i as u8;
         }
     }
     lut[256..256 + WSIZE].copy_from_slice(&job.window);
-    let mut out = sh.buf8();
+    let Ok(mut out) = sh.buf8() else { return sh.fail(Error::NoMemory) };
     let n = job.len;
     {
         let lut: &[u8; 65536] = lut.as_slice().try_into().unwrap();
@@ -604,7 +615,7 @@ impl Stitcher {
             return Err(Error::Cancelled);
         }
         if self.out.is_none() {
-            let mut b = self.sh.buf8();
+            let mut b = self.sh.buf8()?;
             b[..WSIZE].copy_from_slice(&self.window);
             let valid = WSIZE - (self.total_out.min(WSIZE as u64) as usize);
             self.out = Some(OutBuf { buf: b, pos: WSIZE, valid_start: valid, marker_bound: 0 });
@@ -633,7 +644,7 @@ impl Stitcher {
             self.sh.put8(o.buf);
         }
         let p_len = sym.pos - WSIZE;
-        let mut new_window = vec![0u8; WSIZE];
+        let mut new_window: Vec<u8> = zeroed(WSIZE)?;
         let (body_buf, body_end) = match body {
             Some(b) => {
                 new_window.copy_from_slice(&b.buf[b.pos - WSIZE..b.pos]);
@@ -700,8 +711,11 @@ impl Stitcher {
     }
 
     fn run(&mut self) -> Result<(), Error> {
+        if self.sh.tune.workers == 0 {
+            return self.run_front(u64::MAX);
+        }
         let s8 = self.sh.tune.seg as u64 * 8;
-        let ahead = self.sh.tune.workers + self.sh.tune.workers / 2 + 2;
+        let ahead = self.sh.tune.ahead;
         let mut u = 1usize; // the unit expected to continue from the front
         let mut disp = 1usize; // next unit to hand to the workers
         let mut dispatched: VecDeque<bool> = VecDeque::new(); // for units u..disp
@@ -837,7 +851,7 @@ fn stitcher_main(sh: Arc<Shared>) {
         check_zlib_header(seg0.data[0], seg0.data[1])?;
         let src: Arc<dyn SegSource> = sh.store.clone();
         let front = Inflater::new(src, 16)?;
-        let mut st = Stitcher { sh: sh.clone(), front, out: None, window: vec![0u8; WSIZE], total_out: 0 };
+        let mut st = Stitcher { sh: sh.clone(), front, out: None, window: zeroed(WSIZE)?, total_out: 0 };
         st.run()?;
         // The stream's last block is done: what follows it?
         Ok(sh.tune.check.then(|| st.front.trailer()))
@@ -873,7 +887,8 @@ fn guarded(sh: &Arc<Shared>, f: impl FnOnce(Arc<Shared>)) {
 }
 
 /// Inflate the stream of `store` on `tune.workers` pool threads (plus one
-/// that reads the file and one that puts the pieces in order) while `body`,
+/// that reads the file and one that puts the pieces in order; with no workers
+/// one thread does all of that) while `body`,
 /// on the calling thread, takes the inflated pieces. Returns what `body`
 /// returns, and how many units the workers contributed.
 pub fn with_parallel<R>(
@@ -896,7 +911,8 @@ pub fn with_parallel<R>(
         pool16: Mutex::new(Vec::new()),
         tune,
     });
-    let result = pool().in_place_scope(|scope| {
+    // The stitcher, the reader and the workers: one thread each when they can.
+    let result = pool_for(if workers == 0 { 1 } else { workers + 2 }).in_place_scope(|scope| {
         // In this order: the pool starts tasks first come, first served, and
         // the stitcher is the one task that can do the whole job by itself
         // (it reads the file until the reader has a thread, and decodes what
@@ -907,7 +923,9 @@ pub fn with_parallel<R>(
         scope.spawn(|_| guarded(&sh, stitcher_main));
         #[cfg(test)]
         tests_hook::between_spawns();
-        scope.spawn(|_| guarded(&sh, |sh| sh.store.read_loop()));
+        if workers > 0 {
+            scope.spawn(|_| guarded(&sh, |sh| sh.store.read_loop()));
+        }
         for _ in 0..workers {
             scope.spawn(|_| guarded(&sh, worker));
         }

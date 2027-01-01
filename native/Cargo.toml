@@ -8,12 +8,26 @@ publish = false
 
 [lib]
 name = "dfv_core"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]     # rlib added: dfv_engine links it
+doctest = false                     # rlib would turn doc tests on; keep `cargo test` as it was
 
-# Pure Rust only (no build script here or below needs a C compiler), so the
-# same sources build with the MSVC and the GNU toolchain. The versions are
-# exact, and Cargo.lock is committed: the PNG effort scale leans on how this
-# zlib-rs release treats its levels.
+[workspace]
+members = ["dfv_engine", "dfv_app"]
+exclude = ["spike"]                 # spike has its own [workspace] and lock
+resolver = "2"
+
+# dfv_core itself is pure Rust (dfv_core.dll for the Python app needs no C
+# compiler: build.ps1). Below it, the rule of PHASE5_DESIGN 3.1: C and C++
+# libraries are allowed in the shipped exe, built from the publisher's own
+# source with the dev-tools (native\build_app.ps1 -Env puts them on PATH),
+# statically linked, at a pinned version, with their licences in the
+# third-party notices; pure Rust stays the first choice where it measures as
+# fast. libjpeg-turbo 3.1.0 comes through turbojpeg-sys (P5-7). The others
+# (dav1d, libjxl, libwebp, libaom, OpenJPEG, liblzma: P5-3a) are no crates:
+# `native\build_app.ps1 -Deps` builds them, once after a checkout, from the
+# archives third_party/sources.toml pins, and dfv_engine/build.rs links them.
+# The crates' versions are exact, and Cargo.lock is committed: the PNG effort
+# scale leans on how this zlib-rs release treats its levels.
 [dependencies]
 crc32fast = "=1.5.6"
 fast_image_resize = { version = "=5.5.0", default-features = false }
@@ -27,3 +41,61 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# Camera RAW (P6-F10): flashraw's largest crates hold tables, container readers
+# and one decoder per maker; built for size they cost 0.8 MB less, and the
+# decoding of a CR2 measured the same (PHASE6_DESIGN 5.2, "Result of F9").
+[profile.release.package]
+flashraw-codecs.opt-level = "s"
+flashraw-formats.opt-level = "s"
+flashraw-camera-db.opt-level = "s"
+flashraw-core.opt-level = "s"
+# PDF (P6-F18): the readers of its objects, fonts and pictures too, 0.7 MB less and
+# no page slower. (What fills the pixels, vello_cpu and hayro itself, is built for speed.)
+hayro-syntax.opt-level = "s"
+hayro-interpret.opt-level = "s"
+hayro-font.opt-level = "s"
+hayro-cmap.opt-level = "s"
+hayro-postscript.opt-level = "s"
+hayro-ccitt.opt-level = "s"
+hayro-jbig2.opt-level = "s"
+hayro-jpeg2000.opt-level = "s"
+brotli-decompressor.opt-level = "s"
+moxcms.opt-level = "s"
+pic-scale.opt-level = "s"
+read-fonts.opt-level = "s"
+skrifa.opt-level = "s"
+# What a screen reader is told of the window (P6-F20b): asked for only while one runs.
+accesskit_consumer.opt-level = "s"
+accesskit_windows.opt-level = "s"
+
+# Changed by us, what and why in their Cargo.toml: of the flashraw crates the one
+# with Canon's white level (the others are the published ones), and the title bar
+# that winit draws on GNOME (it is asked for by winit, so it is patched here).
+[patch.crates-io]
+flashraw-formats = { path = "dfv_engine/vendor/flashraw-formats" }
+# Its lens correction, faster (P6-F10b; its Cargo.toml).
+flashraw = { path = "dfv_engine/vendor/flashraw" }
+# The reader of SVG with a limit for the work of a parse (P6-F7; its Cargo.toml).
+usvg = { path = "dfv_engine/vendor/usvg" }
+# Its filters, which can be stopped between two steps (P6-F7; its Cargo.toml).
+filtra = { path = "dfv_engine/vendor/filtra" }
+# The reader of PDF, which can be stopped and asks for its memory (P6-F18; the
+# Cargo.toml of hayro-syntax).
+hayro-font = { path = "dfv_engine/vendor/hayro-font" }
+hayro = { path = "dfv_engine/vendor/hayro" }
+hayro-interpret = { path = "dfv_engine/vendor/hayro-interpret" }
+hayro-syntax = { path = "dfv_engine/vendor/hayro-syntax" }
+# What hayro draws with: its lists ask for their memory (P6-W5c; its Cargo.toml).
+vello_cpu = { path = "dfv_engine/vendor/vello_cpu" }
+# The JPEG XR codec, which hands on the rows of a picture and whose writer can be stopped
+# (P6-F20b, P6-N5; its Cargo.toml).
+jxr-native = { path = "dfv_engine/vendor/jxr-native" }
+sctk-adwaita = { path = "dfv_app/vendor/sctk-adwaita" }
+# winit's X11 half, which calls libXi once before events can come (its Cargo.toml).
+winit-x11 = { path = "dfv_app/vendor/winit-x11" }
+# AccessKit for Windows, which no caller can end with a panic (P6-R7; its Cargo.toml).
+accesskit_windows = { path = "dfv_app/vendor/accesskit_windows" }
+# The HEVC decoder of the feature `bundled-hevc`, with its dependent slices put
+# right (P6-F11; its Cargo.toml).
+heifer-hevc-dec = { path = "dfv_engine/vendor/heifer-hevc-dec" }

@@ -1,0 +1,700 @@
+file	1920	1080	96	692594560
+look	size 900 700	0010	900 700			1.tif	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images		
+look	key C	1010	462 700	~	~	~	~	~	~
+look	size 900 700	~	900 700	~	~	~	~	~	~
+look	key ]	~	~	~	~	~	~	~	~
+look	key Left	1000	~	~	0.29333333333333333 1500 1000	~	~	~	~
+look	wheel beside 1 ctrl	~	~	~	0.3666666666666667 1206.8181818181815 1154.5454545454545	~	~	~	~
+look	panel crop	~	~	1500 1000 3000 1687.5 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	hover beside	~	~	~	~	~	~	~	arrow
+look	key ]	~	~	~	~	~	~	~	
+look	hover mid	~	~	~	~	~	~	~	move
+look	double mid	~	~	~	~	~	~	~	
+look	key ]	~	~	1500 1000 2997.0622073379077 1685.8474916275732 0.09999999999999432	~	~	~	~	~
+look	key [	~	~	1500 1000 2997.0622073379077 1685.8474916275732 0	~	~	~	~	~
+look	key } shift	~	~	1500 1000 2971.2835141358196 1671.3469767013987 1	~	~	~	~	~
+look	key { shift	~	~	1500 1000 2971.2835141358196 1671.3469767013987 0	~	~	~	~	~
+look	key 1	~	~	~	1 1206.8181818181815 1154.5454545454545	~	~	~	~
+look	key Left	~	~	1499 1000 2971.2835141358196 1671.3469767013987 0	~	~	~	~	~
+look	key Right shift	~	~	1509 1000 2971.2835141358196 1671.3469767013987 0	~	~	~	~	~
+look	key Up	~	~	1509 999 2971.2835141358196 1671.3469767013987 0	~	~	~	~	~
+look	key Down shift	~	~	1509 1009 2971.2835141358196 1671.3469767013987 0	~	~	~	~	~
+look	key Home	~	~	~	~	~	~	~	~
+look	key End	~	~	~	~	~	~	~	~
+look	key Enter	~	~	~	~	~	~	~	~
+look	key Space	~	~	~	~	~	~	~	~
+look	key Backspace	~	~	~	~	~	~	~	~
+look	key Delete	~	~	~	~	~	~	~	~
+look	key r	~	~	~	~	~	~	~	~
+look	key x	~	~	~	~	~	~	~	~
+look	key +	~	~	~	1.5 1206.8181818181815 1154.5454545454545	~	~	~	~
+look	key =	~	~	~	2.25 1206.8181818181815 1154.5454545454545	~	~	~	~
+look	key -	~	~	~	1.5 1206.8181818181815 1154.5454545454545	~	~	~	~
+look	key 1	~	~	~	1 1206.8181818181815 1154.5454545454545	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	key 0	~	~	~	~	~	~	~	~
+look	key 1	1000	~	~	1 1500 1000	~	~	~	~
+look	hover mid	~	~	~	~	~	~	~	move
+look	hover beside	~	~	~	~	~	~	~	~
+look	wheel mid 1	~	~	~	1.25 1501.8 1001.8	~	~	~	
+look	wheel mid -1	~	~	~	1 1500 1000	~	~	~	~
+look	wheel mid 1 shift	~	~	1509 1009 2822.7193384290285 1587.7796278663286 0	~	~	~	~	~
+look	wheel mid 1 shift	~	~	1509 1009 2681.583371507577 1508.390646473012 0	~	~	~	~	~
+look	wheel mid -1 shift	~	~	1509 1009 2822.719338429028 1587.7796278663284 0	~	~	~	~	~
+look	wheel mid 2 shift	~	~	1509 1009 2547.5042029321976 1432.9711141493613 0	~	~	~	~	~
+look	wheel beside 1 shift	~	~	1509 1009 2420.128992785588 1361.3225584418933 0	~	~	~	~	~
+look	wheel mid 1 ctrl	~	~	1509 1009 2420.128992785588 1361.3225584418933 0.5	~	~	~	~	~
+look	wheel mid -2 ctrl	~	~	1509 1009 2420.128992785588 1361.3225584418933 -0.5	~	~	~	~	~
+look	wheel beside 1 ctrl	~	~	1509 1009 2420.128992785588 1361.3225584418933 0	~	~	~	~	~
+look	panel level	~	~	~	~	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	wheel mid 6 shift	~	~	1509 1009 1779.0171968631341 1000.697173235513 0	~	~	~	~	~
+look	hover nw	~	~	~	~	~	~	~	nwse
+look	hover se	~	~	~	~	~	~	~	~
+look	hover ne	~	~	~	~	~	~	~	nesw
+look	hover sw	~	~	~	~	~	~	~	~
+look	hover e	~	~	~	~	~	~	~	move
+look	hover turn	~	~	~	~	~	~	~	hand
+look	hover mid	~	~	~	~	~	~	~	move
+look	press mid	~	~	~	~	~	~	~	
+look	to 30 -20	~	~	1611.2727272727273 940.8181818181818 1779.0171968631341 1000.697173235513 0	~	~	~	~	~
+look	to 5000 5000	~	~	2110.491401568433 1499.6514133822434 1779.0171968631341 1000.697173235513 0	~	~	~	~	~
+look	to 40 12	~	~	1645.3636363636365 1049.909090909091 1779.0171968631341 1000.697173235513 0	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press se	~	~	~	~	~	~	~	~
+look	to 25 9	~	~	1687.0184280569438 1073.3399112365764 1862.3267802497485 1047.5588138904836 0	~	~	~	~	~
+look	to -5000 -5000	~	~	787.8550379320694 567.5605042913345 64 36 0	~	~	~	~	~
+look	to 10 10	~	~	1674.4275189660348 1066.25752487294 1837.1449620679307 1033.394041163211 0	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press turn	~	~	~	~	~	~	~	~
+look	to 60 5	~	~	1674.4275189660348 1066.25752487294 1837.1449620679307 1033.394041163211 18.80000000000001	~	~	~	~	~
+look	to 60 5 shift	~	~	1674.4275189660348 1066.25752487294 1837.1449620679307 1033.394041163211 15	~	~	~	~	~
+look	to -200 90	~	~	1674.4275189660348 1000 1749.964842450389 984.3552238783438 -65.7	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	hover nw	~	~	~	~	~	~	~	cross
+look	press beside	~	~	~	~	~	~	~	
+look	to 30 -20	1000	~	~	0.29333333333333333 1500 1000	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	press mid right	~	~	~	~	~	~	~	~
+look	to 25 25	1000	~	~	0.29333333333333333 1500 1000	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	double beside	1000	~	~	1 464.090909090909 1690	~	~	~	~
+look	double beside	1010	~	~		~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to 10 10	~	~	1708.5184280569438 1000 1749.964842450389 984.3552238783438 -65.7	~	~	~	~	~
+look	key C	0010	1338 700		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images	~	~
+look	to 20 20	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key C	1010	900 700	1500 1000 3000 1687.5 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	wheel mid 5 shift	~	~	1500 1000 2321.3428124999996 1305.7553320312497 0	~	~	~	~	~
+look	press nw	~	~	~	~	~	~	~	~
+look	to 10 10	~	~	1516.1311576704543 1009.0737761896307 2289.0804971590906 1287.6077796519885 0	~	~	~	~	~
+look	key Esc	0010	1338 700		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images	~	~
+look	to 20 20	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	button crop	1010	900 700	1500 1000 3000 1687.5 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	wheel mid 4 shift	~	~	1500 1000 2443.5187499999997 1374.4792968749998 0	~	~	~	~	~
+look	panel free	~	~	~	~	~	~	~	~
+look	hover n	~	~	~	~	~	~	~	vertical
+look	hover e	~	~	~	~	~	~	~	horizontal
+look	hover s	~	~	~	~	~	~	~	vertical
+look	hover w	~	~	~	~	~	~	~	horizontal
+look	press e	~	~	~	~	~	~	~	
+look	to -60 40	~	~	1397.0748579545455 1000 2237.6684659090906 1374.4792968749998 0	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press n	~	~	~	~	~	~	~	~
+look	to 12 35	~	~	1397.0748579545455 1058.960733309659 2237.6684659090906 1256.557830255682 0	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press sw	~	~	~	~	~	~	~	~
+look	to 31 -33	~	~	1448.8636363636365 1001.7045454545454 2134.090909090909 1142.0454545454547 0	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key 1	1000	~	~	1 1500 1000	~	~	~	~
+look	key Left	~	~	1447.8636363636365 1001.7045454545454 2134.090909090909 1142.0454545454547 0	~	~	~	~	~
+look	panel largest	~	~	1500 1000 3000 2000 0	~	~	~	~	~
+look	panel centre	~	~	~	~	~	~	~	~
+look	panel screen	~	~	1500 1000 3000 1687.5 0	~	~	~	~	~
+look	panel thirds	~	~	~	~	~	~	~	~
+look	panel print	~	~	1500 1000 2755.675960631075 1837.1173070873836 0	~	~	~	~	~
+look	panel safe	~	~	~	~	~	~	~	~
+look	panel screen	~	~	1500 1000 3000 1687.5 0	~	~	~	~	~
+look	panel angle	~	~	~	~	~	~	~	~
+look	type 3.4	~	~	~	~	~	~	~	~
+look	key 1	~	~	~	~	~	~	~	~
+look	enter	~	~	1500 1000 2907.8578408945477 1635.6700355031833 3.4099999999999966	~	~	~	~	~
+look	key ]	~	~	~	~	~	~	~	~
+look	hover beside	~	~	~	~	~	~	~	move
+look	double beside	~	~	~	~	~	~	~	
+look	double beside	~	~	~	~	~	~	~	~
+look	key ]	~	~	1500 1000 2905.394759952087 1634.284552473049 3.509999999999991	~	~	~	~	~
+look	panel level	~	~	1500 1000 2905.394759952087 1634.284552473049 0	~	~	~	~	~
+look	press beside	~	~	~	~	~	~	~	~
+look	to 0 0	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	size 700 640	~	700 640	~	~	~	~	~	~
+look	size 1100 740	~	1100 740	~	~	~	~	~	~
+look	key F11	1100	362 800	~	~	~	~	~	~
+look	key f	1110	~	~		~	~	~	~
+look	key ]	~	~	1500 1000 2905.394759952087 1634.284552473049 0.09999999999999432	~	~	~	~	~
+look	key Left	~	~	1491.2280701754387 1000 2905.394759952087 1634.284552473049 0.09999999999999432	~	~	~	~	~
+look	key Esc	1010	1100 740	~	~	~	~	~	~
+look	key C	0010	1538 740		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images	~	~
+look	key F11	0110	800 800	~	~	~	~	~	~
+look	key C	1110	362 800	1500 1000 3000 1687.5 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	wheel mid 3 shift	~	~	1500 1000 2572.125 1446.8203125 0	~	~	~	~	~
+look	key PageDown	~	~	600 750 1200 675 0	~	2.tif	~	~	~
+look	key F11	1010	1100 740	~	~	~	~	~	~
+look	key PageUp	~	~	1500 1000 3000 1687.5 0	~	1.tif	~	~	~
+look	button next	~	~	600 750 1200 675 0	~	2.tif	~	~	~
+look	wheel mid 3 shift	~	~	600 750 1028.85 578.728125 0	~	~	~	~	~
+look	button before	~	~	1500 1000 3000 1687.5 0	~	1.tif	~	~	~
+look	wheel mid 3 shift	~	~	1500 1000 2572.125 1446.8203125 0	~	~	~	~	~
+look	key o ctrl	~	~	~	~	~	~	Open image	~
+look	key s ctrl	~	~	~	~	~	~	Save as	~
+look	button save	~	~	~	~	~	~	~	~
+look	button open	~	~	~	~	~	~	Open image	~
+look	button fit	~	~	~	~	~	~		~
+look	button one	1000	~	~	1 1500 1000	~	~	~	~
+look	button more	~	~	~	1.5 1500 1000	~	~	~	~
+look	button less	~	~	~	1 1500 1000	~	~	~	~
+look	button full	1100	362 800	~	~	~	~	~	~
+look	key F11	1000	1100 740	~	~	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	focus format	~	~	~	~	~	~	~	~
+look	key 1	1000	~	~	1 1500 1000	~	~	~	~
+look	key +	~	~	~	1.5 1500 1000	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	key PageDown	~	~	600 750 1200 675 0	~	2.tif	~	~	~
+look	key PageUp	~	~	1500 1000 3000 1687.5 0	~	1.tif	~	~	~
+look	key C	0010	1538 740		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images	~	~
+look	key C	1010	1100 740	1500 1000 3000 1687.5 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	focus colour	~	~	~	~	~	~	~	~
+look	key 1	1000	~	~	1 1500 1000	~	~	~	~
+look	key 0	1010	~	~		~	~	~	~
+look	key c	0010	1538 740		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images	~	~
+look	key c	1010	1100 740	1500 1000 3000 1687.5 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	focus angle	~	~	~	~	~	~	~	~
+look	key f	~	~	~	~	~	~	~	~
+look	key c	~	~	~	~	~	~	~	~
+look	key PageDown	~	~	600 750 1200 675 0	~	2.tif	~	~	~
+look	key PageUp	~	~	1500 1000 3000 1687.5 0	~	1.tif	~	~	~
+look	key 1	~	~	~	~	~	~	~	~
+look	key F11	1110	362 800	~	~	~	~	~	~
+look	key F11	1010	1100 740	~	~	~	~	~	~
+look	key Esc	0010	1538 740		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images	~	~
+look	key C	1010	1100 740	1500 1000 3000 1687.5 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	focus across	~	~	~	~	~	~	~	~
+look	key f	~	~	~	~	~	~	~	~
+look	key PageDown	~	~	600 750 1200 675 0	~	2.tif	~	~	~
+look	key PageUp	~	~	1500 1000 3000 1687.5 0	~	1.tif	~	~	~
+look	key s ctrl	~	~	~	~	~	~	Save as	~
+look	panel thirds	~	~	~	~	~	~		~
+look	key 1	1000	~	~	1 1500 1000	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	key -	1000	~	~	0.24 1500 1000	~	~	~	~
+look	key 0	1010	~	~		~	~	~	~
+look	key PageDown	~	~	600 750 1200 675 0	~	2.tif	~	~	~
+look	key PageUp	~	~	1500 1000 3000 1687.5 0	~	1.tif	~	~	~
+look	key ]	~	~	~	~	~	~	~	~
+look	key C	0010	1538 740		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images	~	~
+look	key C	1010	1100 740	1500 1000 3000 1687.5 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	panel thirds	~	~	~	~	~	~	~	~
+look	key ]	~	~	~	~	~	~	~	~
+look	hold x.tif	1011	~	~	~	~	Saving x.tif…  (Esc cancels)	Export	~
+look	key C	0011	1538 740		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images		~
+look	key C	1011	1100 740	1500 1000 3000 1687.5 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	wheel mid 3 shift	1001	~	~	0.703125 1500 1000	~	~	~	~
+look	key ]	~	~	~	~	~	~	~	~
+look	key Left	~	~	~	0.703125 1343.5555555555557 1000	~	~	~	~
+look	hover mid	~	~	~	~	~	~	~	arrow
+look	press mid	~	~	~	~	~	~	~	
+look	to 30 30	~	~	~	0.703125 1300.888888888889 957.3333333333334	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key f	1011	~	~		~	~	~	~
+look	double mid	1001	~	~	1 1500 1000	~	~	~	~
+look	key PageDown	~	~	~	~	~	~	~	~
+look	button next	~	~	~	~	~	~	~	~
+look	key s ctrl	~	~	~	~	~	~	~	~
+look	key o ctrl	~	~	~	~	~	~	~	~
+look	close	~	~	~	~	~	~	close	~
+look	key F11	1101	362 800	~	~	~	~		~
+look	key Esc	1001	1100 740	~	~	~	~	~	~
+look	key Esc	~	~	~	~	~	Cancelling…	~	~
+look	key Esc	~	~	~	~	~	~	~	~
+look	cancelled	1000	~	~	~	~	Save cancelled.	~	~
+look	key ]	~	~	1500 1000 2997.0622073379077 1685.8474916275732 0.09999999999999432	~	~	~	~	~
+look	hover mid	~	~	~	~	~	~	~	move
+look	key Esc	0000	1538 740		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images	~	
+look	key Esc	~	~	~	~	~	~	~	~
+look	key s ctrl	~	~	~	~	~	~	Save as	~
+look	button crop	1000	1100 740	1500 1000 3000 1687.5 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge		~
+look	panel crop	~	~		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images	~	~
+look	key C	0000	1538 740	~	~	~	~	~	~
+look	button crop	1000	1100 740	~	~	~	~	~	~
+look	panel crop	~	~	1500 1000 3000 1687.5 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	key Esc	0000	1538 740		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images	~	~
+look	key C	1000	1100 740	1500 1000 3000 1687.5 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	wheel beside 3 ctrl	~	~	1499.9999999999998 1000 2957.4661407447534 1663.574704168924 1.5	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to 194 -110 shift	~	~	1499.9999999999998 890 2957.4661407447534 1663.574704168924 1.5	~	~	~	~	~
+look	to -67 35	~	~	1499.9999999999998 1035 2957.4661407447534 1663.574704168924 1.5	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key Right shift	~	~	~	~	~	~	~	~
+look	wheel beside -1 shift	~	~	~	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to 225 101 shift	~	~	1499.9999999999998 1129.7889615224644 2957.4661407447534 1663.574704168924 1.5	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key Left	~	~	~	~	~	~	~	~
+look	key Esc	0000	1538 740		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images	~	~
+look	key C	1000	1100 740	1500 1000 3000 1687.5 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to -185 88 shift	~	~	1500 1088 3000 1687.5 0	~	~	~	~	~
+look	to -162 26 shift	~	~	1500 1026 3000 1687.5 0	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	hover mid	~	~	~	~	~	~	~	move
+look	panel level	~	~	~	~	~	~	~	
+look	double beside	~	~	~	~	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	key [	~	~	1500 1026 2997.0622073379077 1685.8474916275732 -0.09999999999999432	~	~	~	~	~
+look	wheel beside 1 ctrl	~	~	1500 1026 2988.3377441297453 1680.9399810729817 0.4000000000000057	~	~	~	~	~
+look	wheel beside 1 shift	~	~	1500 1026 2838.920856923258 1596.8929820193325 0.4000000000000057	~	~	~	~	~
+look	key [	~	~	1500 1026 2838.920856923258 1596.8929820193325 0.30000000000001137	~	~	~	~	~
+look	panel thirds	~	~	~	~	~	~	~	~
+look	double beside	1000	~	~	1 557.7777777777778 1620.4444444444443	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	key 1	1000	~	~	1 1500 1000	~	~	~	~
+look	wheel beside -1 ctrl	~	~	1500 1026 2838.920856923258 1596.8929820193325 -0.19999999999998863	~	~	~	~	~
+look	key Left shift	~	~	1490 1026 2838.920856923258 1596.8929820193325 -0.19999999999998863	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to 223 43	~	~	1577.761121003231 1069 2838.920856923258 1596.8929820193325 -0.19999999999998863	~	~	~	~	~
+look	to -272 -55 shift	~	~	1422.238878996769 971 2838.920856923258 1596.8929820193325 -0.19999999999998863	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to 137 -228 shift	~	~	1559.238878996769 803.3964681538704 2838.920856923258 1596.8929820193325 -0.19999999999998863	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to -75 -159	~	~	1484.238878996769 803.3964681538704 2838.920856923258 1596.8929820193325 -0.19999999999998863	~	~	~	~	~
+look	to -20 -232 shift	~	~	1539.238878996769 803.3964681538704 2838.920856923258 1596.8929820193325 -0.19999999999998863	~	~	~	~	~
+look	to -17 5 shift	~	~	1542.238878996769 808.3964681538704 2838.920856923258 1596.8929820193325 -0.19999999999998863	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key [	~	~	1542.238878996769 808.3964681538704 2838.920856923258 1596.8929820193325 -0.30000000000001137	~	~	~	~	~
+look	key { shift	~	~	1542.238878996769 830.4447505604286 2838.920856923258 1596.8929820193325 -1.3000000000000114	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to 187 106 shift	~	~	1562.7903055379027 936.4447505604286 2838.920856923258 1596.8929820193325 -1.3000000000000114	~	~	~	~	~
+look	to -55 239	~	~	1487.238878996769 1069.4447505604285 2838.920856923258 1596.8929820193325 -1.3000000000000114	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	wheel beside 2 ctrl	~	~	1487.238878996769 1069.4447505604285 2838.920856923258 1596.8929820193325 -0.30000000000001137	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to -294 235 shift	~	~	1423.6216077975387 1194.1322104337187 2838.920856923258 1596.8929820193325 -0.30000000000001137	~	~	~	~	~
+look	to 49 -159	~	~	1536.238878996769 910.4447505604285 2838.920856923258 1596.8929820193325 -0.30000000000001137	~	~	~	~	~
+look	to -292 6	~	~	1423.6216077975387 1075.4447505604285 2838.920856923258 1596.8929820193325 -0.30000000000001137	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to 259 7	~	~	1576.3783922024613 1082.4447505604285 2838.920856923258 1596.8929820193325 -0.30000000000001137	~	~	~	~	~
+look	to -276 224 shift	~	~	1423.6216077975387 1194.1322104337187 2838.920856923258 1596.8929820193325 -0.30000000000001137	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	hover mid	~	~	~	~	~	~	~	move
+look	key ]	~	~	1423.6216077975387 1194.1322104337187 2838.920856923258 1596.8929820193325 -0.19999999999998863	~	~	~	~	
+look	wheel beside 1	~	~	~	1.25 1394 1069.8	~	~	~	~
+look	wheel beside 3 ctrl	~	~	1437.2096944620973 1169.5552494395715 2838.920856923258 1596.8929820193325 1.3000000000000114	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to -134 -21 shift	~	~	1437.2096944620973 1152.7552494395716 2838.920856923258 1596.8929820193325 1.3000000000000114	~	~	~	~	~
+look	to -253 -108 shift	~	~	1437.2096944620973 1083.1552494395714 2838.920856923258 1596.8929820193325 1.3000000000000114	~	~	~	~	~
+look	to 227 77 shift	~	~	1562.7903055379027 1169.5552494395715 2838.920856923258 1596.8929820193325 1.3000000000000114	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key Right shift	~	~	~	~	~	~	~	~
+look	key [	~	~	1562.7903055379027 1169.5552494395715 2838.920856923258 1596.8929820193325 1.1999999999999886	~	~	~	~	~
+look	key Left	~	~	1561.9903055379027 1169.5552494395715 2838.920856923258 1596.8929820193325 1.1999999999999886	~	~	~	~	~
+look	key { shift	~	~	1561.9903055379027 1169.5552494395715 2838.920856923258 1596.8929820193325 0.19999999999998863	~	~	~	~	~
+look	wheel beside -2 shift	~	~	1500 1152.6777111585745 2994.1392745420517 1684.2033419299041 0.19999999999998863	~	~	~	~	~
+look	wheel beside -3 ctrl	~	~	1500 1133.2739191500814 2962.9505713699386 1666.6596963955906 -1.3000000000000114	~	~	~	~	~
+look	key -	~	~	~	0.8333333333333334 1394 1069.8	~	~	~	~
+look	wheel beside -3 ctrl	~	~	1499.9999999999998 1107.4427599984829 2923.167087914228 1644.2814869517533 -2.8000000000000114	~	~	~	~	~
+look	wheel beside 1	~	~	~	1.0416666666666667 1266.8 1153.56	~	~	~	~
+look	key { shift	~	~	1500 1090.596523091071 2898.325194985288 1630.3079221792245 -3.8000000000000114	~	~	~	~	~
+look	key } shift	~	~	1500 1090.596523091071 2898.325194985288 1630.3079221792245 -2.8000000000000114	~	~	~	~	~
+look	key [	~	~	1500 1090.596523091071 2898.325194985288 1630.3079221792245 -2.9000000000000057	~	~	~	~	~
+look	key Right	~	~	1500.96 1090.596523091071 2898.325194985288 1630.3079221792245 -2.9000000000000057	~	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	key Esc	0010	1538 740		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images	~	~
+look	key C	1010	1100 740	1500 1000 3000 1687.5 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	press turn	~	~	~	~	~	~	~	~
+look	to 61 -154 shift	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press turn	~	~	~	~	~	~	~	~
+look	to -173 -142 shift	~	~	1500 1000 2493.2920396474433 1402.4767723016869 -15	~	~	~	~	~
+look	to 294 -125	~	~	1500 1000 1971.3621701017828 1108.8912206822529 32.80000000000001	~	~	~	~	~
+look	to 116 -68 shift	~	~	1500 1000 2493.2920396474433 1402.4767723016869 15	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press sw	~	~	~	~	~	~	~	~
+look	to -208 119 shift	~	~	1500.0000000000007 1000 2493.292039647443 1402.4767723016867 15	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press ne	~	~	~	~	~	~	~	~
+look	to 146 -63	~	~	~	~	~	~	~	~
+look	to -270 -143 shift	~	~	~	~	~	~	~	~
+look	to 154 -2	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press sw	~	~	~	~	~	~	~	~
+look	to -56 202 shift	~	~	1500.0000000000002 999.9999999999999 2493.292039647443 1402.4767723016867 15	~	~	~	~	~
+look	to -201 233	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press sw	~	~	~	~	~	~	~	~
+look	to -14 184	~	~	~	~	~	~	~	~
+look	to 142 -99	~	~	1671.672926987271 956.0567845785076 2184.3920940524076 1228.7205529044793 15	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key ]	~	~	1671.672926987271 956.0567845785076 2184.3920940524076 1228.7205529044793 15.099999999999994	~	~	~	~	~
+look	key { shift	~	~	1671.672926987271 956.0567845785076 2184.3920940524076 1228.7205529044793 14.099999999999994	~	~	~	~	~
+look	press se	~	~	~	~	~	~	~	~
+look	to 212 181	~	~	1722.9247213079043 1004.6211504303785 2307.4694732605994 1297.9515787090872 14.099999999999994	~	~	~	~	~
+look	to 171 -15	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key 1	1000	~	~	1 1500 1000	~	~	~	~
+look	wheel beside 3 ctrl	~	~	1714.243436806666 1004.6211504303785 2307.4694732605994 1297.9515787090872 15.599999999999994	~	~	~	~	~
+look	key } shift	~	~	1708.9451231965452 1004.6211504303785 2307.4694732605994 1297.9515787090872 16.599999999999994	~	~	~	~	~
+look	key Left shift	~	~	1698.9451231965452 1004.6211504303785 2307.4694732605994 1297.9515787090872 16.599999999999994	~	~	~	~	~
+look	wheel beside 3 shift	~	~	1698.9451231965452 1004.6211504303785 1978.3666396368064 1112.8312347957037 16.599999999999994	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to 14 -163	~	~	1712.9451231965452 841.6211504303785 1978.3666396368064 1112.8312347957037 16.599999999999994	~	~	~	~	~
+look	to 188 -135	~	~	1886.9451231965452 869.6211504303785 1978.3666396368064 1112.8312347957037 16.599999999999994	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to 73 -104 shift	~	~	1893.081825000638 815.8238146404674 1978.3666396368064 1112.8312347957037 16.599999999999994	~	~	~	~	~
+look	to -11 -51 shift	~	~	1875.9451231965452 818.6211504303785 1978.3666396368064 1112.8312347957037 16.599999999999994	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to -267 181 shift	~	~	1608.9451231965452 999.6211504303785 1978.3666396368064 1112.8312347957037 16.599999999999994	~	~	~	~	~
+look	to 122 -33 shift	~	~	1893.081825000638 815.8238146404674 1978.3666396368064 1112.8312347957037 16.599999999999994	~	~	~	~	~
+look	to 47 -42 shift	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	wheel beside 1 shift	~	~	1893.081825000638 815.8238146404674 1879.4483076549661 1057.1896730559185 16.599999999999994	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to -188 247 shift	~	~	1705.081825000638 1062.8238146404674 1879.4483076549661 1057.1896730559185 16.599999999999994	~	~	~	~	~
+look	to 235 204	~	~	1948.427733750606 1019.8238146404674 1879.4483076549661 1057.1896730559185 16.599999999999994	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	hover mid	~	~	~	~	~	~	~	move
+look	panel centre	~	~	1500 1000 1879.4483076549661 1057.1896730559185 16.599999999999994	~	~	~	~	
+look	double beside	~	~	~	~	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	double beside	1000	~	~	1 557.7777777777778 1620.4444444444443	~	~	~	~
+look	key PageDown	1010	~	600 750 1200 675 0		2.tif	~	~	~
+look	key 1	1000	~	~	1 600 750	~	~	~	~
+look	hover turn	~	~	~	~	~	~	~	hand
+look	press mid	~	~	~	~	~	~	~	
+look	to -133 -150 shift	~	~	600 600 1200 675 0	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key PageDown	1010	~	1200 350 1244.4444444444443 700 0		3.tif	~	~	~
+look	wheel beside 1	1000	~	~	0.5625 964.4444444444443 350	~	~	~	~
+look	hover sw	~	~	~	~	~	~	~	nesw
+look	key PageUp	1010	~	600 750 1200 675 0		2.tif	~	~	
+look	key 1	1000	~	~	1 600 750	~	~	~	~
+look	key } shift	~	~	600 750 1188.5134056543277 668.5387906805594 1	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to -171 159 shift	~	~	599.9999999999999 909 1188.5134056543277 668.5387906805594 1	~	~	~	~	~
+look	to 217 -1 shift	~	~	600.0000000000001 749 1188.5134056543277 668.5387906805594 1	~	~	~	~	~
+look	to 178 -68 shift	~	~	600.0000000000001 682 1188.5134056543277 668.5387906805594 1	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	hover mid	~	~	~	~	~	~	~	move
+look	key Up	~	~	600.0000000000001 681 1188.5134056543277 668.5387906805594 1	~	~	~	~	
+look	key F11	1100	362 800	~	~	~	~	~	~
+look	key +	~	~	~	1.5 600 750	~	~	~	~
+look	key Down shift	~	~	600.0000000000001 687.6666666666666 1188.5134056543277 668.5387906805594 1	~	~	~	~	~
+look	panel centre	~	~	600 750 1188.5134056543277 668.5387906805594 1	~	~	~	~	~
+look	double beside	~	~	~	~	~	~	~	~
+look	key f	1110	~	~		~	~	~	~
+look	double beside	1100	~	~	1 196.0877192982456 1140	~	~	~	~
+look	key PageUp	1110	~	1500 1000 3000 1687.5 0		1.tif	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to -214 162	~	~	1500 1156.25 3000 1687.5 0	~	~	~	~	~
+look	to -292 227	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to -67 50 shift	~	~	~	~	~	~	~	~
+look	to -89 -15 shift	~	~	1500 1024.671052631579 3000 1687.5 0	~	~	~	~	~
+look	to 133 82 shift	~	~	1500 1156.25 3000 1687.5 0	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key -	1100	~	~	0.076 1500 1000	~	~	~	~
+look	press sw	~	~	~	~	~	~	~	~
+look	to -240 157 shift	~	~	~	~	~	~	~	~
+look	to -155 -98	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key Esc	1000	1100 740	~	~	~	~	~	~
+look	press ne	~	~	~	~	~	~	~	~
+look	to -98 -133	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	wheel beside 3 ctrl	~	~	1499.9999999999998 1129.7889615224644 2957.4661407447534 1663.574704168924 1.5	~	~	~	~	~
+look	double beside	~	~	~	1 510 1670	~	~	~	~
+look	press sw	~	~	~	~	~	~	~	~
+look	to 50 -151 shift	~	~	1522.8313214247848 1117.7219445161795 2912.4509007032457 1638.2536316455758 1.5	~	~	~	~	~
+look	to -235 -132 shift	~	~	1499.9999999999998 1129.7889615224642 2957.4661407447534 1663.574704168924 1.5	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	wheel beside 2 shift	~	~	1499.9999999999998 1129.7889615224642 2669.1131920221396 1501.3761705124537 1.5	~	~	~	~	~
+look	wheel beside -2	~	~	~	0.6400000000000001 808.1249999999999 1473.6875	~	~	~	~
+look	panel print	~	~	1499.9999999999998 1129.7889615224642 2451.7370198195617 1634.4913465463744 1.5	~	~	~	~	~
+look	double beside	~	~	~	1 510 1670	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	press ne	~	~	~	~	~	~	~	~
+look	to -196 -189 shift	~	~	1626.579283433855 1050.1083741623097 2700.6372463362477 1800.4248308908318 1.5	~	~	~	~	~
+look	to -124 -65	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key { shift	~	~	1626.579283433855 1050.1083741623097 2700.6372463362477 1800.4248308908318 0.5	~	~	~	~	~
+look	wheel beside -1 ctrl	~	~	1626.579283433855 1050.1083741623097 2700.6372463362477 1800.4248308908318 0	~	~	~	~	~
+look	wheel beside -1 ctrl	~	~	1626.579283433855 1050.1083741623097 2700.6372463362477 1800.4248308908318 -0.5	~	~	~	~	~
+look	press sw	~	~	~	~	~	~	~	~
+look	to -91 231 shift	~	~	1598.6628097960986 1069.0733163240384 2756.799064146209 1837.8660427641391 -0.5	~	~	~	~	~
+look	to 75 65 shift	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	hover nw	~	~	~	~	~	~	~	cross
+look	press ne	~	~	~	~	~	~	~	
+look	to 106 -229 shift	~	~	1606.104780560281 1064.017643929904 2771.770675948918 1847.8471172992786 -0.5	~	~	~	~	~
+look	to 250 -213	~	~	~	~	~	~	~	~
+look	to -44 -167 shift	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	panel print	~	~	~	~	~	~	~	~
+look	double beside	1000	~	~	1 557.7777777777778 1620.4444444444443	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	press turn	~	~	~	~	~	~	~	~
+look	to -11 -216	~	~	1591.9548979766735 1042.4920444974814 2771.770675948918 1847.8471172992786 -1.4000000000000057	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press ne	~	~	~	~	~	~	~	~
+look	to -176 76	~	~	1446.3587007714953 1144.7810635697633 2475.6669183698664 1650.4446122465777 -1.4000000000000057	~	~	~	~	~
+look	to -113 -5 shift	~	~	1591.9548979766735 1042.4920444974814 2771.770675948918 1847.8471172992786 -1.4000000000000057	~	~	~	~	~
+look	to 169 -183 shift	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	wheel beside 1 ctrl	~	~	1591.9548979766735 1042.4920444974814 2771.770675948918 1847.8471172992786 -0.9000000000000057	~	~	~	~	~
+look	wheel beside 3 shift	~	~	1591.9548979766735 1042.4920444974814 2376.446883291703 1584.2979221944688 -0.9000000000000057	~	~	~	~	~
+look	press sw	~	~	~	~	~	~	~	~
+look	to 196 6 shift	~	~	1573.589863884659 1055.1565347085839 2413.570270511048 1609.0468470073654 -0.9000000000000057	~	~	~	~	~
+look	to 63 -46 shift	~	~	1678.3105743845138 982.9413454320347 2201.8860739942847 1467.924049329523 -0.9000000000000057	~	~	~	~	~
+look	to -161 -238	~	~	1485.5212048590593 1115.8885031082286 2591.593731535682 1727.7291543571212 -0.9000000000000057	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	hover ne	~	~	~	~	~	~	~	cross
+look	wheel beside -1 ctrl	~	~	1485.5212048590593 1104.7341553513115 2591.593731535682 1727.7291543571212 -1.4000000000000057	~	~	~	~	
+look	press turn	~	~	~	~	~	~	~	~
+look	to 291 -90	~	~	1485.5212048590593 1000 1807.9460076421913 1205.2973384281274 33.30000000000001	~	~	~	~	~
+look	to -35 -34 shift	~	~	1485.5212048590593 1104.7341553513115 2591.593731535682 1727.7291543571212 0	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key 1	1000	~	~	1 1500 1000	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to 14 -125	~	~	1499.5212048590593 979.7341553513115 2591.593731535682 1727.7291543571212 0	~	~	~	~	~
+look	to -85 -188 shift	~	~	1400.5212048590593 916.7341553513115 2591.593731535682 1727.7291543571212 0	~	~	~	~	~
+look	to 224 1 shift	~	~	1704.203134232159 1105.7341553513115 2591.593731535682 1727.7291543571212 0	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key ]	~	~	1702.6973804923027 1105.7341553513115 2591.593731535682 1727.7291543571212 0.09999999999999432	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to 241 215 shift	~	~	1702.6973804923027 1133.8751475358315 2591.593731535682 1727.7291543571212 0.09999999999999432	~	~	~	~	~
+look	to 241 170 shift	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key 1	~	~	~	~	~	~	~	~
+look	key Esc	0000	1538 740		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images	~	~
+look	key C	1000	1100 740	1500 1000 3000 2000 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to -265 23 shift	~	~	~	~	~	~	~	~
+look	to -189 0	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	panel screen	~	~	1500 1000 3000 1687.5 0	~	~	~	~	~
+look	double beside	~	~	~	~	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	wheel beside -2	1000	~	~	0.2304 1500 1000	~	~	~	~
+look	press ne	~	~	~	~	~	~	~	~
+look	to 205 -54 shift	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	press turn	~	~	~	~	~	~	~	~
+look	to 262 -46	~	~	1500 999.9999999999999 1938.4812384957277 1090.395696653847 34.69999999999999	~	~	~	~	~
+look	to 216 -60 shift	~	~	1500 1000 2026.0565261789752 1139.6567959756737 30	~	~	~	~	~
+look	to -156 -238 shift	~	~	1500 1000 2493.2920396474433 1402.4767723016869 -15	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	wheel beside 1	1000	~	~	0.44999999999999996 1205.5555555555557 1193.8888888888887	~	~	~	~
+look	key Up shift	~	~	~	~	~	~	~	~
+look	press nw	~	~	~	~	~	~	~	~
+look	to 227 132 shift	~	~	1727.5108774229936 1058.236086917028 2083.919991931077 1172.204995461231 -15	~	~	~	~	~
+look	to 236 -209	~	~	1500.0000000000007 1000 2493.292039647443 1402.4767723016867 -15	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	hover nw	~	~	~	~	~	~	~	cross
+look	key Up	~	~	1500.0000000000007 999.9999999999999 2493.292039647443 1402.4767723016867 -15	~	~	~	~	
+look	key Left	~	~	1497.7777777777785 999.9999999999999 2493.292039647443 1402.4767723016867 -15	~	~	~	~	~
+look	panel largest	~	~	1497.7777777777785 1000 2493.2920396474433 1402.4767723016869 -15	~	~	~	~	~
+look	double beside	~	~	~	1 557.7777777777778 1620.4444444444443	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	press nw	~	~	~	~	~	~	~	~
+look	to 215 22	~	~	1707.733549389068 1053.7424966348046 2115.5077986127476 1189.9731367196705 -15	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press ne	~	~	~	~	~	~	~	~
+look	to 112 -241	~	~	1757.2298387297164 1005.343591357793 2236.180403867572 1257.8514771755092 -15	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press turn	~	~	~	~	~	~	~	~
+look	to 34 134	~	~	1750.8403516405904 1005.343591357793 2236.180403867572 1257.8514771755092 -16.19999999999999	~	~	~	~	~
+look	to -43 134	~	~	1757.2298387297164 1000 1815.6164795082861 1021.2842697234111 -44.400000000000006	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press turn	~	~	~	~	~	~	~	~
+look	to -127 238	~	~	1757.2298387297164 1000 1782.476915853748 1002.6432651677334 -107.30000000000001	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key PageUp	~	~	1200 350 1244.4444444444443 700 0	~	3.tif	~	~	~
+look	wheel beside -3 ctrl	~	~	1200 350 1189.4966892992188 669.0918877308106 -1.5	~	~	~	~	~
+look	wheel beside -1 ctrl	~	~	1200 349.99999999999994 1172.4176941572675 659.484952963463 -2	~	~	~	~	~
+look	press ne	~	~	~	~	~	~	~	~
+look	to 242 68	~	~	~	~	~	~	~	~
+look	to 5 69 shift	~	~	~	~	~	~	~	~
+look	to -158 229	~	~	1018.9264840385172 460.34457022232266 802.7893324920382 451.5689995267715 -2	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key PageDown	~	~	1500 1000 3000 1687.5 0	~	1.tif	~	~	~
+look	key PageDown	~	~	600 750 1200 675 0	~	2.tif	~	~	~
+look	hover mid	~	~	~	~	~	~	~	move
+look	panel level	~	~	~	~	~	~	~	
+look	double beside	1000	~	~	1 510 1128.0833333333335	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	key } shift	~	~	600 750 1188.5134056543277 668.5387906805594 1	~	~	~	~	~
+look	panel print	~	~	600 750 1091.7192736164668 727.8128490776445 1	~	~	~	~	~
+look	double beside	1000	~	~	1 510 1128.0833333333335	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	press ne	~	~	~	~	~	~	~	~
+look	to 147 -138 shift	~	~	623.9362287160964 734.6390732646605 1139.0482695682404 759.3655130454936 1	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to 22 88 shift	~	~	623.9362287160964 917.9724065979939 1139.0482695682404 759.3655130454936 1	~	~	~	~	~
+look	to -92 190	~	~	576.0637712839036 1110.4355043240116 1139.0482695682404 759.3655130454936 1	~	~	~	~	~
+look	to -231 172	~	~	576.0637712839036 1092.972406597994 1139.0482695682404 759.3655130454936 1	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key 1	1000	~	~	1 600 750	~	~	~	~
+look	wheel beside -2 shift	~	~	599.9999999999999 1092.972406597994 1186.3772655200137 790.9181770133424 1	~	~	~	~	~
+look	key Down shift	~	~	599.9999999999999 1094.2485727150533 1186.3772655200137 790.9181770133424 1	~	~	~	~	~
+look	key Right	~	~	600.0000000000001 1094.2485727150533 1186.3772655200137 790.9181770133424 1	~	~	~	~	~
+look	key ]	~	~	600 1093.6805659195102 1185.0517488793673 790.0344992529116 1.0999999999999943	~	~	~	~	~
+look	key } shift	~	~	600 1088.068884305001 1172.1525472751157 781.4350315167438 2.0999999999999943	~	~	~	~	~
+look	panel level	~	~	600 1088.068884305001 1172.1525472751157 781.4350315167438 0	~	~	~	~	~
+look	double beside	~	~	~	~	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	press se	~	~	~	~	~	~	~	~
+look	to -120 -119	~	~	474.67019651455445 1004.5156819813704 921.4929403042246 614.3286268694831 0	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press turn	~	~	~	~	~	~	~	~
+look	to 229 -204 shift	~	~	552.6003045731086 1003.614666353452 921.4929403042246 614.3286268694831 30	~	~	~	~	~
+look	to 101 214	~	~	474.67019651455445 960.422607064367 921.4929403042246 614.3286268694831 110.69999999999999	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press turn	~	~	~	~	~	~	~	~
+look	to -117 82	~	~	532.588945303231 960.422607064367 921.4929403042246 614.3286268694831 162.2	~	~	~	~	~
+look	to -214 27	~	~	552.4061258646118 960.422607064367 921.4929403042246 614.3286268694831 -150.3	~	~	~	~	~
+look	to 32 70	~	~	512.6630219415038 946.2658318999469 921.4929403042246 614.3286268694831 124.10000000000002	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press sw	~	~	~	~	~	~	~	~
+look	to 196 129	~	~	512.6630219415038 946.2658318999469 921.4929403042244 614.328626869483 124.10000000000002	~	~	~	~	~
+look	to -137 217	~	~	512.5666865487203 959.7302866381795 899.0861597566219 599.3907731710813 124.10000000000002	~	~	~	~	~
+look	to 171 61	~	~	512.6630219415038 946.2658318999469 921.4929403042244 614.328626869483 124.10000000000002	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press sw	~	~	~	~	~	~	~	~
+look	to -19 14	~	~	512.6630219415038 946.2658318999469 921.4929403042245 614.328626869483 124.10000000000002	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key { shift	~	~	512.6630219415038 946.2658318999469 921.4929403042245 614.328626869483 123.10000000000002	~	~	~	~	~
+look	press sw	~	~	~	~	~	~	~	~
+look	to 261 -111	~	~	512.6216762101835 942.251287717117 928.1738999356298 618.7825999570865 123.10000000000002	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	wheel beside -3 ctrl	~	~	512.6216762101835 942.251287717117 928.1738999356298 618.7825999570865 121.60000000000002	~	~	~	~	~
+look	key 1	1000	~	~	1 600 750	~	~	~	~
+look	panel print	~	~	~	~	~	~	~	~
+look	double beside	~	~	~	~	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	wheel beside 2 shift	~	~	512.6216762101835 942.251287717117 837.6769446919059 558.4512964612705 121.60000000000002	~	~	~	~	~
+look	key 1	1000	~	~	1 600 750	~	~	~	~
+look	key Left	~	~	511.6216762101835 942.251287717117 837.6769446919059 558.4512964612705 121.60000000000002	~	~	~	~	~
+look	press nw	~	~	~	~	~	~	~	~
+look	to 6 35	~	~	529.8339744652104 933.8707410453261 871.0387945402354 580.6925296934902 121.60000000000002	~	~	~	~	~
+look	to -209 -26	~	~	464.0504688663575 964.1415905111833 750.5345393631096 500.35635957540643 121.60000000000002	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key { shift	~	~	464.0504688663575 964.1415905111833 750.5345393631096 500.35635957540643 120.60000000000002	~	~	~	~	~
+look	press nw	~	~	~	~	~	~	~	~
+look	to -274 181 shift	~	~	346.8476905801624 1020.5725041455694 534.0674850110543 356.0449900073695 120.60000000000002	~	~	~	~	~
+look	to -290 -173	~	~	464.8580321039691 963.7527641370789 752.0260640334714 501.35070935564755 120.60000000000002	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press sw	~	~	~	~	~	~	~	~
+look	to -31 -95 shift	~	~	461.6016417931893 903.4315935506531 852.5527222490228 568.3684814993486 120.60000000000002	~	~	~	~	~
+look	to -179 219	~	~	462.75532052189243 924.8022662140806 816.9379905422702 544.6253270281801 120.60000000000002	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	wheel beside 3 shift	~	~	462.75532052189243 924.8022662140806 700.4222096411788 466.94813976078586 120.60000000000002	~	~	~	~	~
+look	hover sw	~	~	~	~	~	~	~	cross
+look	double beside	1010	~	~		~	~	~	
+look	wheel beside -1 ctrl	~	~	462.75532052189243 924.8022662140806 700.4222096411788 466.94813976078586 120.10000000000002	~	~	~	~	~
+look	panel level	~	~	462.75532052189243 924.8022662140806 700.4222096411788 466.94813976078586 0	~	~	~	~	~
+look	double beside	1000	~	~	1 510 1128.0833333333335	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	press nw	~	~	~	~	~	~	~	~
+look	to 33 203 shift	~	~	497.10821267124095 947.7041943136464 631.7164253424819 421.1442835616546 0	~	~	~	~	~
+look	to 190 -6 shift	~	~	452.07167327162665 917.6798347139036 721.7895041417105 481.19300276114035 0	~	~	~	~	~
+look	to -296 -189	~	~	406.48321267124095 887.2875276469797 812.9664253424819 541.9776168949879 0	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	wheel beside -2 shift	~	~	450.39691154708134 887.2875276469797 900.7938230941627 600.5292153961085 0	~	~	~	~	~
+look	wheel beside 1 ctrl	~	~	453.0000315707653 887.2875276469797 900.7938230941627 600.5292153961085 0.5	~	~	~	~	~
+look	hover turn	~	~	~	~	~	~	~	hand
+look	wheel beside -3 shift	~	~	528.3569401612658 887.2875276469797 1050.6415781824319 700.427718788288 0.5	~	~	~	~	
+look	hover nw	~	~	~	~	~	~	~	cross
+look	key ]	~	~	528.9593493491332 887.2875276469797 1050.6415781824319 700.427718788288 0.5999999999999943	~	~	~	~	
+look	key 1	1000	~	~	1 600 750	~	~	~	~
+look	key Down shift	~	~	528.9593493491332 897.2875276469797 1050.6415781824319 700.427718788288 0.5999999999999943	~	~	~	~	~
+look	key ]	~	~	529.5601472350878 897.2875276469797 1050.6415781824319 700.427718788288 0.6999999999999886	~	~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to 205 -50 shift	~	~	670.4398527649122 847.2875276469797 1050.6415781824319 700.427718788288 0.6999999999999886	~	~	~	~	~
+look	to -122 221	~	~	529.5601472350878 1118.2875276469797 1050.6415781824319 700.427718788288 0.6999999999999886	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key -	~	~	~	0.6666666666666666 600 750	~	~	~	~
+look	press ne	~	~	~	~	~	~	~	~
+look	to -294 -87 shift	~	~	600 1072.5607112719206 1190.3934807043026 793.5956538028685 0.6999999999999886	~	~	~	~	~
+look	to -18 -69	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press ne	~	~	~	~	~	~	~	~
+look	to -190 -78 shift	~	~	600.0000000000001 1072.5607112719206 1190.3934807043026 793.5956538028685 0.6999999999999886	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press nw	~	~	~	~	~	~	~	~
+look	to 124 -181	~	~	600.0000000000052 1072.560711271924 1190.3934807042922 793.5956538028614 0.6999999999999886	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key Esc	0000	1538 740		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images	~	~
+look	key C	1000	1100 740	600 750 1000 1500 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	wheel beside -2	~	~	~	0.4266666666666667 600 750	~	~	~	~
+look	hover ne	~	~	~	~	~	~	~	nesw
+look	press turn	~	~	~	~	~	~	~	
+look	to -154 -239 shift	~	~	600 750 878.3704176926591 1317.5556265389887 -15	~	~	~	~	~
+look	to 248 188	~	~	600 750 665.7205610536744 998.5808415805116 57.19999999999999	~	~	~	~	~
+look	to 76 -143	~	~	600 750 917.2469531170105 1375.8704296755159 8.800000000000011	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	panel screen	~	~	600 750 1117.0241879151556 628.3261057022751 8.800000000000011	~	~	~	~	~
+look	double beside	~	~	~	1 510 1170	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	press mid	~	~	~	~	~	~	~	~
+look	to 60 179 shift	~	~	600.0000000000001 1104.090715001763 1117.0241879151556 628.3261057022751 8.800000000000011	~	~	~	~	~
+look	to -111 -180	~	~	599.9999999999999 395.9092849982369 1117.0241879151556 628.3261057022751 8.800000000000011	~	~	~	~	~
+look	to 209 -78 shift	~	~	600.0000000000001 587.5 1117.0241879151556 628.3261057022751 8.800000000000011	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	press turn	~	~	~	~	~	~	~	~
+look	to 12 -23	~	~	600 587.5 1101.971640605221 619.8590478404368 11	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key C	0010	1538 740		~	~	Scroll to zoom  ·  drag to pan  ·  double-click for 100% / fit  ·  F fit, 1 = 100%  ·  C crop tool  ·  Ctrl+S save as another format  ·  PgUp / PgDn other images	~	~
+look	key C	1010	1100 740	600 750 1200 675 0	~	~	Drag the box to move it, a corner to resize (Freeform: an edge too), the round handle to turn it (Shift snaps to 15°)  ·  drag outside the box to pan  ·  scroll zooms, Shift+scroll resizes the box, Ctrl+scroll turns it  ·  arrow keys nudge	~	~
+look	wheel beside -3 shift	~	~	~	~	~	~	~	~
+look	wheel beside -2	1000	~	~	0.30720000000000003 600 750	~	~	~	~
+look	press ne	~	~	~	~	~	~	~	~
+look	to 259 -35 shift	~	~	~	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	hover ne	~	~	~	~	~	~	~	nesw
+look	hover mid	~	~	~	~	~	~	~	move
+look	wheel beside 3 shift	~	~	600 750 1028.85 578.728125 0	~	~	~	~	
+look	panel level	~	~	~	~	~	~	~	~
+look	double beside	~	~	~	1 510 1170	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	wheel beside 3 ctrl	~	~	600 750 1028.85 578.728125 1.5	~	~	~	~	~
+look	wheel beside 1	1000	~	~	0.6 600 895.4166666666667	~	~	~	~
+look	press sw	~	~	~	~	~	~	~	~
+look	to 209 186 shift	~	~	560.9116937533848 770.6593060230289 1105.9182281489507 622.0790033337848 1.5	~	~	~	~	~
+look	to 292 -126 shift	~	~	801.0820348142736 643.7222997908449 632.3877936831522 355.7181339467731 1.5	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	wheel beside 3 shift	~	~	801.0820348142736 643.7222997908449 542.1934846090925 304.9838350926145 1.5	~	~	~	~	~
+look	key } shift	~	~	801.0820348142736 643.7222997908449 542.1934846090925 304.9838350926145 2.5	~	~	~	~	~
+look	key +	~	~	~	0.8999999999999999 600 895.4166666666667	~	~	~	~
+look	press ne	~	~	~	~	~	~	~	~
+look	to -13 19	~	~	793.7613948466924 647.4294878577521 527.8895504728395 296.9378721409722 2.5	~	~	~	~	~
+look	to -88 -175	~	~	861.7958562583731 612.9766880204761 660.8233457882327 371.71313200588094 2.5	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~
+look	key f	1010	~	~		~	~	~	~
+look	press sw	~	~	~	~	~	~	~	~
+look	to 137 196	~	~	600 745.550681357762 1172.3511222731902 659.4475062786695 2.5	~	~	~	~	~
+look	to 121 89 shift	~	~	704.0600767990114 692.8544312130908 969.0262092412645 545.0772426982113 2.5	~	~	~	~	~
+look	to -133 -159 shift	~	~	712.3614483183673 688.6505985465751 952.8060055460587 535.953378119658 2.5	~	~	~	~	~
+look	up	~	~	~	~	~	~	~	~

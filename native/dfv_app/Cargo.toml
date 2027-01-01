@@ -1,0 +1,136 @@
+[package]
+name = "dfv_app"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Deep Field Viewer, native: the viewer window (Phase 3) and the command line (Phase 2)"
+publish = false
+default-run = "dfv_app"
+
+[[bin]]
+name = "dfv_app"
+path = "src/main.rs"
+
+# The console helper for Windows (P6-R9): needed there only, and elsewhere a
+# program that says so. Its tests: tests/console_helper.rs.
+[[bin]]
+name = "dfv_console"
+path = "src/bin/dfv_console.rs"
+test = false
+
+[features]
+# dfv_engine's: `cargo build -p dfv_app --features bundled-hevc`.
+bundled-hevc = ["dfv_engine/bundled-hevc"]
+
+[dependencies]
+dfv_engine = { path = "../dfv_engine" }
+dfv_core = { path = ".." }
+
+# The viewer's counts, its thread priorities and its test socket on Linux and
+# macOS (P6-L5); the version is dfv_engine's.
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"
+
+# The window on Linux and macOS (P6-L1, PHASE6_DESIGN 4.2). Linux: X11 and
+# Wayland, whose libraries are all looked for when the program runs, not when
+# it is linked; the title bar GNOME leaves to the program has no words in it
+# (they would need a font before the first picture).
+[target.'cfg(target_os = "linux")'.dependencies]
+winit = { version = "=0.31.0-beta.5", default-features = false, features = ["x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-notitle"] }
+softbuffer = { version = "=0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
+# What winit doesn't say of the screens is asked for in the crates it talks to them
+# with (os/linux.rs): this one, and Wayland's two below.
+x11rb = { version = "=0.14.0", default-features = false, features = ["allow-unsafe-code", "dl-libxcb", "randr"] }
+sctk-adwaita = { version = "=0.12.0", default-features = false }
+# The window's words on Linux (P6-L2). `os/text_linux.rs` finds the letters and
+# draws the glyphs with swash (Apache-2.0 or MIT, published 2026-12-14) and has
+# harfrust, HarfBuzz in Rust (MIT, published 2026-11-27), say where they stand:
+# swash's own rules get Indian letters wrong. (P6-F7's usvg brings it, too.)
+swash = "=0.2.11"
+harfrust = "=0.16.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "=0.31.0-beta.5", default-features = false }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "=0.101.0"            # the version already in the lock (dfv_engine's)
+default-features = false
+features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",         # CreateFileW (CONOUT$), GetFileType
+    "Win32_System_Console",             # AttachConsole, GetStdHandle, SetStdHandle, SetConsoleCtrlHandler
+    "Win32_System_JobObjects",          # the console helper's job (bin/dfv_console.rs); the engine has it too
+    "Win32_System_Threading",           # GetProcessTimes, GetCurrentProcess, thread priorities; the console helper's
+    "Win32_System_Memory",              # GlobalAlloc, GlobalLock: the clipboard, the dialogs' places
+    "Win32_System_ProcessStatus",       # K32GetProcessMemoryInfo (--trace)
+    "Win32_System_Diagnostics_ToolHelp", # the test pipe's `cpu`: the process's threads (P4-1; kernel32)
+    "Win32_System_SystemInformation",   # GetSystemTimePreciseAsFileTime (--trace)
+    # The viewer (PHASE3_DESIGN 1.2): only user32, gdi32 and dwmapi are linked
+    # at start-up; anything else is loaded on first use (viewer/lazy.rs).
+    "Win32_UI_WindowsAndMessaging",     # the window, messages, timers, placement, cursors
+    "Win32_UI_Input_KeyboardAndMouse",  # GetKeyState, SetCapture, ReleaseCapture, TrackMouseEvent (user32)
+    "Win32_UI_Controls",                # tooltip types and messages only: comctl32 itself through lazy.rs
+    "Win32_Graphics_Gdi",               # BeginPaint, SetDIBitsToDevice, CreateDIBSection, MonitorFromRect
+    "Win32_Graphics_Dwm",               # DwmSetWindowAttribute, DwmFlush
+    "Win32_UI_HiDpi",                   # SetProcessDpiAwarenessContext, GetDpiForWindow
+    "Win32_System_LibraryLoader",       # GetModuleHandleW; LoadLibraryExW + GetProcAddress (lazy.rs)
+    # The open dialog (viewer/input.rs): COM types and vtables only; ole32 and
+    # shell32 themselves through lazy.rs.
+    "Win32_UI_Shell",                   # IFileOpenDialog, IShellItem, FileOpenDialog
+    "Win32_UI_Shell_Common",            # COMDLG_FILTERSPEC
+    "Win32_System_Com",                 # (the vtables' COM fields)
+    # The test pipe (viewer/testctl.rs, DFV_TEST=1 only): kernel32 named pipes.
+    "Win32_System_Pipes",               # CreateNamedPipeW, ConnectNamedPipe, DisconnectNamedPipe
+    "Win32_System_IO",                  # OVERLAPPED (in ConnectNamedPipe's signature)
+    "Win32_Security",                   # SECURITY_ATTRIBUTES (in CreateNamedPipeW's signature)
+]
+
+# (The tests ask as a screen reader does: os/access_win/tests.rs.)
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "=0.101.0"
+features = ["Win32_UI_Accessibility", "Win32_System_Ole", "Win32_System_Variant"]
+[target.'cfg(windows)'.dev-dependencies.windows-core]
+version = "=0.101.0"
+# (What a reader finds in the tree and under the pointer, by AccessKit's own rules.)
+[target.'cfg(windows)'.dev-dependencies.accesskit_consumer]
+version = "=0.39.3"
+
+# Screen readers on Windows (P6-R7): AccessKit's adapter for UI Automation, made
+# when one asks (viewer/os/access_win.rs; late.rs there keeps the DLLs it calls out
+# of the program's imports). R7b has the same crate's adapters for the other systems.
+[target.'cfg(windows)'.dependencies.accesskit]
+version = "=0.25.2"
+[target.'cfg(windows)'.dependencies.accesskit_windows]
+version = "=0.35.3"
+
+# The questions on Linux and macOS (P6-L4), nothing that winit doesn't bring
+# (each in a table of its own, so that these lines stand apart from winit's).
+# Linux: the window's name for the portal's dialog on Wayland (xdg-foreign), and
+# what the desktop says of its screens (os/linux.rs, P6-L1); the
+# library is looked for when the program runs, as winit has it. The portal itself
+# is asked over a D-Bus client of our own (viewer/os/dialogs/bus.rs).
+[target.'cfg(target_os = "linux")'.dependencies.wayland-client]
+version = "=0.31.15"
+[target.'cfg(target_os = "linux")'.dependencies.wayland-backend]
+version = "=0.3.17"
+features = ["client_system", "dlopen"]
+[target.'cfg(target_os = "linux")'.dependencies.wayland-protocols]
+version = "=0.32.13"
+features = ["client", "unstable"]
+
+# macOS: AppKit's panels, and NSWorkspace.
+[target.'cfg(target_os = "macos")'.dependencies.objc2]
+version = "=0.6.5"
+[target.'cfg(target_os = "macos")'.dependencies.block2]
+version = "=0.6.2"
+[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
+version = "=0.3.2"
+default-features = false
+features = ["std", "NSArray", "NSGeometry", "NSString", "NSURL", "objc2-core-foundation"]
+[target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
+version = "=0.3.2"
+default-features = false
+features = [
+    "std", "block2", "objc2-core-foundation", "NSResponder", "NSView", "NSWindow", "NSPanel", "NSControl",
+    "NSSavePanel", "NSOpenPanel", "NSButton", "NSPopUpButton", "NSAlert", "NSApplication", "NSWorkspace",
+]

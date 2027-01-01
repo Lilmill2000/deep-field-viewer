@@ -3,6 +3,7 @@
 //! and end between pixels.
 
 use super::*;
+use crate::guarded::Guarded;
 use crate::{CANCELLED, ERR_ARGS};
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -162,8 +163,8 @@ fn stars(w: usize, h: usize) -> Vec<u8> {
     px
 }
 
-fn quiet() -> Hooks {
-    Hooks { cancel: std::ptr::null(), progress: None, user: std::ptr::null_mut() }
+fn quiet() -> Hooks<'static> {
+    Hooks { cancel: std::ptr::null(), progress: None, user: std::ptr::null_mut(), told: None }
 }
 
 fn job(level: Level, linear: bool, tile: (u32, u32)) -> Job {
@@ -468,7 +469,7 @@ unsafe extern "C" fn stop_now(user: *mut c_void, _percent: f64) -> i32 {
 fn resize_reports_progress_and_can_be_cancelled() {
     let _steady = cpu::LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
     // Big enough to outlast several ticks on one thread on the fastest PC there
-    // is, so that a stop request made while it runs comes in time. (That progress
+    // is, so that a stop request made while it runs is seen in time. (That progress
     // is reported along the way is checked without a stopwatch in pool.rs.)
     let (sw, sh, dw, dh) = (3000usize, 2400usize, 6600usize, 5280usize);
     let src = scene(sw, sh);
@@ -489,18 +490,36 @@ fn resize_reports_progress_and_can_be_cancelled() {
     let flag = AtomicI32::new(1);
     assert_eq!(one_thread(flag.as_ptr(), None, std::ptr::null_mut(), &mut out), CANCELLED);
 
-    // The flag set from another thread a moment later.
-    let flag = AtomicI32::new(0);
-    let started = std::time::Instant::now();
-    let code = std::thread::scope(|s| {
-        s.spawn(|| {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            flag.store(1, Ordering::SeqCst);
+    // The flag set from another thread once the call has begun: its first report
+    // waits for that. (It looks again a tick later. On a busy PC the picture may be
+    // done before the calling thread has its turn.)
+    unsafe extern "C" fn begun(user: *mut c_void, _percent: f64) -> i32 {
+        let [begun, flag] = &*(user as *const [AtomicI32; 2]);
+        begun.store(1, Ordering::SeqCst);
+        while flag.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+        0
+    }
+    crate::tries::tried("a flag set after the start", 1, || {
+        let both = [AtomicI32::new(0), AtomicI32::new(0)];
+        let started = std::time::Instant::now();
+        let code = std::thread::scope(|s| {
+            s.spawn(|| {
+                while both[0].load(Ordering::SeqCst) == 0 {
+                    std::thread::yield_now();
+                }
+                both[1].store(1, Ordering::SeqCst);
+            });
+            one_thread(both[1].as_ptr(), Some(begun), &both as *const _ as *mut c_void, &mut out)
         });
-        one_thread(flag.as_ptr(), None, std::ptr::null_mut(), &mut out)
+        let took = started.elapsed();
+        match code {
+            CANCELLED if took.as_millis() < 5000 => Ok(()),
+            CANCELLED => Err(format!("{took:?}").into()),
+            _ => Err(crate::tries::raced(format!("code {code} after {took:?}"))),
+        }
     });
-    assert_eq!(code, CANCELLED);
-    assert!(started.elapsed().as_millis() < 5000);
 
     // The callback asking to stop.
     let calls = AtomicI32::new(0);
@@ -822,37 +841,56 @@ fn a_tile_too_big_for_memory_is_an_error() {
 }
 
 /// Shrinks of up to 8x outside linear light are done in whole numbers with
-/// AVX2 (resize/int8.rs). They are within a level of the single-precision
+/// AVX2, SSE4.1 or NEON (resize/int8.rs). They are within a level of the single-precision
 /// path on what rings most (saturated stars on black, black holes in white,
 /// noise), whatever the tiles, with boxes between pixels and odd windows;
 /// everything else still goes the float way, bit for bit.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[test]
 fn the_whole_number_path_agrees_with_the_float_path() {
-    if cpu::detected() != Level::Avx2 {
-        eprintln!("no AVX2 here: the whole-number path is never taken");
+    let best = cpu::detected();
+    if best == Level::Sse2 && cfg!(target_arch = "x86_64") {
+        eprintln!("no SSE4.1 here: the whole-number path is never taken");
         return;
     }
     let holes = |w, h| stars(w, h).iter().map(|v| 255 - v).collect::<Vec<u8>>();
-    let int_job = |filter, tile| Job { level: Level::Avx2, filter, linear: false, threads: 4, tile };
-    let float_job = |filter, linear| Job { level: Level::Sse41, filter, linear, threads: 4, tile: (0, 0) };
+    let int_job = |filter, tile| Job { level: best, filter, linear: false, threads: 4, tile };
+    let float_job = |filter, linear| Job { level: Level::Sse2, filter, linear, threads: 4, tile: (0, 0) };
+    // (Asked for by itself: on Arm no job of these goes that way.)
+    let run_float = |src: &[u8], sw: usize, sh: usize, crop: Crop, dw: usize, dh: usize, j: &Job| {
+        let kernel = filter_of(j.filter).unwrap();
+        let (sx, sy) = (crop.w / dw as f64, crop.h / dh as f64);
+        let (across, down) = (Windows::new(&kernel, sw as u32, crop.x, sx, dw as u32).unwrap(), Windows::new(&kernel, sh as u32, crop.y, sy, dh as u32).unwrap());
+        let mut out = vec![0u8; dw * dh * 3];
+        let s = Strided::<U8x3>::new(src.as_ptr() as *mut u8, sw as isize * 3, sw as u32, sh as u32);
+        let d = Strided::<U8x3>::new(out.as_mut_ptr(), dw as isize * 3, dw as u32, dh as u32);
+        own_rows(s, d, (0, dh as u32), &across, &down, wide_tile(sx, kernel.support), j, &quiet()).unwrap();
+        out
+    };
     let cases: Vec<(Vec<u8>, usize, usize, Crop, usize, usize)> = vec![
         (stars(300, 200), 300, 200, whole(300, 200), 100, 67),                                  // 3x
         (holes(300, 200), 300, 200, whole(300, 200), 41, 37),                                   // 7.3 x 5.4
         (stars(300, 200), 300, 200, Crop { x: 10.3, y: 7.7, w: 250.4, h: 170.1 }, 90, 64),      // box between pixels
         (holes(301, 199), 301, 199, whole(301, 199), 150, 99),                                  // odd windows
         (scene(320, 160), 320, 160, whole(320, 160), 40, 20),                                   // 8x exactly
+        (stars(300, 200), 300, 200, whole(300, 200), 150, 100),                                 // half: many at a time
+        (holes(301, 199), 301, 199, Crop { x: 3.0, y: 0.5, w: 290.0, h: 120.0 }, 145, 97),      // half, across only
         (stars(97, 61), 97, 61, whole(97, 61), 97, 61),                                        // same size: a copy
     ];
     let (mut worst, mut differ, mut samples) = (0, 0usize, 0usize);
+    let mut all = crc32fast::Hasher::new();
     for (src, sw, sh, crop, dw, dh) in &cases {
         let (sx, sy) = (crop.w / *dw as f64, crop.h / *dh as f64);
         for filter in [0, 1, 2] {
             assert!(int8::takes(&int_job(filter, (0, 0)), true, sx, sy));
             let int = run(src, *sw, *sh, *crop, *dw, *dh, &int_job(filter, (0, 0)));
-            let float = run(src, *sw, *sh, *crop, *dw, *dh, &float_job(filter, false));
+            let float = run_float(src, *sw, *sh, *crop, *dw, *dh, &float_job(filter, false));
             let (max, _) = compare(&int, &float);
             assert!(max <= 1, "filter {filter} {sw}x{sh} {crop:?} -> {dw}x{dh}: {max} levels from the float path");
+            // (The same sums, sixteen at a time.)
+            let narrow = Job { level: Level::Sse41, ..int_job(filter, (0, 0)) };
+            assert!(run(src, *sw, *sh, *crop, *dw, *dh, &narrow) == int, "filter {filter} {sw}x{sh} {crop:?} -> {dw}x{dh}: SSE4.1 gives others");
+            all.update(&int);
             worst = worst.max(max);
             differ += int.iter().zip(&float).filter(|(a, b)| a != b).count();
             samples += int.len();
@@ -866,6 +904,27 @@ fn the_whole_number_path_agrees_with_the_float_path() {
             }
         }
     }
+    // (Found on x64 with AVX2: the same on every processor, so on Arm too.)
+    assert_eq!(all.finalize(), 3_852_490_671);
+    // Against exact numbers, not rounded: as near as the float path (0.289 is what rounding
+    // to a level costs by itself), and never a fiftieth of a level further than that has to be.
+    let src = stars(300, 200);
+    let exact = std::cell::RefCell::new(Vec::new());
+    let keep = |v: f64| {
+        exact.borrow_mut().push(v.clamp(0.0, 255.0));
+        v
+    };
+    reference(&src, 300, 200, whole(300, 200), 150, 100, &|v| v as f64, &keep);
+    let exact = exact.into_inner();
+    let off = |made: Vec<u8>| {
+        assert_eq!(made.len(), exact.len());
+        let by = made.iter().zip(&exact).map(|(a, b)| (*a as f64 - b).abs());
+        by.fold((0f64, 0f64), |(most, sum), d| (most.max(d), sum + d * d / exact.len() as f64))
+    };
+    let half = whole(300, 200);
+    let (int, float) = (off(run(&src, 300, 200, half, 150, 100, &int_job(0, (0, 0)))), off(run_float(&src, 300, 200, half, 150, 100, &float_job(0, false))));
+    eprintln!("half size, from the exact number: at most {:.4}, rms {:.5} in whole numbers; {:.4}, {:.5} in single precision", int.0, int.1.sqrt(), float.0, float.1.sqrt());
+    assert!(int.0 <= 0.52 && int.1.sqrt() <= float.1.sqrt() * 1.001);
     assert!(differ * 200 < samples, "{differ} of {samples} samples differ from the float path");
     // Enlargements, shrinks of more than 8x, linear light: the float path, bit for bit.
     let src = stars(200, 150);
@@ -876,9 +935,70 @@ fn the_whole_number_path_agrees_with_the_float_path() {
         if int8::takes(&j, true, sx, sy) {
             continue;
         }
-        assert!(run(&src, 200, 150, whole(200, 150), dw, dh, &j) == run(&src, 200, 150, whole(200, 150), dw, dh, &float_job(0, linear)),
+        assert!(run(&src, 200, 150, whole(200, 150), dw, dh, &j) == run_float(&src, 200, 150, whole(200, 150), dw, dh, &float_job(0, linear)),
                 "{dw}x{dh} linear {linear}: not the float path");
     }
     assert!(!int8::takes(&int_job(3, (0, 0)), false, 2.0, 2.0), "a kernel that does not ring");
     eprintln!("whole numbers vs float: at most {worst} level, {differ} of {samples} samples differ");
+}
+
+/// P6-E1: a picture resized a few rows at a time, from only the rows that
+/// `source_rows` names (the others hold noise), is the picture resized whole.
+#[test]
+fn a_few_rows_at_a_time_are_the_whole() {
+    for level in cpu::available() {
+        for (sw, sh, crop, dw, dh) in cases() {
+            let src = scene(sw, sh);
+            for linear in [false, true] {
+                let j = job(level, linear, (0, 0));
+                let want = run(&src, sw, sh, crop, dw, dh, &j);
+                let mut got = vec![7u8; want.len()];
+                for y0 in (0..dh as u32).step_by(5) {
+                    let rows = (y0, (y0 + 5).min(dh as u32));
+                    let (a, b) = source_rows(sh as u32, crop.y, crop.h, dh as u32, rows);
+                    let mut some: Vec<u8> = src.iter().map(|v| !v).collect();
+                    let there = a as usize * sw * 3..b as usize * sw * 3;
+                    some[there.clone()].copy_from_slice(&src[there]);
+                    let s = Strided::<U8x3>::new(some.as_ptr() as *mut u8, (sw * 3) as isize, sw as u32, sh as u32);
+                    let d = Strided::<U8x3>::new(got.as_mut_ptr(), (dw * 3) as isize, dw as u32, dh as u32);
+                    resize_rows(s, crop, d, rows, &j, &quiet()).expect("resize");
+                    assert!(got[rows.1 as usize * dw * 3..].iter().all(|&v| v == 7), "a row below the ones asked for");
+                }
+                assert!(got == want, "{level:?} {sw}x{sh} {crop:?} -> {dw}x{dh} linear {linear}");
+                // And with the weights worked out once.
+                got.fill(7);
+                let ready = Ready::lanczos((sw as u32, sh as u32), crop, (dw as u32, dh as u32), &j).unwrap();
+                for y0 in (0..dh as u32).step_by(5) {
+                    let rows = (y0, (y0 + 5).min(dh as u32));
+                    assert_eq!(ready.source_rows(rows), source_rows(sh as u32, crop.y, crop.h, dh as u32, rows));
+                    let s = Strided::<U8x3>::new(src.as_ptr() as *mut u8, (sw * 3) as isize, sw as u32, sh as u32);
+                    let d = Strided::<U8x3>::new(got.as_mut_ptr(), (dw * 3) as isize, dw as u32, dh as u32);
+                    ready.rows(s, d, rows, &j, &quiet()).expect("resize");
+                }
+                assert!(got == want, "{level:?} {sw}x{sh} {crop:?} -> {dw}x{dh} linear {linear}: ready");
+            }
+        }
+    }
+}
+
+/// Nothing outside the pictures is read or written: they lie at the edge of memory that may
+/// not be touched, before and after them. (And a row is a row, whatever is between the rows.)
+#[test]
+fn a_resize_stays_in_its_pictures() {
+    for (sw, sh, dw, dh) in [(64usize, 40usize, 32usize, 20usize), (97, 33, 48, 16), (50, 50, 17, 23), (31, 9, 31, 9), (16, 16, 2, 2), (6, 6, 3, 3), (200, 12, 99, 5), (40, 30, 60, 50)] {
+        let src = scene(sw, sh);
+        for level in cpu::available() {
+            for linear in [false, true] {
+                let j = job(level, linear, (0, 0));
+                let want = run(&src, sw, sh, whole(sw, sh), dw, dh, &j);
+                for end in [true, false] {
+                    let (from, mut to) = (Guarded::of(&src, end), Guarded::new(dw * dh * 3, end));
+                    let s = Strided::<U8x3>::new(from.as_ptr() as *mut u8, (sw * 3) as isize, sw as u32, sh as u32);
+                    let d = Strided::<U8x3>::new(to.as_mut_ptr(), (dw * 3) as isize, dw as u32, dh as u32);
+                    resize(s, whole(sw, sh), d, &j, &quiet()).expect("resize");
+                    assert!(to[..] == want[..], "{level:?} {sw}x{sh} -> {dw}x{dh} linear {linear}");
+                }
+            }
+        }
+    }
 }

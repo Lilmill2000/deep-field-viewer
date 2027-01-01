@@ -37,6 +37,7 @@ pub trait Sink {
 impl Sink for Vec<u8> {
     fn spare(&mut self, min: usize) -> Result<(*mut u8, usize), NoMemory> {
         if self.capacity() - self.len() < min {
+            crate::could_be::<u8>(self.len(), min.max(1 << 16))?;
             self.try_reserve(min.max(1 << 16)).map_err(|_| NoMemory)?;
         }
         let room = (self.capacity() - self.len()).min(1 << 30);
@@ -49,6 +50,7 @@ impl Sink for Vec<u8> {
     }
 
     fn expect(&mut self, n: usize) -> Result<(), NoMemory> {
+        crate::could_be::<u8>(self.len(), n)?;
         self.try_reserve(n).map_err(|_| NoMemory)
     }
 }
@@ -92,13 +94,19 @@ impl Deflater {
     /// slow level can be abandoned within milliseconds: Ok(false) means it was.
     pub fn try_run<S: Sink + ?Sized>(&mut self, input: &[u8], last: bool, out: &mut S, stop: Option<&AtomicBool>)
                                      -> Result<bool, NoMemory> {
-        self.feed(true, input, last, out, stop)
+        self.feed(true, input, last, out, stop, &|_| ())
+    }
+
+    /// `try_run`, telling the bytes of each piece once it is compressed.
+    pub fn try_run_told<S: Sink + ?Sized>(&mut self, input: &[u8], last: bool, out: &mut S, stop: &AtomicBool, told: &dyn Fn(usize))
+                                          -> Result<bool, NoMemory> {
+        self.feed(true, input, last, out, Some(stop), told)
     }
 
     /// For the tests: try_run into a Vec, sure of the memory.
     #[cfg(test)]
     pub fn run(&mut self, input: &[u8], last: bool, out: &mut Vec<u8>, stop: Option<&AtomicBool>) -> bool {
-        self.feed(true, input, last, out, stop).expect("no memory")
+        self.feed(true, input, last, out, stop, &|_| ()).expect("no memory")
     }
 
     /// For the tests: the same, going on from what the last call was given
@@ -106,12 +114,13 @@ impl Deflater {
     /// from that one.
     #[cfg(test)]
     pub fn run_on(&mut self, input: &[u8], last: bool, out: &mut Vec<u8>) {
-        self.feed(false, input, last, out, None).expect("no memory");
+        self.feed(false, input, last, out, None, &|_| ()).expect("no memory");
     }
 
-    fn feed<S: Sink + ?Sized>(&mut self, fresh: bool, input: &[u8], last: bool, out: &mut S, stop: Option<&AtomicBool>)
-                              -> Result<bool, NoMemory> {
-        const PIECE: usize = 256 << 10;
+    fn feed<S: Sink + ?Sized>(&mut self, fresh: bool, input: &[u8], last: bool, out: &mut S, stop: Option<&AtomicBool>,
+                              told: &dyn Fn(usize)) -> Result<bool, NoMemory> {
+        // (A few milliseconds of a slow machine's time, for a cancel.)
+        const PIECE: usize = 64 << 10;
         assert!(input.len() < u32::MAX as usize);
         let s = &mut *self.strm;
         unsafe {
@@ -145,6 +154,7 @@ impl Deflater {
                         break;
                     }
                 }
+                told(take);
                 if fed == input.len() {
                     return Ok(true);
                 }
@@ -170,10 +180,18 @@ unsafe impl Send for Inflater {}
 
 impl Inflater {
     pub fn new() -> Inflater {
+        Self::try_new().expect("no memory for zlib")
+    }
+
+    /// A decompressor, or NoMemory when zlib cannot get its state.
+    pub fn try_new() -> Result<Inflater, NoMemory> {
         let mut strm = new_stream();
         let r = unsafe { z::inflateInit2_(&mut *strm, -15, z::zlibVersion(), size_of::<z::z_stream>() as i32) };
+        if r == z::Z_MEM_ERROR {
+            return Err(NoMemory);
+        }
         assert_eq!(r, z::Z_OK, "inflateInit2 failed");
-        Inflater { strm }
+        Ok(Inflater { strm })
     }
 
     /// Inflate `input` into `out`; true when it held exactly `out.len()` bytes
@@ -209,6 +227,63 @@ impl Inflater {
             let r = z::inflate(s, z::Z_SYNC_FLUSH);
             fine(r) && s.avail_out == 1 && s.avail_in == 0
         }
+    }
+}
+
+/// One piece of raw deflate, inflated a part at a time.
+pub struct Inflating<'a> {
+    inf: Inflater,
+    data: &'a [u8],
+    /// The end of the stream was seen.
+    over: bool,
+}
+
+impl<'a> Inflating<'a> {
+    pub fn new(data: &'a [u8]) -> Result<Inflating<'a>, NoMemory> {
+        Ok(Inflating { inf: Inflater::try_new()?, data, over: false })
+    }
+
+    /// What `out` is filled to of the stream's next bytes, at most 1 GB.
+    fn go(&mut self, out: &mut [u8]) -> Option<usize> {
+        let s = &mut *self.inf.strm;
+        let (give, room) = (self.data.len().min(1 << 30), out.len().min(1 << 30));
+        s.next_in = self.data.as_ptr() as *mut u8;
+        s.avail_in = give as u32;
+        s.next_out = out.as_mut_ptr();
+        s.avail_out = room as u32;
+        // SAFETY: `strm` was made by `try_new` and never moves (it is boxed);
+        // both runs are live slices of at least the lengths given.
+        let r = unsafe { z::inflate(s, z::Z_SYNC_FLUSH) };
+        self.data = &self.data[give - s.avail_in as usize..];
+        self.over = r == z::Z_STREAM_END;
+        matches!(r, z::Z_OK | z::Z_STREAM_END | z::Z_BUF_ERROR).then(|| room - s.avail_out as usize)
+    }
+
+    /// The next bytes, as many as `out` takes; false when there aren't that many.
+    pub fn fill(&mut self, mut out: &mut [u8]) -> bool {
+        while !out.is_empty() {
+            match self.go(out) {
+                Some(n) if n > 0 => out = &mut out[n..],
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// For the timings: what comes next, and whether anything can.
+    #[cfg(test)]
+    pub fn some(&mut self, out: &mut [u8]) -> Option<usize> {
+        self.go(out)
+    }
+
+    #[cfg(test)]
+    pub fn is_over(&self) -> bool {
+        self.over
+    }
+
+    /// Nothing more comes, and the data holds nothing else (as `Inflater::run`).
+    pub fn ends(&mut self) -> bool {
+        (self.over || self.go(&mut [0]) == Some(0)) && self.data.is_empty()
     }
 }
 

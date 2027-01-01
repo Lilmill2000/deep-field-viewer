@@ -1,0 +1,102 @@
+# The release (P6-R8, docs/PHASE6_DESIGN.md 7.4). Started by hand and on a version's tag, never by itself:
+#
+#     gh workflow run release.yml --ref v2.0.0
+#
+#   may       packaging/release.py looks for all that forbids a release, and says it: another tag than the version's, a
+#             blank left in the README, an action not named by its commit, a licence question that is open, a crate that is too young. Nothing is built then.
+#   windows, linux, macos   the package workflows, which build and try their packages, and sign them if their secrets exist
+#   draft     every system's files, their SHA-256 sums and the page's text as a DRAFT release
+#
+# It publishes nothing: a draft is seen by those alone who may write to the repository, until one of them presses
+# "Publish release" on GitHub's page. Where that tag has a release already, a draft too, it is left as it is and the run fails.
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  may:
+    name: may there be a release
+    # (Windows: test_deps.py needs the tools that the program is built with there.)
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Files as they are in the repository
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./native/ci/windows-tools
+      # notices.py reads the licences of Rust's own library out of it, for each system.
+      - name: Rust, the version of the licences
+        run: |
+          rust="$(python -c "import sys; sys.path.insert(0, 'packaging'); import unix; print(unix.rust('windows'))")-x86_64-pc-windows-gnu"
+          rustup toolchain install "$rust" --profile minimal --no-self-update
+          rustup target add --toolchain "$rust" x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin aarch64-pc-windows-gnullvm
+          echo "RUSTUP_TOOLCHAIN=$rust" >> "$GITHUB_ENV"
+      - name: The crates and the libraries' sources, by their hashes
+        run: |
+          (cd native && cargo fetch --locked)
+          python -c "import sys; sys.path.insert(0, 'native/third_party'); import build_deps as b; s = b.load_sources(); b.fetch(s); b.check_archives(s)"
+      - name: What forbids a release
+        run: python packaging/release.py may "$GITHUB_REF"
+
+  windows:
+    needs: may
+    uses: ./.github/workflows/package-windows.yml
+    secrets:
+      SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+
+  linux:
+    needs: may
+    uses: ./.github/workflows/package-linux.yml
+
+  macos:
+    needs: may
+    uses: ./.github/workflows/package-macos.yml
+    secrets:
+      APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+      APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+      APPLE_NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+      APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+      APPLE_NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+
+  draft:
+    name: draft
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # (for the draft)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "*-package*"
+          path: artifacts
+      - name: The packages and their sums
+        run: python3 packaging/release.py collect artifacts release
+      - name: The README's format list is that of the program in the packages
+        run: |
+          mkdir "$RUNNER_TEMP/dfv"
+          tar -xzf release/*-Linux-x64.tar.gz -C "$RUNNER_TEMP/dfv" --strip-components=1
+          python3 packaging/readme_formats.py --check --app "$RUNNER_TEMP/dfv/dfv"
+      - name: The draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then echo "$GITHUB_REF_NAME has a release already"; exit 1; fi
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Deep Field Viewer ${GITHUB_REF_NAME#v}" --notes-file notes.md release/*
+          [ "$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft)" = true ]

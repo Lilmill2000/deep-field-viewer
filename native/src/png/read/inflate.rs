@@ -8,6 +8,7 @@
 //!     is represented by marker symbols 256 + i, which are resolved later,
 //!     once the bytes before the starting point are known. That is what lets
 //!     many threads inflate one stream at once.
+use crate::{zeroed, NoMemory};
 use std::ptr;
 use std::sync::{Arc, OnceLock};
 
@@ -31,6 +32,12 @@ pub enum Error {
     Limit,
     /// Working memory could not be had.
     NoMemory,
+}
+
+impl From<NoMemory> for Error {
+    fn from(_: NoMemory) -> Error {
+        Error::NoMemory
+    }
 }
 
 pub struct Seg {
@@ -80,6 +87,9 @@ const DT_SIZE: usize = (1 << DTB) + 32 * 128;
 const LMASK: u64 = (1 << LTB) - 1;
 const DMASK: u64 = (1 << DTB) - 1;
 
+/// One or two literals. The other bits of such an entry: 29 and 30 how many,
+/// 24 to 28 the length of the first one's code, 16 to 23 the second, 8 to 15
+/// the first, 0 to 7 the bits both codes take.
 const F_LIT: u32 = 1 << 31;
 const F_EXC: u32 = 1 << 15;
 const F_SUB: u32 = 1 << 14;
@@ -102,7 +112,7 @@ const PRE_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 
 #[inline(always)]
 fn litlen_entry(sym: usize, bits: u32) -> u32 {
     if sym < 256 {
-        F_LIT | ((sym as u32) << 16) | bits
+        F_LIT | 1 << 29 | bits << 24 | (sym as u32) << 8 | bits
     } else if sym == 256 {
         F_EXC | F_EOB | bits
     } else if sym <= 285 {
@@ -224,6 +234,41 @@ fn build_table(lens: &[u8], table: &mut [u32], tb: u32, is_dist: bool, strict: b
     true
 }
 
+/// Let entries of a literals table's main part hold two literals where the
+/// codes of both fit its index: a photo is little else, and a turn of the
+/// loop waits for each look into the table (P6-N3d).
+fn pair_literals(table: &mut [u32]) {
+    let main = &mut table[..1 << LTB];
+    // From the top down: what follows a code of `i` stands at a smaller
+    // index, whose entry is still a single one. (0 follows itself.)
+    for i in (0..main.len()).rev() {
+        let one = main[i];
+        let first = one & 15;
+        let two = main[i >> first];
+        let bits = first + (two & 15);
+        let both = F_LIT | 2 << 29 | first << 24 | (two & 0xff00) << 8 | (one & 0xff00) | bits;
+        main[i] = if (one & two & F_LIT != 0) & (bits <= LTB) { both } else { one };
+    }
+}
+
+/// Whether that pays in a long block: a quarter of the looks or more find
+/// two, going by the lengths of the literals' codes (a code of `l` bits
+/// stands for one symbol in `2^l`).
+fn pairs_pay(literals: &[u8]) -> bool {
+    let mut share = [0u32; 12]; // of the codes of each length, in 2^-11
+    for &l in literals {
+        if (1..=LTB as u8).contains(&l) {
+            share[l as usize] += 1 << (LTB - l as u32);
+        }
+    }
+    let both: u32 = (1..LTB as usize).map(|l| share[l] * share[1..=LTB as usize - l].iter().sum::<u32>()).sum();
+    both >= 1 << (2 * LTB - 2)
+}
+
+/// Bytes a block must have made before its table is paired, which costs as
+/// much as is won on about 3,000 symbols: some files have blocks of 128.
+const LONG_BLOCK: usize = 4096;
+
 struct Fixed {
     lt: Vec<u32>,
     dt: Vec<u32>,
@@ -255,6 +300,11 @@ fn fixed_tables() -> &'static Fixed {
 /// An output symbol: a byte, or a byte-or-marker.
 pub trait Sym: Copy + Send + 'static {
     fn lit(b: u8) -> Self;
+    /// The two literals of an entry (the second may be nothing yet).
+    ///
+    /// # Safety
+    /// `at[..2]` must be writable.
+    unsafe fn put_lits(at: *mut Self, entry: u32);
     /// Copy `len` symbols from `dist` back. May write up to 15 symbols more.
     ///
     /// # Safety
@@ -271,6 +321,10 @@ impl Sym for u8 {
     #[inline(always)]
     fn lit(b: u8) -> u8 {
         b
+    }
+    #[inline(always)]
+    unsafe fn put_lits(at: *mut u8, entry: u32) {
+        ptr::write_unaligned(at as *mut u16, ((entry >> 8) as u16).to_le());
     }
     // SAFETY (all of it): the caller vouches for `base[op - dist .. op + len + 16]`.
     // Every branch reads from `op - dist` on and writes less than 16 bytes
@@ -332,6 +386,10 @@ impl Sym for u16 {
     #[inline(always)]
     fn lit(b: u8) -> u16 {
         b as u16
+    }
+    #[inline(always)]
+    unsafe fn put_lits(at: *mut u16, entry: u32) {
+        ptr::write_unaligned(at as *mut u32, if cfg!(target_endian = "little") { (entry >> 8 & 0xff) | (entry & 0xff0000) } else { (entry >> 8 & 0xff) << 16 | (entry >> 16 & 0xff) });
     }
     // SAFETY: as for bytes; the steps here are 8 symbols, so at most 7 are
     // written past `op + len`.
@@ -422,6 +480,10 @@ pub struct Inflater {
     stored_left: usize,
     lt: Vec<u32>,
     dt: Vec<u32>,
+    /// The table `lt` is to be paired once the block has proved to be long.
+    pair: bool,
+    /// What the last dynamic block has made so far.
+    made: usize,
     /// Highest segment this decoder may ask for.
     pub max_seg: usize,
     pub blocks_done: u32,
@@ -461,8 +523,10 @@ impl Inflater {
             final_block: false,
             fixed: false,
             stored_left: 0,
-            lt: vec![0u32; LT_SIZE],
-            dt: vec![0u32; DT_SIZE],
+            lt: zeroed(LT_SIZE)?,
+            dt: zeroed(DT_SIZE)?,
+            pair: false,
+            made: 0,
             max_seg: usize::MAX,
             blocks_done: 0,
         };
@@ -616,6 +680,7 @@ impl Inflater {
             }
             1 => {
                 self.fixed = true;
+                self.pair = false;
                 self.state = State::Huff;
             }
             2 => {
@@ -712,6 +777,13 @@ impl Inflater {
                 {
                     return Err(Error::Corrupt);
                 }
+                // After a long block another one is expected.
+                self.pair = pairs_pay(&lens[..256]);
+                if self.pair && self.made >= LONG_BLOCK {
+                    self.pair = false;
+                    pair_literals(&mut self.lt);
+                }
+                self.made = 0;
                 self.fixed = false;
                 self.state = State::Huff;
             }
@@ -748,13 +820,27 @@ impl Inflater {
                     self.state = State::Header;
                     self.blocks_done += 1;
                 }
-                State::Huff => match self.run_huff(out, out_limit)? {
-                    HuffStop::Eob => {
-                        self.state = State::Header;
-                        self.blocks_done += 1;
+                State::Huff => {
+                    let from = out.pos;
+                    let limit = if self.pair { out_limit.min(from + LONG_BLOCK - self.made) } else { out_limit };
+                    let stop = self.run_huff(out, limit)?;
+                    self.made += out.pos - from;
+                    match stop {
+                        HuffStop::Eob => {
+                            self.state = State::Header;
+                            self.blocks_done += 1;
+                        }
+                        HuffStop::OutFull => {
+                            if self.pair && self.made >= LONG_BLOCK {
+                                self.pair = false;
+                                pair_literals(&mut self.lt);
+                            }
+                            if out.pos >= out_limit {
+                                return Ok(Stop::OutFull);
+                            }
+                        }
                     }
-                    HuffStop::OutFull => return Ok(Stop::OutFull),
-                },
+                }
                 State::Done => {
                     if self.overrun() {
                         return Err(Error::Truncated);
@@ -848,21 +934,37 @@ impl Inflater {
                 bitcnt -= $e & 0xff;
             };
         }
+        macro_rules! look {
+            () => {
+                *lt.add((bitbuf & LMASK) as usize)
+            };
+        }
+        macro_rules! literals {
+            ($e:expr) => {
+                consume!($e);
+                T::put_lits(optr.add(op), $e);
+                op += ($e >> 29 & 3) as usize;
+            };
+        }
         // SAFETY, for the whole loop:
         // Input. A refill reads 8 bytes at `pos`. The first of a turn comes
         // right after the check `pos < in_limit`, and `in_limit` is at most
         // the segment size `s`; the second comes with `pos` at most 7 further
         // on. The segment's buffer is `s + PAD` (64) bytes long.
+        // Bits. A turn starts with 56 at least. Four looks into the main table
+        // take 11 each at most; the look for the turn after comes before its
+        // refill, with 12 left. A length takes at most 20 after three looks,
+        // a distance 28 of the 56 after the second refill.
         // Tables. Every index into `lt` and `dt` is masked to the main table,
         // or is a sub-table's start plus an index masked to that sub-table's
         // size, which build_table laid out inside the table.
-        // Output. A turn starts with `op < out_limit`, writes at most two
+        // Output. A turn starts with `op < out_limit`, writes at most eight
         // literals and then one match of at most 258 symbols, which may run
         // 15 symbols over: under 400 (OUT_SLACK) past `out_limit`, and `run`
         // keeps `out_limit` that far from the end of the buffer. A match
         // never reaches back before `valid_start` (checked before the copy).
         let res = unsafe {
-            loop {
+            'stop: loop {
                 if op >= out_limit {
                     break Ok(HuffStop::OutFull);
                 }
@@ -898,76 +1000,84 @@ impl Inflater {
                     continue;
                 }
                 refill!();
-                let mut e = *lt.add((bitbuf & LMASK) as usize);
-                if e & F_LIT != 0 {
-                    consume!(e);
-                    *optr.add(op) = T::lit((e >> 16) as u8);
-                    op += 1;
-                    e = *lt.add((bitbuf & LMASK) as usize);
-                    if e & F_LIT != 0 {
-                        consume!(e);
-                        *optr.add(op) = T::lit((e >> 16) as u8);
-                        op += 1;
-                        e = *lt.add((bitbuf & LMASK) as usize);
+                let mut e = look!();
+                // Turn after turn, with `e` looked up before the refill: its
+                // bits are there already, and nothing then waits for the rest.
+                loop {
+                    'one: {
                         if e & F_LIT != 0 {
-                            consume!(e);
-                            *optr.add(op) = T::lit((e >> 16) as u8);
-                            op += 1;
-                            continue;
-                        }
-                    }
-                }
-                if e & F_EXC != 0 {
-                    if e & F_SUB != 0 {
-                        bitbuf >>= LTB;
-                        bitcnt -= LTB;
-                        let idx = (e >> 16) as usize + (bitbuf & ((1u64 << ((e >> 8) & 0xf)) - 1)) as usize;
-                        e = *lt.add(idx);
-                        if e & F_LIT != 0 {
-                            consume!(e);
-                            *optr.add(op) = T::lit((e >> 16) as u8);
-                            op += 1;
-                            continue;
+                            literals!(e);
+                            e = look!();
+                            if e & F_LIT != 0 {
+                                literals!(e);
+                                e = look!();
+                                if e & F_LIT != 0 {
+                                    literals!(e);
+                                    e = look!();
+                                    if e & F_LIT != 0 {
+                                        literals!(e);
+                                        break 'one;
+                                    }
+                                }
+                            }
                         }
                         if e & F_EXC != 0 {
-                            if e & F_EOB != 0 {
+                            if e & F_SUB != 0 {
+                                bitbuf >>= LTB;
+                                bitcnt -= LTB;
+                                let idx = (e >> 16) as usize + (bitbuf & ((1u64 << ((e >> 8) & 0xf)) - 1)) as usize;
+                                e = *lt.add(idx);
+                                if e & F_LIT != 0 {
+                                    literals!(e);
+                                    // (Too few bits may be left for a look.)
+                                    continue 'stop;
+                                }
+                                if e & F_EXC != 0 {
+                                    if e & F_EOB != 0 {
+                                        consume!(e);
+                                        break 'stop Ok(HuffStop::Eob);
+                                    }
+                                    break 'stop Err(Error::Corrupt);
+                                }
+                            } else if e & F_EOB != 0 {
                                 consume!(e);
-                                break Ok(HuffStop::Eob);
+                                break 'stop Ok(HuffStop::Eob);
+                            } else {
+                                break 'stop Err(Error::Corrupt);
                             }
-                            break Err(Error::Corrupt);
                         }
-                    } else if e & F_EOB != 0 {
+                        let saved = bitbuf;
                         consume!(e);
-                        break Ok(HuffStop::Eob);
-                    } else {
-                        break Err(Error::Corrupt);
+                        let len = (e >> 16) as usize + ((saved & ((1u64 << (e & 0xff)) - 1)) >> ((e >> 8) & 0xff)) as usize;
+                        refill!();
+                        let mut d = *dt.add((bitbuf & DMASK) as usize);
+                        if d & F_EXC != 0 {
+                            if d & F_SUB == 0 {
+                                break 'stop Err(Error::Corrupt);
+                            }
+                            bitbuf >>= DTB;
+                            bitcnt -= DTB;
+                            let idx = (d >> 16) as usize + (bitbuf & ((1u64 << ((d >> 8) & 0xf)) - 1)) as usize;
+                            d = *dt.add(idx);
+                            if d & F_EXC != 0 {
+                                break 'stop Err(Error::Corrupt);
+                            }
+                        }
+                        let saved = bitbuf;
+                        consume!(d);
+                        let dist = (d >> 16) as usize + ((saved & ((1u64 << (d & 0xff)) - 1)) >> ((d >> 8) & 0xff)) as usize;
+                        if dist > op - valid_start {
+                            break 'stop Err(Error::Corrupt);
+                        }
+                        T::copy_match(optr, op, dist, len, &mut mb);
+                        op += len;
                     }
-                }
-                let saved = bitbuf;
-                consume!(e);
-                let len = (e >> 16) as usize + ((saved & ((1u64 << (e & 0xff)) - 1)) >> ((e >> 8) & 0xff)) as usize;
-                refill!();
-                let mut d = *dt.add((bitbuf & DMASK) as usize);
-                if d & F_EXC != 0 {
-                    if d & F_SUB == 0 {
-                        break Err(Error::Corrupt);
+                    e = look!();
+                    if op >= out_limit || pos >= in_limit {
+                        break;
                     }
-                    bitbuf >>= DTB;
-                    bitcnt -= DTB;
-                    let idx = (d >> 16) as usize + (bitbuf & ((1u64 << ((d >> 8) & 0xf)) - 1)) as usize;
-                    d = *dt.add(idx);
-                    if d & F_EXC != 0 {
-                        break Err(Error::Corrupt);
-                    }
+                    refill!();
                 }
-                let saved = bitbuf;
-                consume!(d);
-                let dist = (d >> 16) as usize + ((saved & ((1u64 << (d & 0xff)) - 1)) >> ((d >> 8) & 0xff)) as usize;
-                if dist > op - valid_start {
-                    break Err(Error::Corrupt);
-                }
-                T::copy_match(optr, op, dist, len, &mut mb);
-                op += len;
             }
         };
         self.bitbuf = bitbuf;
@@ -1011,19 +1121,20 @@ impl Inflater {
                 self.bitcnt |= 56;
             }
             let mut e = *lt.add((self.bitbuf & LMASK) as usize);
-            if e & F_EXC != 0 && e & F_SUB != 0 {
+            if e & (F_LIT | F_EXC | F_SUB) == F_EXC | F_SUB {
                 self.bitbuf >>= LTB;
                 self.bitcnt -= LTB;
                 let idx = (e >> 16) as usize + (self.bitbuf & ((1u64 << ((e >> 8) & 0xf)) - 1)) as usize;
                 e = *lt.add(idx);
             }
             if e & F_LIT != 0 {
-                self.bitbuf >>= e & 0xff;
-                self.bitcnt -= e & 0xff;
+                // (The first of two alone: the second may lie past the end.)
+                self.bitbuf >>= e >> 24 & 31;
+                self.bitcnt -= e >> 24 & 31;
                 if self.overrun() {
                     return Err(Error::Truncated);
                 }
-                *optr.add(out.pos) = T::lit((e >> 16) as u8);
+                *optr.add(out.pos) = T::lit((e >> 8) as u8);
                 out.pos += 1;
                 continue;
             }

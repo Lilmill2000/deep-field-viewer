@@ -1,0 +1,900 @@
+open 300 200 8 photo.jpg
+save_as new|jpeg|=	ask Save as|=|photo.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.jpg\n300 × 200 px|95|-|Opens everywhere. What print labs expect.	save new.jpg|jpeg|save|95|0|auto|0|-|-|0|-
+save_as =|jpeg|=	ask Save as|=|photo.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+save_as =|png|=	ask Save as|=|photo.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+save_as =|png|=	ask Save as|=|photo.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+save_as new|tiff|=	ask Save as|=|photo.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save new.tif|tiff|save|90|0|auto|0|-|-|0|-
+save_as =|tiff|=	ask Save as|=|photo.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save photo.tif|tiff|save|90|0|auto|0|-|-|0|-
+save_as new|webp|=	ask Save as|=|photo.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as WebP|new.webp\n300 × 200 px|90|0|Small files for the web. At most 16,383 px a side; lossy at most 150 megapixels.	save new.webp|webp|save|90|0|auto|0|-|-|0|-
+save_as =|webp|=	ask Save as|=|photo.webp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|*WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as WebP|photo.webp\n300 × 200 px|90|0|Small files for the web. At most 16,383 px a side; lossy at most 150 megapixels.	save photo.webp|webp|save|90|0|auto|0|-|-|0|-
+save_as new|jxl|=	ask Save as|=|photo.webp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|*WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|new.jxl\n300 × 200 px|90|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save new.jxl|jxl|save|90|0|auto|0|-|-|0|-
+save_as =|jxl|=	ask Save as|=|photo.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|photo.jxl\n300 × 200 px|90|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save photo.jxl|jxl|save|90|0|auto|0|-|-|0|-
+save_as new|avif|=	ask Save as|=|photo.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|new.avif\n300 × 200 px|90|0|Very small files. Slow to write.	save new.avif|avif|save|90|0|auto|0|-|-|0|-
+save_as =|avif|=	ask Save as|=|photo.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|photo.avif\n300 × 200 px|90|0|Very small files. Slow to write.	save photo.avif|avif|save|90|0|auto|0|-|-|0|-
+save_as new|jp2|=	ask Save as|=|photo.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG 2000|new.jp2\n300 × 200 px|90|0|Used in archives, cinema and medical imaging.	save new.jp2|jp2|save|90|0|auto|0|-|-|0|-
+save_as =|jp2|=	ask Save as|=|photo.jp2|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|*JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG 2000|photo.jp2\n300 × 200 px|90|0|Used in archives, cinema and medical imaging.	save photo.jp2|jp2|save|90|0|auto|0|-|-|0|-
+save_as new|gif|=	ask Save as|=|photo.jp2|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|*JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save new.gif|gif|save|90|0|auto|0|-|-|0|-
+save_as =|gif|=	ask Save as|=|photo.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save photo.gif|gif|save|90|0|auto|0|-|-|0|-
+save_as new|bmp|=	ask Save as|=|photo.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save new.bmp|bmp|save|90|0|auto|0|-|-|0|-
+save_as =|bmp|=	ask Save as|=|photo.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save photo.bmp|bmp|save|90|0|auto|0|-|-|0|-
+save_as new|tga|=	ask Save as|=|photo.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save new.tga|tga|save|90|0|auto|0|-|-|0|-
+save_as =|tga|=	ask Save as|=|photo.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save photo.tga|tga|save|90|0|auto|0|-|-|0|-
+save_as new|qoi|=	ask Save as|=|photo.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save new.qoi|qoi|save|90|0|auto|0|-|-|0|-
+save_as =|qoi|=	ask Save as|=|photo.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save photo.qoi|qoi|save|90|0|auto|0|-|-|0|-
+save_as new|ppm|=	ask Save as|=|photo.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save new.ppm|ppm|save|90|0|auto|0|-|-|0|-
+save_as =|ppm|=	ask Save as|=|photo.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save photo.ppm|ppm|save|90|0|auto|0|-|-|0|-
+save_as new|fits|=	ask Save as|=|photo.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save new.fits|fits|save|90|0|auto|0|-|-|0|-
+save_as =|fits|=	ask Save as|=|photo.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save photo.fits|fits|save|90|0|auto|0|-|-|0|-
+save_as new|pdf|=	ask Save as|=|photo.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|new.pdf\n300 × 200 px|95|-|A single page at the size and PPI chosen.	save new.pdf|pdf|save|95|0|auto|0|-|-|0|-
+save_as =|pdf|=	ask Save as|=|photo.pdf|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|*PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|photo.pdf\n300 × 200 px|95|-|A single page at the size and PPI chosen.	save photo.pdf|pdf|save|95|0|auto|0|-|-|0|-
+save_as new|ico|=	ask Save as|=|photo.pdf|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|*PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save new.ico|ico|save|90|0|auto|0|-|-|0|-
+save_as =|ico|=	ask Save as|=|photo.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	save photo.ico|ico|save|90|0|auto|0|-|-|0|-
+save_as n.jpg|png|no	ask Save as|=|photo.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	options Save as JPEG|n.jpg\n300 × 200 px|95|-|Opens everywhere. What print labs expect.
+save_as n.jpg|png|55 1	ask Save as|=|photo.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	options Save as JPEG|n.jpg\n300 × 200 px|95|-|Opens everywhere. What print labs expect.	save n.jpg|jpeg|save|55|0|auto|0|-|-|0|-
+save_as n.jpg|png|=	ask Save as|=|photo.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|n.jpg\n300 × 200 px|55|-|Opens everywhere. What print labs expect.	save n.jpg|jpeg|save|55|0|auto|0|-|-|0|-
+save_as n.webp|png|no	ask Save as|=|photo.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as WebP|n.webp\n300 × 200 px|90|0|Small files for the web. At most 16,383 px a side; lossy at most 150 megapixels.
+save_as n.webp|png|55 1	ask Save as|=|photo.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as WebP|n.webp\n300 × 200 px|90|0|Small files for the web. At most 16,383 px a side; lossy at most 150 megapixels.	save n.webp|webp|save|55|1|auto|0|-|-|0|-
+save_as n.webp|png|=	ask Save as|=|photo.webp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|*WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as WebP|n.webp\n300 × 200 px|55|1|Small files for the web. At most 16,383 px a side; lossy at most 150 megapixels.	save n.webp|webp|save|55|1|auto|0|-|-|0|-
+save_as n.jxl|png|no	ask Save as|=|photo.webp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|*WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|n.jxl\n300 × 200 px|90|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.
+save_as n.jxl|png|55 1	ask Save as|=|photo.webp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|*WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|n.jxl\n300 × 200 px|90|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save n.jxl|jxl|save|55|1|auto|0|-|-|0|-
+save_as n.jxl|png|=	ask Save as|=|photo.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|n.jxl\n300 × 200 px|55|1|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save n.jxl|jxl|save|55|1|auto|0|-|-|0|-
+save_as n.avif|png|no	ask Save as|=|photo.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|n.avif\n300 × 200 px|90|0|Very small files. Slow to write.
+save_as n.avif|png|55 1	ask Save as|=|photo.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|n.avif\n300 × 200 px|90|0|Very small files. Slow to write.	save n.avif|avif|save|55|1|auto|0|-|-|0|-
+save_as n.avif|png|=	ask Save as|=|photo.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|n.avif\n300 × 200 px|55|1|Very small files. Slow to write.	save n.avif|avif|save|55|1|auto|0|-|-|0|-
+save_as n.jp2|png|no	ask Save as|=|photo.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG 2000|n.jp2\n300 × 200 px|90|0|Used in archives, cinema and medical imaging.
+save_as n.jp2|png|55 1	ask Save as|=|photo.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG 2000|n.jp2\n300 × 200 px|90|0|Used in archives, cinema and medical imaging.	save n.jp2|jp2|save|55|1|auto|0|-|-|0|-
+save_as n.jp2|png|=	ask Save as|=|photo.jp2|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|*JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG 2000|n.jp2\n300 × 200 px|55|1|Used in archives, cinema and medical imaging.	save n.jp2|jp2|save|55|1|auto|0|-|-|0|-
+save_as n.pdf|png|no	ask Save as|=|photo.jp2|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|*JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|n.pdf\n300 × 200 px|95|-|A single page at the size and PPI chosen.
+save_as n.pdf|png|55 1	ask Save as|=|photo.jp2|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|*JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|n.pdf\n300 × 200 px|95|-|A single page at the size and PPI chosen.	save n.pdf|pdf|save|55|0|auto|0|-|-|0|-
+save_as n.pdf|png|=	ask Save as|=|photo.pdf|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|*PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|n.pdf\n300 × 200 px|55|-|A single page at the size and PPI chosen.	save n.pdf|pdf|save|55|0|auto|0|-|-|0|-
+format jpeg
+export =	ask Export|=|photo_export.jpg|JPEG (*.jpg)	save photo_export.jpg|jpeg|whole|55|0|auto|0|-|-|0|-
+format png
+export =	ask Export|=|photo.png|PNG (lossless) (*.png)	save photo.png|png|whole|90|0|auto|0|-|-|0|-
+format tiff
+export =	ask Export|=|photo.tif|TIFF (lossless, LZW) (*.tif)	save photo.tif|tiff|whole|90|0|auto|0|-|-|0|-
+format webp
+export =	ask Export|=|photo.webp|WebP (*.webp)	save photo.webp|webp|whole|55|1|auto|0|-|-|0|-
+format jxl
+export =	ask Export|=|photo.jxl|JPEG XL (*.jxl)	save photo.jxl|jxl|whole|55|1|auto|0|-|-|0|-
+format avif
+export =	ask Export|=|photo.avif|AVIF (*.avif)	save photo.avif|avif|whole|55|1|auto|0|-|-|0|-
+format jp2
+export =	ask Export|=|photo.jp2|JPEG 2000 (*.jp2)	save photo.jp2|jp2|whole|55|1|auto|0|-|-|0|-
+format gif
+export =	ask Export|=|photo.gif|GIF (256 colours) (*.gif)	save photo.gif|gif|whole|90|0|auto|0|-|-|0|-
+format bmp
+export =	ask Export|=|photo.bmp|BMP (uncompressed) (*.bmp)	save photo.bmp|bmp|whole|90|0|auto|0|-|-|0|-
+format tga
+export =	ask Export|=|photo.tga|TGA (uncompressed) (*.tga)	save photo.tga|tga|whole|90|0|auto|0|-|-|0|-
+format qoi
+export =	ask Export|=|photo.qoi|QOI (lossless, fast) (*.qoi)	save photo.qoi|qoi|whole|90|0|auto|0|-|-|0|-
+format ppm
+export =	ask Export|=|photo.ppm|PPM (uncompressed) (*.ppm)	save photo.ppm|ppm|whole|90|0|auto|0|-|-|0|-
+format fits
+export =	ask Export|=|photo.fits|FITS (astronomy) (*.fits)	save photo.fits|fits|whole|90|0|auto|0|-|-|0|-
+format pdf
+export =	ask Export|=|photo.pdf|PDF (one page) (*.pdf)	save photo.pdf|pdf|whole|55|0|auto|0|-|-|0|-
+format ico
+export =	ask Export|=|photo.ico|ICO (Windows icon) (*.ico)	save photo.ico|ico|whole|90|0|auto|0|-|-|0|-
+open 16384 2 8 wide.tif
+save_as =|webp|90 1	ask Save as|=|wide.pdf|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|*PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|wide.pdf\n16,384 × 2 px|55|-|A single page at the size and PPI chosen.	save wide.pdf|pdf|save|90|0|auto|0|-|-|0|-
+save_as w.webp|webp|90 0	ask Save as|=|wide.pdf|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|*PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box WebP can't hold more than 16,383 px on a side (this is 16,384 x 2). Use TIFF or PNG, or a smaller size.
+screen 100|90
+export 	ask Export|=|wide.ico|ICO (Windows icon) (*.ico)
+scale 50
+print 1|3
+mode screen
+print 1|1
+save_as x.tif|ppm|no	ask Save as|=|wide.pdf|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|*PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.tif|tiff|save|90|0|auto|0|-|-|0|-
+save_as =|jpeg|=	ask Save as|=|wide.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+open 64 64 16 M31.tif
+export new.ico	ask Export|=|M31.ico|ICO (Windows icon) (*.ico)	save new.ico|ico|whole|90|0|auto|0|-|-|0|-
+save_as new.JPG|qoi|=	ask Save as|=|M31.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.JPG\n64 × 64 px\nThe 16-bit original is saved with 8 bits per channel.|55|-|Opens everywhere. What print labs expect.	save new.JPG|jpeg|save|55|0|auto|0|-|-|0|-
+export M31.tif	ask Export|=|M31.ico|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+open 2 65501 8 high.webp
+ppi nothing
+save_as high.webp|ppm|=	ask Save as|=|high.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+save_as a new one|png|64 0	ask Save as|=|high.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save a new one.png|png|save|90|0|auto|0|-|-|0|-
+ppi Native (no resampling)
+scale 100
+export =	ask Export|=|high.ico|ICO (Windows icon) (*.ico)	save high.ico|ico|whole|90|0|auto|0|-|-|0|-
+save_as new.JPG|bmp|=	ask Save as|=|high.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box JPEG can't hold more than 65,500 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+format webp
+srgb 0
+srgb 1
+save_as x.tif|bmp|no	ask Save as|=|high.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.tif|tiff|save|90|0|auto|0|-|-|0|-
+export =	box WebP can't hold more than 16,383 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+save_as =|png|no	ask Save as|=|high.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save high.tif|tiff|save|90|0|auto|0|-|-|0|-
+export high.webp	box WebP can't hold more than 16,383 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+save_as p.pdf|pdf|=	ask Save as|=|high.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box PDF can't hold more than 65,500 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+format avif
+export new.avif	box AVIF can't hold more than 16,384 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+print 8|3
+export new.avif	box AVIF can't hold more than 16,384 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+export NEW.AVIF	box AVIF can't hold more than 16,384 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+format jp2
+srgb 1
+save_as z.webp|gif|=	ask Save as|=|high.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box WebP can't hold more than 16,383 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+crop 1
+export high.webp	ask Export|=|high_100x90.jp2|JPEG 2000 (*.jp2)	box Pick a different name: that would overwrite the original.
+save_as x.TIFF|ico|86 1	ask Save as|=|high.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.TIFF|tiff|save|90|0|auto|0|-|-|0|-
+format tiff
+ppi Native (no resampling)
+export HIGH.WEBP	ask Export|=|high_100x90.tif|TIFF (lossless, LZW) (*.tif)	box Pick a different name: that would overwrite the original.
+print 1|1
+save_as a new one|bmp|97 1	ask Save as|=|high.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box BMP can't hold more than 32,767 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+save_as =|jxl|no	ask Save as|=|high.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save high.tif|tiff|save|90|0|auto|0|-|-|0|-
+save_as Ünï 猫|gif|22 0	ask Save as|=|high.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save Ünï 猫.gif|gif|save|90|0|auto|0|-|-|0|-
+save_as o.qoi|bmp|62 1	ask Save as|=|high.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save o.qoi|qoi|save|90|0|auto|0|-|-|0|-
+save_as =|tga|34 0	ask Save as|=|high.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save high.qoi|qoi|save|90|0|auto|0|-|-|0|-
+print 8|3
+export =	ask Export|=|high_100x90.tif|TIFF (lossless, LZW) (*.tif)	save high_100x90.tif|tiff|screen|90|0|srgb|0|1 32750.5 2 1.7999999999999998|100 90|0|96
+save_as HIGH.WEBP|gif|=	ask Save as|=|high.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+print 1|1
+save_as new.JPG|webp|=	ask Save as|=|high.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box JPEG can't hold more than 65,500 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+screen 150|480
+format gif
+open 2 65501 8 high.webp
+save_as a.avif|tiff|no	ask Save as|=|high.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box AVIF can't hold more than 16,384 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+export NEW.GIF	ask Export|=|high_150x480.gif|GIF (256 colours) (*.gif)	save NEW.GIF|gif|screen|90|0|srgb|0|1 32750.5 2 6.4|150 480|0|96
+save_as a.avif|tga|no	ask Save as|=|high.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box AVIF can't hold more than 16,384 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+export HIGH.WEBP	ask Export|=|high_150x480.gif|GIF (256 colours) (*.gif)	box Pick a different name: that would overwrite the original.
+scale 37
+export NEW.GIF	ask Export|=|high_150x480.gif|GIF (256 colours) (*.gif)	save NEW.GIF|gif|screen|90|0|srgb|0|1 32750.5 2 6.4|150 480|0|96
+format png
+mode print
+save_as t.tga|jxl|=	ask Save as|=|high.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save t.tga|tga|save|90|0|auto|0|-|-|0|-
+open 2 65501 8 high.webp
+save_as g.gif|png|=	ask Save as|=|high.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save g.gif|gif|save|90|0|auto|0|-|-|0|-
+export =	ask Export|=|high_1x1in_2ppi.png|PNG (lossless) (*.png)	save high_1x1in_2ppi.png|png|print|90|0|srgb|0|1 32750.5 2 2|2 2|0|2
+export =	ask Export|=|high_1x1in_2ppi.png|PNG (lossless) (*.png)	save high_1x1in_2ppi.png|png|print|90|0|srgb|0|1 32750.5 2 2|2 2|0|2
+print 1|1
+save_as p.pdf|gif|27 1	ask Save as|=|high.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box PDF can't hold more than 65,500 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+save_as g.gif|jxl|=	ask Save as|=|high.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save g.gif|gif|save|90|0|auto|0|-|-|0|-
+scale 100
+crop 1
+save_as v1.2|ppm|80 1	ask Save as|=|high.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save v1.2.ppm|ppm|save|90|0|auto|0|-|-|0|-
+ppi 300
+export =	ask Export|=|high_1x1in_300ppi.png|PNG (lossless) (*.png)	save high_1x1in_300ppi.png|png|print|90|0|srgb|0|1 32750.5 2 2|300 300|0|300
+screen 100|480
+export =	ask Export|=|high_1x1in_300ppi.png|PNG (lossless) (*.png)	save high_1x1in_300ppi.png|png|print|90|0|srgb|0|1 32750.5 2 2|300 300|0|300
+save_as v1.2|ico|=	ask Save as|=|high.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save v1.2.ico|ico|save|90|0|auto|0|-|-|0|-
+export 	ask Export|=|high_1x1in_300ppi.png|PNG (lossless) (*.png)
+save_as p.pdf|tiff|=	ask Save as|=|high.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	box PDF can't hold more than 65,500 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+save_as new|jp2|=	ask Save as|=|high.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	options Save as JPEG 2000|new.jp2\n2 × 65,501 px|55|1|Used in archives, cinema and medical imaging.	save new.jp2|jp2|save|55|1|auto|0|-|-|0|-
+screen 20|480
+crop 1
+export =	ask Export|=|high_1x1in_300ppi.png|PNG (lossless) (*.png)	save high_1x1in_300ppi.png|png|print|90|0|srgb|0|1 32750.5 2 2|300 300|0|300
+print 8|3
+save_as a new one|jpeg|42 0	ask Save as|=|high.jp2|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|*JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box JPEG can't hold more than 65,500 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+open 300 200 8 photo.jpg
+export new.png	ask Export|=|photo_8x3in_300ppi.png|PNG (lossless) (*.png)	save new.png|png|print|90|0|srgb|0|150 100 300 112.5|2400 900|0|300
+export =	ask Export|=|photo_8x3in_300ppi.png|PNG (lossless) (*.png)	save photo_8x3in_300ppi.png|png|print|90|0|srgb|0|150 100 300 112.5|2400 900|0|300
+save_as new.JPG|qoi|=	ask Save as|=|photo.jp2|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|*JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.JPG\n300 × 200 px|55|-|Opens everywhere. What print labs expect.	save new.JPG|jpeg|save|55|0|auto|0|-|-|0|-
+export =	ask Export|=|photo_8x3in_300ppi.png|PNG (lossless) (*.png)	save photo_8x3in_300ppi.png|png|print|90|0|srgb|0|150 100 300 112.5|2400 900|0|300
+save_as q.jxl|fits|35 1	ask Save as|=|photo.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|q.jxl\n300 × 200 px|55|1|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save q.jxl|jxl|save|35|1|auto|0|-|-|0|-
+crop 1
+open 200 300 8 a.b.c.png
+save_as a.avif|png|=	ask Save as|=|a.b.c.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|a.avif\n200 × 300 px|55|1|Very small files. Slow to write.	save a.avif|avif|save|55|1|auto|0|-|-|0|-
+export NEW.PNG	ask Export|=|a.b.c_3x8in_300ppi.png|PNG (lossless) (*.png)	save NEW.PNG|png|print|90|0|srgb|0|100 150 112.5 300|900 2400|0|300
+export =	ask Export|=|a.b.c_3x8in_300ppi.png|PNG (lossless) (*.png)	save a.b.c_3x8in_300ppi.png|png|print|90|0|srgb|0|100 150 112.5 300|900 2400|0|300
+save_as p.pdf|tiff|no	ask Save as|=|a.b.c.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|p.pdf\n200 × 300 px|90|-|A single page at the size and PPI chosen.
+screen 150|20
+export NEW.PNG	ask Export|=|a.b.c_3x8in_300ppi.png|PNG (lossless) (*.png)	save NEW.PNG|png|print|90|0|srgb|0|100 150 112.5 300|900 2400|0|300
+put 13 18 0
+export =	ask Export|=|a.b.c_3x8in_300ppi.png|PNG (lossless) (*.png)	save a.b.c_3x8in_300ppi.png|png|print|90|0|srgb|0|100 150 13 18|900 2400|0|300
+save_as a.b.c.png|jpeg|84 0	ask Save as|=|a.b.c.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+export new.png	ask Export|=|a.b.c_3x8in_300ppi.png|PNG (lossless) (*.png)	save new.png|png|print|90|0|srgb|0|100 150 13 18|900 2400|0|300
+crop 1
+export =	ask Export|=|a.b.c_3x8in_300ppi.png|PNG (lossless) (*.png)	save a.b.c_3x8in_300ppi.png|png|print|90|0|srgb|0|100 150 13 18|900 2400|0|300
+save_as t.tga|avif|=	ask Save as|=|a.b.c.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save t.tga|tga|save|90|0|auto|0|-|-|0|-
+format bmp
+save_as q.jxl|ppm|31 0	ask Save as|=|a.b.c.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|q.jxl\n200 × 300 px|35|1|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save q.jxl|jxl|save|31|0|auto|0|-|-|0|-
+save_as a.avif|webp|=	ask Save as|=|a.b.c.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|a.avif\n200 × 300 px|55|1|Very small files. Slow to write.	save a.avif|avif|save|55|1|auto|0|-|-|0|-
+srgb 0
+export new.bmp	ask Export|=|a.b.c_3x8in_300ppi.bmp|BMP (uncompressed) (*.bmp)	save new.bmp|bmp|print|90|0|auto|0|100 150 13 18|900 2400|0|300
+put 19 9 0
+export =	ask Export|=|a.b.c_3x8in_300ppi.bmp|BMP (uncompressed) (*.bmp)	save a.b.c_3x8in_300ppi.bmp|bmp|print|90|0|auto|0|100 150 19 9|900 2400|0|300
+scale 200
+export 	ask Export|=|a.b.c_3x8in_300ppi.bmp|BMP (uncompressed) (*.bmp)
+ppi 300
+export =	ask Export|=|a.b.c_3x8in_300ppi.bmp|BMP (uncompressed) (*.bmp)	save a.b.c_3x8in_300ppi.bmp|bmp|print|90|0|auto|0|100 150 19 9|900 2400|0|300
+crop 0
+save_as a.avif|avif|=	ask Save as|=|a.b.c.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|a.avif\n200 × 300 px|55|1|Very small files. Slow to write.	save a.avif|avif|save|55|1|auto|0|-|-|0|-
+export NEW.BMP	ask Export|=|a.b.c.bmp|BMP (uncompressed) (*.bmp)	save NEW.BMP|bmp|whole|90|0|auto|0|-|-|0|-
+ppi 72
+export =	ask Export|=|a.b.c.bmp|BMP (uncompressed) (*.bmp)	save a.b.c.bmp|bmp|whole|90|0|auto|0|-|-|0|-
+mode screen
+export new.bmp	ask Export|=|a.b.c.bmp|BMP (uncompressed) (*.bmp)	save new.bmp|bmp|whole|90|0|auto|0|-|-|0|-
+crop 1
+screen 20|90
+open 200 300 8 a.b.c.png
+open 16384 2 8 wide.tif
+format qoi
+screen 640|90
+save_as x.TIFF|webp|16 0	ask Save as|=|wide.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.TIFF|tiff|save|90|0|auto|0|-|-|0|-
+export NEW.QOI	ask Export|=|wide_640x90.qoi|QOI (lossless, fast) (*.qoi)	save NEW.QOI|qoi|screen|90|0|auto|0|8192 1 14.222222222222221 2|640 90|0|96
+export =	ask Export|=|wide_640x90.qoi|QOI (lossless, fast) (*.qoi)	save wide_640x90.qoi|qoi|screen|90|0|auto|0|8192 1 14.222222222222221 2|640 90|0|96
+ppi 300
+export =	ask Export|=|wide_640x90.qoi|QOI (lossless, fast) (*.qoi)	save wide_640x90.qoi|qoi|screen|90|0|auto|0|8192 1 14.222222222222221 2|640 90|0|96
+export =	ask Export|=|wide_640x90.qoi|QOI (lossless, fast) (*.qoi)	save wide_640x90.qoi|qoi|screen|90|0|auto|0|8192 1 14.222222222222221 2|640 90|0|96
+scale 50
+ppi 300
+save_as =|png|=	ask Save as|=|wide.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+crop 1
+format ppm
+ppi 10
+open 30 20 16 Ünï 猫.tiff
+save_as i.ico|ico|no	ask Save as|=|Ünï 猫.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save i.ico|ico|save|90|0|auto|0|-|-|0|-
+screen 150|20
+put 12 12 15
+save_as o.qoi|ppm|no	ask Save as|=|Ünï 猫.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	save o.qoi|qoi|save|90|0|auto|0|-|-|0|-
+save_as =|tga|no	ask Save as|=|Ünï 猫.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save Ünï 猫.qoi|qoi|save|90|0|auto|0|-|-|0|-
+put 9 17 -7.25
+open 99 101 8 no_ending
+print 2.5|3
+export no_ending	ask Export|=|no_ending_150x20.ppm|PPM (uncompressed) (*.ppm)	box Pick a different name: that would overwrite the original.
+put 15 14 0
+open 120 80 8 X.JPG
+mode screen
+save_as q.jxl|jp2|=	ask Save as|=|X.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|q.jxl\n120 × 80 px|31|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save q.jxl|jxl|save|31|0|auto|0|-|-|0|-
+put 9 17 0
+crop 0
+save_as new.JPG|png|43 0	ask Save as|=|X.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.JPG\n120 × 80 px|55|-|Opens everywhere. What print labs expect.	save new.JPG|jpeg|save|43|0|auto|0|-|-|0|-
+save_as new.JPG|jp2|no	ask Save as|=|X.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.JPG\n120 × 80 px|43|-|Opens everywhere. What print labs expect.
+open 200 300 8 a.b.c.png
+save_as o.qoi|tiff|no	ask Save as|=|a.b.c.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save o.qoi|qoi|save|90|0|auto|0|-|-|0|-
+export a.b.c.png	ask Export|=|a.b.c.ppm|PPM (uncompressed) (*.ppm)	box Pick a different name: that would overwrite the original.
+ppi 10
+export new.ppm	ask Export|=|a.b.c.ppm|PPM (uncompressed) (*.ppm)	save new.ppm|ppm|whole|90|0|auto|0|-|-|0|-
+save_as a.avif|fits|6 1	ask Save as|=|a.b.c.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|a.avif\n200 × 300 px|55|1|Very small files. Slow to write.	save a.avif|avif|save|6|1|auto|0|-|-|0|-
+export 	ask Export|=|a.b.c.ppm|PPM (uncompressed) (*.ppm)
+export 	ask Export|=|a.b.c.ppm|PPM (uncompressed) (*.ppm)
+open 120 80 8 X.JPG
+save_as x.TIFF|jxl|=	ask Save as|=|X.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.TIFF|tiff|save|90|0|auto|0|-|-|0|-
+save_as x.tif|jpeg|=	ask Save as|=|X.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.tif|tiff|save|90|0|auto|0|-|-|0|-
+save_as b.bmp|webp|no	ask Save as|=|X.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save b.bmp|bmp|save|90|0|auto|0|-|-|0|-
+srgb 1
+open 300 200 8 photo.jpg
+ppi 300
+save_as |bmp|=	ask Save as|=|photo.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)
+export PHOTO.JPG	ask Export|=|photo.ppm|PPM (uncompressed) (*.ppm)	box Pick a different name: that would overwrite the original.
+save_as i.ico|gif|=	ask Save as|=|photo.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save i.ico|ico|save|90|0|auto|0|-|-|0|-
+crop 1
+srgb 0
+export =	ask Export|=|photo_150x20.ppm|PPM (uncompressed) (*.ppm)	save photo_150x20.ppm|ppm|screen|90|0|auto|0|150 100 300 40|150 20|0|96
+save_as o.qoi|tiff|no	ask Save as|=|photo.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	save o.qoi|qoi|save|90|0|auto|0|-|-|0|-
+put 13 18 15
+put 9 14 0
+save_as g.gif|jp2|=	ask Save as|=|photo.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save g.gif|gif|save|90|0|auto|0|-|-|0|-
+ppi Native (no resampling)
+export =	ask Export|=|photo_150x20.ppm|PPM (uncompressed) (*.ppm)	save photo_150x20.ppm|ppm|screen|90|0|auto|0|150 100 9 14|150 20|0|96
+mode screen
+format fits
+screen 100|90
+open 120 80 8 X.JPG
+save_as q.jxl|pdf|no	ask Save as|=|X.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|q.jxl\n120 × 80 px|31|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.
+srgb 0
+scale 200
+put 18 18 0
+scale 200
+save_as a new one|jxl|79 0	ask Save as|=|X.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|a new one.jxl\n120 × 80 px|31|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save a new one.jxl|jxl|save|79|0|auto|0|-|-|0|-
+open 200 300 8 a.b.c.png
+open 120 80 8 X.JPG
+open 64 64 16 M31.tif
+save_as Ünï 猫|ppm|41 1	ask Save as|=|M31.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save Ünï 猫.ppm|ppm|save|90|0|auto|0|-|-|0|-
+export =	ask Export|=|M31_100x90.fits|FITS (astronomy) (*.fits)	save M31_100x90.fits|fits|screen|90|0|auto|0|32 32 64 57.599999999999994|100 90|0|96
+export 	ask Export|=|M31_100x90.fits|FITS (astronomy) (*.fits)
+save_as new.JPG|qoi|=	ask Save as|=|M31.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.JPG\n64 × 64 px\nThe 16-bit original is saved with 8 bits per channel.|43|-|Opens everywhere. What print labs expect.	save new.JPG|jpeg|save|43|0|auto|0|-|-|0|-
+format fits
+export =	ask Export|=|M31_100x90.fits|FITS (astronomy) (*.fits)	save M31_100x90.fits|fits|screen|90|0|auto|0|32 32 64 57.599999999999994|100 90|0|96
+export m31.tif	ask Export|=|M31_100x90.fits|FITS (astronomy) (*.fits)	box Pick a different name: that would overwrite the original.
+export =	ask Export|=|M31_100x90.fits|FITS (astronomy) (*.fits)	save M31_100x90.fits|fits|screen|90|0|auto|0|32 32 64 57.599999999999994|100 90|0|96
+open 99 101 8 no_ending
+put 14 9 0
+save_as q.jxl|jpeg|=	ask Save as|=|no_ending.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|q.jxl\n99 × 101 px|79|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save q.jxl|jxl|save|79|0|auto|0|-|-|0|-
+save_as no_ending|jp2|=	ask Save as|=|no_ending.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG 2000|no_ending.jp2\n99 × 101 px|55|1|Used in archives, cinema and medical imaging.	save no_ending.jp2|jp2|save|55|1|auto|0|-|-|0|-
+open 120 80 8 X.JPG
+save_as Ünï 猫|bmp|95 1	ask Save as|=|X.jp2|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|*JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save Ünï 猫.bmp|bmp|save|90|0|auto|0|-|-|0|-
+export new.fits	ask Export|=|X_100x90.fits|FITS (astronomy) (*.fits)	save new.fits|fits|screen|90|0|auto|0|60 40 88.8888888888889 80|100 90|0|96
+format jxl
+save_as Ünï 猫|webp|no	ask Save as|=|X.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as WebP|Ünï 猫.webp\n120 × 80 px|55|1|Small files for the web. At most 16,383 px a side; lossy at most 150 megapixels.
+crop 1
+quality 46 1
+mode screen
+export =	ask Export|=|X_100x90.jxl|JPEG XL (*.jxl)	save X_100x90.jxl|jxl|screen|46|1|auto|0|60 40 88.8888888888889 80|100 90|0|96
+screen 640|20
+print 1|1
+save_as =|tga|59 0	ask Save as|=|X.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save X.bmp|bmp|save|90|0|auto|0|-|-|0|-
+format png
+export 	ask Export|=|X_640x20.png|PNG (lossless) (*.png)
+ppi 72
+save_as X.JPG|webp|=	ask Save as|=|X.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+export =	ask Export|=|X_640x20.png|PNG (lossless) (*.png)	save X_640x20.png|png|screen|90|0|auto|0|60 40 120 3.75|640 20|0|96
+save_as f.fits|jxl|=	ask Save as|=|X.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save f.fits|fits|save|90|0|auto|0|-|-|0|-
+export 	ask Export|=|X_640x20.png|PNG (lossless) (*.png)
+save_as =|bmp|=	ask Save as|=|X.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save X.fits|fits|save|90|0|auto|0|-|-|0|-
+open 64 64 16 M31.tif
+export =	ask Export|=|M31_640x20.png|PNG (lossless) (*.png)	save M31_640x20.png|png|screen|90|0|auto|0|32 32 64 2|640 20|0|96
+srgb 1
+open 300 200 8 photo.jpg
+export =	ask Export|=|photo_640x20.png|PNG (lossless) (*.png)	save photo_640x20.png|png|screen|90|0|srgb|0|150 100 300 9.375|640 20|0|96
+format jpeg
+crop 0
+save_as y.png|ico|=	ask Save as|=|photo.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save y.png|png|save|90|0|auto|0|-|-|0|-
+export =	ask Export|=|photo_export.jpg|JPEG (*.jpg)	save photo_export.jpg|jpeg|whole|43|0|srgb|0|-|-|0|-
+screen 640|480
+export 	ask Export|=|photo_export.jpg|JPEG (*.jpg)
+export =	ask Export|=|photo_export.jpg|JPEG (*.jpg)	save photo_export.jpg|jpeg|whole|43|0|srgb|0|-|-|0|-
+ppi nothing
+export photo.jpg	ask Export|=|photo_export.jpg|JPEG (*.jpg)	box Pick a different name: that would overwrite the original.
+crop 0
+srgb 0
+save_as f.fits|tga|=	ask Save as|=|photo.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save f.fits|fits|save|90|0|auto|0|-|-|0|-
+srgb 1
+export =	ask Export|=|photo_export.jpg|JPEG (*.jpg)	save photo_export.jpg|jpeg|whole|43|0|srgb|0|-|-|0|-
+save_as =|tiff|no	ask Save as|=|photo.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save photo.fits|fits|save|90|0|auto|0|-|-|0|-
+save_as i.ico|bmp|=	ask Save as|=|photo.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save i.ico|ico|save|90|0|auto|0|-|-|0|-
+crop 0
+save_as new.jpeg|jp2|48 0	ask Save as|=|photo.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	options Save as JPEG|new.jpeg\n300 × 200 px|43|-|Opens everywhere. What print labs expect.	save new.jpeg|jpeg|save|48|0|auto|0|-|-|0|-
+export =	ask Export|=|photo_export.jpg|JPEG (*.jpg)	save photo_export.jpg|jpeg|whole|48|0|srgb|0|-|-|0|-
+save_as Ünï 猫|ppm|no	ask Save as|=|photo.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save Ünï 猫.ppm|ppm|save|90|0|auto|0|-|-|0|-
+scale 200
+save_as f.fits|bmp|=	ask Save as|=|photo.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save f.fits|fits|save|90|0|auto|0|-|-|0|-
+export =	ask Export|=|photo_export.jpg|JPEG (*.jpg)	save photo_export.jpg|jpeg|whole|48|0|srgb|0|-|-|0|-
+format jpeg
+open 200 300 8 a.b.c.png
+export A.B.C.PNG	ask Export|=|a.b.c.jpg|JPEG (*.jpg)	box Pick a different name: that would overwrite the original.
+save_as i.ico|ico|=	ask Save as|=|a.b.c.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save i.ico|ico|save|90|0|auto|0|-|-|0|-
+export a.b.c.png	ask Export|=|a.b.c.jpg|JPEG (*.jpg)	box Pick a different name: that would overwrite the original.
+print 1|3
+save_as q.jxl|webp|=	ask Save as|=|a.b.c.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	options Save as JPEG XL|q.jxl\n200 × 300 px|46|1|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save q.jxl|jxl|save|46|1|auto|0|-|-|0|-
+quality 4 0
+format tga
+format bmp
+srgb 1
+open 16384 2 8 wide.tif
+export =	ask Export|=|wide.bmp|BMP (uncompressed) (*.bmp)	save wide.bmp|bmp|whole|90|0|srgb|0|-|-|0|-
+mode print
+save_as =|pdf|27 0	ask Save as|=|wide.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|wide.jxl\n16,384 × 2 px|46|1|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save wide.jxl|jxl|save|27|0|auto|0|-|-|0|-
+save_as new.jpeg|fits|=	ask Save as|=|wide.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.jpeg\n16,384 × 2 px|4|-|Opens everywhere. What print labs expect.	save new.jpeg|jpeg|save|4|0|auto|0|-|-|0|-
+print 2.5|3
+export =	ask Export|=|wide.bmp|BMP (uncompressed) (*.bmp)	save wide.bmp|bmp|whole|90|0|srgb|0|-|-|0|-
+open 64 64 16 M31.tif
+export new.bmp	ask Export|=|M31.bmp|BMP (uncompressed) (*.bmp)	save new.bmp|bmp|whole|90|0|srgb|0|-|-|0|-
+mode free
+format tiff
+open 30 20 16 Ünï 猫.tiff
+save_as t.tga|tga|=	ask Save as|=|Ünï 猫.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save t.tga|tga|save|90|0|auto|0|-|-|0|-
+save_as i.ico|jp2|92 1	ask Save as|=|Ünï 猫.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save i.ico|ico|save|90|0|auto|0|-|-|0|-
+export =	ask Export|=|Ünï 猫.tif|TIFF (lossless, LZW) (*.tif)	save Ünï 猫.tif|tiff|whole|90|0|srgb|0|-|-|0|-
+screen 100|20
+save_as a.avif|webp|=	ask Save as|=|Ünï 猫.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	options Save as AVIF|a.avif\n30 × 20 px\nThe 16-bit original is saved with 8 bits per channel.|6|1|Very small files. Slow to write.	save a.avif|avif|save|6|1|auto|0|-|-|0|-
+format jp2
+save_as t.tga|gif|no	ask Save as|=|Ünï 猫.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save t.tga|tga|save|90|0|auto|0|-|-|0|-
+save_as x.tif|avif|=	ask Save as|=|Ünï 猫.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.tif|tiff|save|90|0|auto|0|-|-|0|-
+save_as x.TIFF|avif|42 1	ask Save as|=|Ünï 猫.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.TIFF|tiff|save|90|0|auto|0|-|-|0|-
+save_as =|bmp|9 0	ask Save as|=|Ünï 猫.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save Ünï 猫.tif|tiff|save|90|0|auto|0|-|-|0|-
+save_as o.qoi|pdf|no	ask Save as|=|Ünï 猫.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save o.qoi|qoi|save|90|0|auto|0|-|-|0|-
+srgb 0
+save_as p.pdf|jp2|=	ask Save as|=|Ünï 猫.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|p.pdf\n30 × 20 px\nThe 16-bit original is saved with 8 bits per channel.|90|-|A single page at the size and PPI chosen.	save p.pdf|pdf|save|90|0|auto|0|-|-|0|-
+save_as =|jp2|65 1	ask Save as|=|Ünï 猫.pdf|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|*PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|Ünï 猫.pdf\n30 × 20 px\nThe 16-bit original is saved with 8 bits per channel.|90|-|A single page at the size and PPI chosen.	save Ünï 猫.pdf|pdf|save|65|0|auto|0|-|-|0|-
+save_as f.fits|ppm|=	ask Save as|=|Ünï 猫.pdf|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|*PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save f.fits|fits|save|90|0|auto|0|-|-|0|-
+save_as ÜNÏ 猫.TIFF|ppm|94 1	ask Save as|=|Ünï 猫.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+export 	ask Export|=|Ünï 猫.jp2|JPEG 2000 (*.jp2)
+export =	ask Export|=|Ünï 猫.jp2|JPEG 2000 (*.jp2)	save Ünï 猫.jp2|jp2|whole|55|1|auto|0|-|-|0|-
+open 120 80 8 X.JPG
+open 300 200 8 photo.jpg
+format jpeg
+mode screen
+save_as |gif|no	ask Save as|=|photo.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)
+scale 200
+open 120 80 8 X.JPG
+srgb 0
+ppi 72
+export NEW.JPG	ask Export|=|X_export.jpg|JPEG (*.jpg)	save NEW.JPG|jpeg|whole|4|0|auto|0|-|-|0|-
+export =	ask Export|=|X_export.jpg|JPEG (*.jpg)	save X_export.jpg|jpeg|whole|4|0|auto|0|-|-|0|-
+save_as o.qoi|bmp|9 0	ask Save as|=|X.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save o.qoi|qoi|save|90|0|auto|0|-|-|0|-
+mode screen
+screen 20|20
+export NEW.JPG	ask Export|=|X_export.jpg|JPEG (*.jpg)	save NEW.JPG|jpeg|whole|4|0|auto|0|-|-|0|-
+export NEW.JPG	ask Export|=|X_export.jpg|JPEG (*.jpg)	save NEW.JPG|jpeg|whole|4|0|auto|0|-|-|0|-
+open 2 65501 8 high.webp
+save_as new.jpeg|pdf|35 1	ask Save as|=|high.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box JPEG can't hold more than 65,500 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+export =	box JPEG can't hold more than 65,500 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+save_as new|avif|=	ask Save as|=|high.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box AVIF can't hold more than 16,384 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+screen 150|480
+export =	box JPEG can't hold more than 65,500 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+format avif
+crop 1
+save_as a new one|avif|no	ask Save as|=|high.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box AVIF can't hold more than 16,384 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+srgb 0
+save_as q.jxl|jpeg|79 0	ask Save as|=|high.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|q.jxl\n2 × 65,501 px|27|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save q.jxl|jxl|save|79|0|auto|0|-|-|0|-
+format jxl
+screen 20|480
+export NEW.JXL	ask Export|=|high_20x480.jxl|JPEG XL (*.jxl)	save NEW.JXL|jxl|screen|79|0|auto|0|1 32750.5 2 48|20 480|0|96
+open 2 65501 8 high.webp
+save_as =|qoi|no	ask Save as|=|high.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|high.jxl\n2 × 65,501 px|79|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.
+quality 30 0
+print 2.5|3
+open 30 20 16 Ünï 猫.tiff
+save_as b.bmp|fits|=	ask Save as|=|Ünï 猫.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save b.bmp|bmp|save|90|0|auto|0|-|-|0|-
+export new.jxl	ask Export|=|Ünï 猫_20x480.jxl|JPEG XL (*.jxl)	save new.jxl|jxl|screen|30|0|auto|0|15 9.999999999999998 0.8333333333333334 20.000000000000004|20 480|0|96
+open 99 101 8 no_ending
+scale 100
+save_as v1.2|png|19 1	ask Save as|=|no_ending.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save v1.2.png|png|save|90|0|auto|0|-|-|0|-
+save_as o.qoi|gif|=	ask Save as|=|no_ending.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save o.qoi|qoi|save|90|0|auto|0|-|-|0|-
+format gif
+put 16 17 -7.25
+format tiff
+export =	ask Export|=|no_ending_20x480_rot-7.25.tif|TIFF (lossless, LZW) (*.tif)	save no_ending_20x480_rot-7.25.tif|tiff|screen|90|0|auto|0|49.5 50.5 16 17|20 480|-7.25|96
+save_as t.tga|jp2|=	ask Save as|=|no_ending.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save t.tga|tga|save|90|0|auto|0|-|-|0|-
+export =	ask Export|=|no_ending_20x480_rot-7.25.tif|TIFF (lossless, LZW) (*.tif)	save no_ending_20x480_rot-7.25.tif|tiff|screen|90|0|auto|0|49.5 50.5 16 17|20 480|-7.25|96
+scale 37
+export =	ask Export|=|no_ending_20x480_rot-7.25.tif|TIFF (lossless, LZW) (*.tif)	save no_ending_20x480_rot-7.25.tif|tiff|screen|90|0|auto|0|49.5 50.5 16 17|20 480|-7.25|96
+put 9 18 15
+screen 20|20
+save_as y.png|bmp|=	ask Save as|=|no_ending.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save y.png|png|save|90|0|auto|0|-|-|0|-
+save_as p.pdf|tga|no	ask Save as|=|no_ending.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|p.pdf\n99 × 101 px|65|-|A single page at the size and PPI chosen.
+save_as NO_ENDING|fits|=	ask Save as|=|no_ending.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save NO_ENDING.fits|fits|save|90|0|auto|0|-|-|0|-
+save_as =|qoi|=	ask Save as|=|no_ending.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save no_ending.fits|fits|save|90|0|auto|0|-|-|0|-
+export no_ending	ask Export|=|no_ending_20x20_rot15.tif|TIFF (lossless, LZW) (*.tif)	box Pick a different name: that would overwrite the original.
+ppi nothing
+open 64 64 16 M31.tif
+export 	ask Export|=|M31_20x20.tif|TIFF (lossless, LZW) (*.tif)
+export m31.tif	ask Export|=|M31_20x20.tif|TIFF (lossless, LZW) (*.tif)	box Pick a different name: that would overwrite the original.
+export =	ask Export|=|M31_20x20.tif|TIFF (lossless, LZW) (*.tif)	save M31_20x20.tif|tiff|screen|90|0|auto|0|32 32 64 64|20 20|0|96
+save_as new|png|no	ask Save as|=|M31.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save new.png|png|save|90|0|auto|0|-|-|0|-
+export =	ask Export|=|M31_20x20.tif|TIFF (lossless, LZW) (*.tif)	save M31_20x20.tif|tiff|screen|90|0|auto|0|32 32 64 64|20 20|0|96
+put 8 19 0
+export =	ask Export|=|M31_20x20.tif|TIFF (lossless, LZW) (*.tif)	save M31_20x20.tif|tiff|screen|90|0|auto|0|32 32 8 19|20 20|0|96
+save_as x.TIFF|gif|no	ask Save as|=|M31.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.TIFF|tiff|save|90|0|auto|0|-|-|0|-
+export =	ask Export|=|M31_20x20.tif|TIFF (lossless, LZW) (*.tif)	save M31_20x20.tif|tiff|screen|90|0|auto|0|32 32 8 19|20 20|0|96
+save_as new.jpeg|ppm|no	ask Save as|=|M31.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.jpeg\n64 × 64 px\nThe 16-bit original is saved with 8 bits per channel.|4|-|Opens everywhere. What print labs expect.
+screen 20|20
+export =	ask Export|=|M31_20x20.tif|TIFF (lossless, LZW) (*.tif)	save M31_20x20.tif|tiff|screen|90|0|auto|0|32 32 64 64|20 20|0|96
+save_as q.jxl|bmp|no	ask Save as|=|M31.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|q.jxl\n64 × 64 px\nThe 16-bit original is saved with 8 bits per channel.|30|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.
+format tga
+open 120 80 8 X.JPG
+format jpeg
+quality 21 0
+export =	ask Export|=|X_20x20.jpg|JPEG (*.jpg)	save X_20x20.jpg|jpeg|screen|21|0|auto|0|60 40 80 80|20 20|0|96
+export x.jpg	ask Export|=|X_20x20.jpg|JPEG (*.jpg)	box Pick a different name: that would overwrite the original.
+save_as a.avif|bmp|=	ask Save as|=|X.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|a.avif\n120 × 80 px|6|1|Very small files. Slow to write.	save a.avif|avif|save|6|1|auto|0|-|-|0|-
+format jpeg
+save_as o.qoi|avif|60 0	ask Save as|=|X.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save o.qoi|qoi|save|90|0|auto|0|-|-|0|-
+put 10 16 0
+export x.jpg	ask Export|=|X_20x20.jpg|JPEG (*.jpg)	box Pick a different name: that would overwrite the original.
+save_as t.tga|ppm|14 1	ask Save as|=|X.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save t.tga|tga|save|90|0|auto|0|-|-|0|-
+format fits
+export 	ask Export|=|X_20x20.fits|FITS (astronomy) (*.fits)
+open 300 200 8 photo.jpg
+scale 50
+print 8|1
+save_as |tiff|=	ask Save as|=|photo.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)
+export 	ask Export|=|photo_20x20.fits|FITS (astronomy) (*.fits)
+open 2 65501 8 high.webp
+mode print
+open 99 101 8 no_ending
+crop 1
+save_as b.bmp|jp2|=	ask Save as|=|no_ending.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save b.bmp|bmp|save|90|0|auto|0|-|-|0|-
+save_as v1.2|pdf|=	ask Save as|=|no_ending.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|v1.2.pdf\n99 × 101 px|65|-|A single page at the size and PPI chosen.	save v1.2.pdf|pdf|save|65|0|auto|0|-|-|0|-
+open 30 20 16 Ünï 猫.tiff
+export NEW.FITS	box Enter a PPI number, or pick Native.
+export 	box Enter a PPI number, or pick Native.
+screen 150|480
+export =	box Enter a PPI number, or pick Native.
+export =	box Enter a PPI number, or pick Native.
+crop 0
+export =	ask Export|=|Ünï 猫.fits|FITS (astronomy) (*.fits)	save Ünï 猫.fits|fits|whole|90|0|auto|0|-|-|0|-
+ppi 300
+save_as y.png|jpeg|=	ask Save as|=|Ünï 猫.pdf|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|*PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save y.png|png|save|90|0|auto|0|-|-|0|-
+export ÜNÏ 猫.TIFF	ask Export|=|Ünï 猫.fits|FITS (astronomy) (*.fits)	box Pick a different name: that would overwrite the original.
+save_as new.JPG|jxl|=	ask Save as|=|Ünï 猫.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.JPG\n30 × 20 px\nThe 16-bit original is saved with 8 bits per channel.|21|-|Opens everywhere. What print labs expect.	save new.JPG|jpeg|save|21|0|auto|0|-|-|0|-
+export =	ask Export|=|Ünï 猫.fits|FITS (astronomy) (*.fits)	save Ünï 猫.fits|fits|whole|90|0|auto|0|-|-|0|-
+format gif
+screen 100|90
+save_as =|pdf|no	ask Save as|=|Ünï 猫.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|Ünï 猫.jpg\n30 × 20 px\nThe 16-bit original is saved with 8 bits per channel.|21|-|Opens everywhere. What print labs expect.
+save_as x.tif|ico|=	ask Save as|=|Ünï 猫.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.tif|tiff|save|90|0|auto|0|-|-|0|-
+open 64 64 16 M31.tif
+mode free
+save_as new|pdf|74 0	ask Save as|=|M31.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|new.pdf\n64 × 64 px\nThe 16-bit original is saved with 8 bits per channel.|65|-|A single page at the size and PPI chosen.	save new.pdf|pdf|save|74|0|auto|0|-|-|0|-
+save_as m.ppm|jxl|57 0	ask Save as|=|M31.pdf|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|*PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save m.ppm|ppm|save|90|0|auto|0|-|-|0|-
+export M31.TIF	ask Export|=|M31.gif|GIF (256 colours) (*.gif)	box Pick a different name: that would overwrite the original.
+open 64 64 16 M31.tif
+export M31.tif	ask Export|=|M31.gif|GIF (256 colours) (*.gif)	box Pick a different name: that would overwrite the original.
+print 1|3
+format ppm
+save_as M31.tif|ico|no	ask Save as|=|M31.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+save_as g.gif|ico|46 0	ask Save as|=|M31.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save g.gif|gif|save|90|0|auto|0|-|-|0|-
+save_as m.ppm|jp2|no	ask Save as|=|M31.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save m.ppm|ppm|save|90|0|auto|0|-|-|0|-
+save_as =|tiff|=	ask Save as|=|M31.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save M31.ppm|ppm|save|90|0|auto|0|-|-|0|-
+export 	ask Export|=|M31.ppm|PPM (uncompressed) (*.ppm)
+format tiff
+export M31.TIF	ask Export|=|M31_export.tif|TIFF (lossless, LZW) (*.tif)	box Pick a different name: that would overwrite the original.
+crop 1
+srgb 0
+put 16 8 15
+scale 50
+save_as new.jpeg|gif|30 0	ask Save as|=|M31.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.jpeg\n64 × 64 px\nThe 16-bit original is saved with 8 bits per channel.|21|-|Opens everywhere. What print labs expect.	save new.jpeg|jpeg|save|30|0|auto|0|-|-|0|-
+save_as b.bmp|tga|=	ask Save as|=|M31.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save b.bmp|bmp|save|90|0|auto|0|-|-|0|-
+format pdf
+open 300 200 8 photo.jpg
+export NEW.PDF	ask Export|=|photo_crop_150x100.pdf|PDF (one page) (*.pdf)	save NEW.PDF|pdf|free|74|0|auto|0|150 100 300 200|150 100|0|-
+save_as z.webp|gif|no	ask Save as|=|photo.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as WebP|z.webp\n300 × 200 px|55|1|Small files for the web. At most 16,383 px a side; lossy at most 150 megapixels.
+save_as p.pdf|pdf|=	ask Save as|=|photo.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|p.pdf\n300 × 200 px|74|-|A single page at the size and PPI chosen.	save p.pdf|pdf|save|74|0|auto|0|-|-|0|-
+format ppm
+ppi nothing
+crop 1
+linear 0
+export new.ppm	ask Export|=|photo_crop_150x100.ppm|PPM (uncompressed) (*.ppm)	save new.ppm|ppm|free|90|0|auto|0|150 100 300 200|150 100|0|-
+screen 100|20
+put 16 18 15
+save_as b.bmp|gif|=	ask Save as|=|photo.pdf|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|*PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save b.bmp|bmp|save|90|0|auto|0|-|-|0|-
+open 120 80 8 X.JPG
+save_as m.ppm|webp|=	ask Save as|=|X.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save m.ppm|ppm|save|90|0|auto|0|-|-|0|-
+print 1|3
+save_as y.png|ico|=	ask Save as|=|X.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save y.png|png|save|90|0|auto|0|-|-|0|-
+put 15 11 -7.25
+save_as a new one|jp2|no	ask Save as|=|X.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG 2000|a new one.jp2\n120 × 80 px|55|1|Used in archives, cinema and medical imaging.
+save_as a.avif|jp2|60 0	ask Save as|=|X.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|a.avif\n120 × 80 px|6|1|Very small files. Slow to write.	save a.avif|avif|save|60|0|auto|0|-|-|0|-
+save_as g.gif|gif|no	ask Save as|=|X.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save g.gif|gif|save|90|0|auto|0|-|-|0|-
+screen 100|90
+save_as q.jxl|pdf|no	ask Save as|=|X.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|q.jxl\n120 × 80 px|30|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.
+open 2 65501 8 high.webp
+save_as a new one|webp|=	ask Save as|=|high.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box WebP can't hold more than 16,383 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+linear 1
+crop 1
+save_as =|png|=	ask Save as|=|high.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save high.gif|gif|save|90|0|auto|0|-|-|0|-
+ppi 72
+save_as =|tga|45 1	ask Save as|=|high.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save high.gif|gif|save|90|0|auto|0|-|-|0|-
+ppi Native (no resampling)
+open 2 65501 8 high.webp
+save_as b.bmp|qoi|no	ask Save as|=|high.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box BMP can't hold more than 32,767 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+export =	ask Export|=|high_crop_1x32750.ppm|PPM (uncompressed) (*.ppm)	save high_crop_1x32750.ppm|ppm|free|90|0|auto|1|1 32750.5 2 65500.99999999999|1 32750|0|-
+save_as t.tga|jpeg|no	ask Save as|=|high.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save t.tga|tga|save|90|0|auto|0|-|-|0|-
+export new.ppm	ask Export|=|high_crop_1x32750.ppm|PPM (uncompressed) (*.ppm)	save new.ppm|ppm|free|90|0|auto|1|1 32750.5 2 65500.99999999999|1 32750|0|-
+export 	ask Export|=|high_crop_1x32750.ppm|PPM (uncompressed) (*.ppm)
+export 	ask Export|=|high_crop_1x32750.ppm|PPM (uncompressed) (*.ppm)
+export new.ppm	ask Export|=|high_crop_1x32750.ppm|PPM (uncompressed) (*.ppm)	save new.ppm|ppm|free|90|0|auto|1|1 32750.5 2 65500.99999999999|1 32750|0|-
+scale 50
+mode free
+export NEW.PPM	ask Export|=|high_crop_1x32750.ppm|PPM (uncompressed) (*.ppm)	save NEW.PPM|ppm|free|90|0|auto|1|1 32750.5 2 65500.99999999999|1 32750|0|-
+export high.webp	ask Export|=|high_crop_1x32750.ppm|PPM (uncompressed) (*.ppm)	box Pick a different name: that would overwrite the original.
+save_as y.png|jpeg|=	ask Save as|=|high.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save y.png|png|save|90|0|auto|0|-|-|0|-
+save_as b.bmp|pdf|63 1	ask Save as|=|high.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box BMP can't hold more than 32,767 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+srgb 1
+export NEW.PPM	ask Export|=|high_crop_1x32750.ppm|PPM (uncompressed) (*.ppm)	save NEW.PPM|ppm|free|90|0|srgb|1|1 32750.5 2 65500.99999999999|1 32750|0|-
+save_as m.ppm|ppm|16 0	ask Save as|=|high.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save m.ppm|ppm|save|90|0|auto|0|-|-|0|-
+save_as y.png|ppm|no	ask Save as|=|high.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save y.png|png|save|90|0|auto|0|-|-|0|-
+export =	ask Export|=|high_crop_1x32750.ppm|PPM (uncompressed) (*.ppm)	save high_crop_1x32750.ppm|ppm|free|90|0|srgb|1|1 32750.5 2 65500.99999999999|1 32750|0|-
+save_as z.webp|gif|100 0	ask Save as|=|high.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box WebP can't hold more than 16,383 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+export 	ask Export|=|high_crop_1x32750.ppm|PPM (uncompressed) (*.ppm)
+save_as Ünï 猫|bmp|no	ask Save as|=|high.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box BMP can't hold more than 32,767 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+export 	ask Export|=|high_crop_1x32750.ppm|PPM (uncompressed) (*.ppm)
+format webp
+open 99 101 8 no_ending
+export =	ask Export|=|no_ending_crop_50x50.webp|WebP (*.webp)	save no_ending_crop_50x50.webp|webp|free|55|1|srgb|1|49.5 50.5 99 101|50 50|0|-
+save_as =|pdf|=	ask Save as|=|no_ending.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save no_ending.png|png|save|90|0|auto|0|-|-|0|-
+open 300 200 8 photo.jpg
+save_as new.jpeg|avif|=	ask Save as|=|photo.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.jpeg\n300 × 200 px|30|-|Opens everywhere. What print labs expect.	save new.jpeg|jpeg|save|30|0|auto|0|-|-|0|-
+save_as t.tga|tga|=	ask Save as|=|photo.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save t.tga|tga|save|90|0|auto|0|-|-|0|-
+screen 20|480
+export =	ask Export|=|photo_crop_150x100.webp|WebP (*.webp)	save photo_crop_150x100.webp|webp|free|55|1|srgb|1|150 100 300 200|150 100|0|-
+screen 640|90
+format png
+save_as q.jxl|ico|29 0	ask Save as|=|photo.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|q.jxl\n300 × 200 px|30|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save q.jxl|jxl|save|29|0|auto|0|-|-|0|-
+save_as new.jpeg|jpeg|=	ask Save as|=|photo.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.jpeg\n300 × 200 px|30|-|Opens everywhere. What print labs expect.	save new.jpeg|jpeg|save|30|0|auto|0|-|-|0|-
+export NEW.PNG	ask Export|=|photo_crop_150x100.png|PNG (lossless) (*.png)	save NEW.PNG|png|free|90|0|srgb|1|150 100 300 200|150 100|0|-
+export new.png	ask Export|=|photo_crop_150x100.png|PNG (lossless) (*.png)	save new.png|png|free|90|0|srgb|1|150 100 300 200|150 100|0|-
+export =	ask Export|=|photo_crop_150x100.png|PNG (lossless) (*.png)	save photo_crop_150x100.png|png|free|90|0|srgb|1|150 100 300 200|150 100|0|-
+export new.png	ask Export|=|photo_crop_150x100.png|PNG (lossless) (*.png)	save new.png|png|free|90|0|srgb|1|150 100 300 200|150 100|0|-
+save_as x.tif|webp|=	ask Save as|=|photo.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.tif|tiff|save|90|0|auto|0|-|-|0|-
+export photo.jpg	ask Export|=|photo_crop_150x100.png|PNG (lossless) (*.png)	box Pick a different name: that would overwrite the original.
+export =	ask Export|=|photo_crop_150x100.png|PNG (lossless) (*.png)	save photo_crop_150x100.png|png|free|90|0|srgb|1|150 100 300 200|150 100|0|-
+screen 640|90
+export NEW.PNG	ask Export|=|photo_crop_150x100.png|PNG (lossless) (*.png)	save NEW.PNG|png|free|90|0|srgb|1|150 100 300 200|150 100|0|-
+export =	ask Export|=|photo_crop_150x100.png|PNG (lossless) (*.png)	save photo_crop_150x100.png|png|free|90|0|srgb|1|150 100 300 200|150 100|0|-
+save_as |jpeg|no	ask Save as|=|photo.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)
+save_as |tiff|=	ask Save as|=|photo.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)
+scale 200
+save_as m.ppm|jpeg|52 1	ask Save as|=|photo.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save m.ppm|ppm|save|90|0|auto|0|-|-|0|-
+ppi 10
+crop 0
+save_as =|webp|99 0	ask Save as|=|photo.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save photo.ppm|ppm|save|90|0|auto|0|-|-|0|-
+format tiff
+save_as q.jxl|qoi|27 0	ask Save as|=|photo.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|q.jxl\n300 × 200 px|29|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save q.jxl|jxl|save|27|0|auto|0|-|-|0|-
+print 8|1
+srgb 0
+save_as a.avif|bmp|no	ask Save as|=|photo.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|a.avif\n300 × 200 px|60|0|Very small files. Slow to write.
+export =	ask Export|=|photo.tif|TIFF (lossless, LZW) (*.tif)	save photo.tif|tiff|whole|90|0|auto|0|-|-|0|-
+screen 20|90
+save_as =|fits|9 0	ask Save as|=|photo.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|photo.jxl\n300 × 200 px|27|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save photo.jxl|jxl|save|9|0|auto|0|-|-|0|-
+save_as a new one|fits|=	ask Save as|=|photo.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save a new one.fits|fits|save|90|0|auto|0|-|-|0|-
+save_as a.avif|jpeg|no	ask Save as|=|photo.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|a.avif\n300 × 200 px|60|0|Very small files. Slow to write.
+crop 0
+save_as x.TIFF|jxl|=	ask Save as|=|photo.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.TIFF|tiff|save|90|0|auto|0|-|-|0|-
+mode print
+export =	ask Export|=|photo.tif|TIFF (lossless, LZW) (*.tif)	save photo.tif|tiff|whole|90|0|auto|0|-|-|0|-
+print 2.5|1
+save_as |ico|30 0	ask Save as|=|photo.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)
+save_as f.fits|tga|=	ask Save as|=|photo.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save f.fits|fits|save|90|0|auto|0|-|-|0|-
+srgb 0
+save_as g.gif|tga|=	ask Save as|=|photo.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save g.gif|gif|save|90|0|auto|0|-|-|0|-
+export =	ask Export|=|photo.tif|TIFF (lossless, LZW) (*.tif)	save photo.tif|tiff|whole|90|0|auto|0|-|-|0|-
+ppi 72
+export =	ask Export|=|photo.tif|TIFF (lossless, LZW) (*.tif)	save photo.tif|tiff|whole|90|0|auto|0|-|-|0|-
+save_as p.pdf|gif|no	ask Save as|=|photo.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|p.pdf\n300 × 200 px|74|-|A single page at the size and PPI chosen.
+ppi 300
+open 16384 2 8 wide.tif
+export 	ask Export|=|wide_export.tif|TIFF (lossless, LZW) (*.tif)
+export =	ask Export|=|wide_export.tif|TIFF (lossless, LZW) (*.tif)	save wide_export.tif|tiff|whole|90|0|auto|0|-|-|0|-
+export =	ask Export|=|wide_export.tif|TIFF (lossless, LZW) (*.tif)	save wide_export.tif|tiff|whole|90|0|auto|0|-|-|0|-
+scale 200
+open 120 80 8 X.JPG
+export 	ask Export|=|X.tif|TIFF (lossless, LZW) (*.tif)
+open 120 80 8 X.JPG
+save_as a new one|tiff|=	ask Save as|=|X.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save a new one.tif|tiff|save|90|0|auto|0|-|-|0|-
+export 	ask Export|=|X.tif|TIFF (lossless, LZW) (*.tif)
+export new.tif	ask Export|=|X.tif|TIFF (lossless, LZW) (*.tif)	save new.tif|tiff|whole|90|0|auto|0|-|-|0|-
+srgb 1
+save_as o.qoi|webp|=	ask Save as|=|X.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save o.qoi|qoi|save|90|0|auto|0|-|-|0|-
+export new.tif	ask Export|=|X.tif|TIFF (lossless, LZW) (*.tif)	save new.tif|tiff|whole|90|0|srgb|0|-|-|0|-
+mode print
+save_as y.png|fits|=	ask Save as|=|X.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save y.png|png|save|90|0|auto|0|-|-|0|-
+save_as a.avif|gif|=	ask Save as|=|X.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|a.avif\n120 × 80 px|60|0|Very small files. Slow to write.	save a.avif|avif|save|60|0|auto|0|-|-|0|-
+export new.tif	ask Export|=|X.tif|TIFF (lossless, LZW) (*.tif)	save new.tif|tiff|whole|90|0|srgb|0|-|-|0|-
+export =	ask Export|=|X.tif|TIFF (lossless, LZW) (*.tif)	save X.tif|tiff|whole|90|0|srgb|0|-|-|0|-
+crop 1
+save_as x.TIFF|png|no	ask Save as|=|X.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.TIFF|tiff|save|90|0|auto|0|-|-|0|-
+format tga
+save_as y.png|avif|no	ask Save as|=|X.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save y.png|png|save|90|0|auto|0|-|-|0|-
+save_as x.tif|tga|61 1	ask Save as|=|X.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.tif|tiff|save|90|0|auto|0|-|-|0|-
+export X.JPG	ask Export|=|X_2.5x1in_300ppi.tga|TGA (uncompressed) (*.tga)	box Pick a different name: that would overwrite the original.
+crop 0
+open 300 200 8 photo.jpg
+format fits
+mode print
+export new.fits	ask Export|=|photo.fits|FITS (astronomy) (*.fits)	save new.fits|fits|whole|90|0|srgb|0|-|-|0|-
+format avif
+screen 640|90
+screen 640|20
+scale 200
+mode print
+export new.avif	ask Export|=|photo.avif|AVIF (*.avif)	save new.avif|avif|whole|60|0|srgb|0|-|-|0|-
+save_as |jxl|no	ask Save as|=|photo.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)
+save_as y.png|qoi|29 1	ask Save as|=|photo.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save y.png|png|save|90|0|auto|0|-|-|0|-
+export new.avif	ask Export|=|photo.avif|AVIF (*.avif)	save new.avif|avif|whole|60|0|srgb|0|-|-|0|-
+save_as x.TIFF|ppm|82 1	ask Save as|=|photo.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.TIFF|tiff|save|90|0|auto|0|-|-|0|-
+export NEW.AVIF	ask Export|=|photo.avif|AVIF (*.avif)	save NEW.AVIF|avif|whole|60|0|srgb|0|-|-|0|-
+quality 6 0
+save_as b.bmp|png|=	ask Save as|=|photo.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save b.bmp|bmp|save|90|0|auto|0|-|-|0|-
+scale 200
+save_as a new one|pdf|no	ask Save as|=|photo.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|a new one.pdf\n300 × 200 px|74|-|A single page at the size and PPI chosen.
+export =	ask Export|=|photo.avif|AVIF (*.avif)	save photo.avif|avif|whole|6|0|srgb|0|-|-|0|-
+export =	ask Export|=|photo.avif|AVIF (*.avif)	save photo.avif|avif|whole|6|0|srgb|0|-|-|0|-
+save_as a.avif|png|73 1	ask Save as|=|photo.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|a.avif\n300 × 200 px|6|0|Very small files. Slow to write.	save a.avif|avif|save|73|1|auto|0|-|-|0|-
+mode screen
+export =	ask Export|=|photo.avif|AVIF (*.avif)	save photo.avif|avif|whole|73|1|srgb|0|-|-|0|-
+crop 1
+ppi Native (no resampling)
+save_as i.ico|ico|=	ask Save as|=|photo.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save i.ico|ico|save|90|0|auto|0|-|-|0|-
+export =	ask Export|=|photo_640x20.avif|AVIF (*.avif)	save photo_640x20.avif|avif|screen|73|1|srgb|0|150 100 300 9.375|640 20|0|96
+put 13 10 -7.25
+put 19 8 0
+srgb 0
+mode screen
+save_as i.ico|avif|=	ask Save as|=|photo.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	save i.ico|ico|save|90|0|auto|0|-|-|0|-
+put 11 13 0
+ppi 300
+print 2.5|1
+export photo.jpg	ask Export|=|photo_640x20.avif|AVIF (*.avif)	box Pick a different name: that would overwrite the original.
+open 2 65501 8 high.webp
+export =	ask Export|=|high_640x20.avif|AVIF (*.avif)	save high_640x20.avif|avif|screen|73|1|auto|0|1 32750.5 2 0.0625|640 20|0|96
+save_as =|webp|no	ask Save as|=|high.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	save high.ico|ico|save|90|0|auto|0|-|-|0|-
+save_as new.JPG|qoi|6 0	ask Save as|=|high.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	box JPEG can't hold more than 65,500 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+ppi Native (no resampling)
+open 120 80 8 X.JPG
+ppi 10
+export x.jpg	ask Export|=|X_640x20.avif|AVIF (*.avif)	box Pick a different name: that would overwrite the original.
+put 15 15 0
+save_as q.jxl|tga|86 1	ask Save as|=|X.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	options Save as JPEG XL|q.jxl\n120 × 80 px|9|0|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save q.jxl|jxl|save|86|1|auto|0|-|-|0|-
+save_as m.ppm|png|=	ask Save as|=|X.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save m.ppm|ppm|save|90|0|auto|0|-|-|0|-
+save_as z.webp|avif|=	ask Save as|=|X.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as WebP|z.webp\n120 × 80 px|55|1|Small files for the web. At most 16,383 px a side; lossy at most 150 megapixels.	save z.webp|webp|save|55|1|auto|0|-|-|0|-
+save_as b.bmp|ppm|5 1	ask Save as|=|X.webp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|*WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save b.bmp|bmp|save|90|0|auto|0|-|-|0|-
+save_as |jp2|no	ask Save as|=|X.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)
+open 2 65501 8 high.webp
+crop 1
+open 120 80 8 X.JPG
+put 8 8 0
+format pdf
+export =	ask Export|=|X_640x20.pdf|PDF (one page) (*.pdf)	save X_640x20.pdf|pdf|screen|74|0|auto|0|60 40 8 8|640 20|0|96
+save_as g.gif|tiff|=	ask Save as|=|X.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save g.gif|gif|save|90|0|auto|0|-|-|0|-
+crop 1
+save_as a new one|avif|58 1	ask Save as|=|X.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|a new one.avif\n120 × 80 px|73|1|Very small files. Slow to write.	save a new one.avif|avif|save|58|1|auto|0|-|-|0|-
+save_as g.gif|avif|4 0	ask Save as|=|X.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save g.gif|gif|save|90|0|auto|0|-|-|0|-
+export =	ask Export|=|X_640x20.pdf|PDF (one page) (*.pdf)	save X_640x20.pdf|pdf|screen|74|0|auto|0|60 40 8 8|640 20|0|96
+scale 100
+screen 640|90
+format jpeg
+open 64 64 16 M31.tif
+save_as =|tiff|no	ask Save as|=|M31.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save M31.gif|gif|save|90|0|auto|0|-|-|0|-
+srgb 1
+export =	ask Export|=|M31_640x90.jpg|JPEG (*.jpg)	save M31_640x90.jpg|jpeg|screen|30|0|srgb|0|32 32 64 9|640 90|0|96
+save_as z.webp|fits|no	ask Save as|=|M31.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as WebP|z.webp\n64 × 64 px\nThe 16-bit original is saved with 8 bits per channel.|55|1|Small files for the web. At most 16,383 px a side; lossy at most 150 megapixels.
+save_as |tiff|=	ask Save as|=|M31.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)
+save_as new.JPG|bmp|no	ask Save as|=|M31.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.JPG\n64 × 64 px\nThe 16-bit original is saved with 8 bits per channel.|30|-|Opens everywhere. What print labs expect.
+export new.jpg	ask Export|=|M31_640x90.jpg|JPEG (*.jpg)	save new.jpg|jpeg|screen|30|0|srgb|0|32 32 64 9|640 90|0|96
+save_as new.JPG|ppm|no	ask Save as|=|M31.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.JPG\n64 × 64 px\nThe 16-bit original is saved with 8 bits per channel.|30|-|Opens everywhere. What print labs expect.
+export =	ask Export|=|M31_640x90.jpg|JPEG (*.jpg)	save M31_640x90.jpg|jpeg|screen|30|0|srgb|0|32 32 64 9|640 90|0|96
+export M31.TIF	ask Export|=|M31_640x90.jpg|JPEG (*.jpg)	box Pick a different name: that would overwrite the original.
+open 30 20 16 Ünï 猫.tiff
+ppi 300
+export NEW.JPG	ask Export|=|Ünï 猫_640x90.jpg|JPEG (*.jpg)	save NEW.JPG|jpeg|screen|30|0|srgb|0|15 10 30 4.21875|640 90|0|96
+crop 1
+scale 37
+save_as x.TIFF|tga|=	ask Save as|=|Ünï 猫.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.TIFF|tiff|save|90|0|auto|0|-|-|0|-
+put 9 16 0
+format fits
+save_as a new one|jpeg|no	ask Save as|=|Ünï 猫.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|a new one.jpg\n30 × 20 px\nThe 16-bit original is saved with 8 bits per channel.|30|-|Opens everywhere. What print labs expect.
+export 	ask Export|=|Ünï 猫_640x90.fits|FITS (astronomy) (*.fits)
+mode print
+put 18 14 0
+screen 100|90
+export =	ask Export|=|Ünï 猫_2.5x1in_300ppi.fits|FITS (astronomy) (*.fits)	save Ünï 猫_2.5x1in_300ppi.fits|fits|print|90|0|srgb|0|15 10 30 12|750 300|0|300
+save_as =|jpeg|41 0	ask Save as|=|Ünï 猫.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save Ünï 猫.tif|tiff|save|90|0|auto|0|-|-|0|-
+save_as ünï 猫.tiff|ico|no	ask Save as|=|Ünï 猫.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+save_as m.ppm|qoi|=	ask Save as|=|Ünï 猫.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save m.ppm|ppm|save|90|0|auto|0|-|-|0|-
+format jxl
+screen 20|20
+scale 50
+open 16384 2 8 wide.tif
+open 64 64 16 M31.tif
+save_as p.pdf|avif|no	ask Save as|=|M31.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|p.pdf\n64 × 64 px\nThe 16-bit original is saved with 8 bits per channel.|74|-|A single page at the size and PPI chosen.
+print 1|1
+scale 50
+save_as g.gif|tiff|=	ask Save as|=|M31.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save g.gif|gif|save|90|0|auto|0|-|-|0|-
+crop 1
+export new.jxl	ask Export|=|M31_1x1in_300ppi.jxl|JPEG XL (*.jxl)	save new.jxl|jxl|print|86|1|srgb|0|32 32 64 64|300 300|0|300
+export =	ask Export|=|M31_1x1in_300ppi.jxl|JPEG XL (*.jxl)	save M31_1x1in_300ppi.jxl|jxl|print|86|1|srgb|0|32 32 64 64|300 300|0|300
+ppi 10
+srgb 0
+save_as new.JPG|tiff|=	ask Save as|=|M31.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.JPG\n64 × 64 px\nThe 16-bit original is saved with 8 bits per channel.|30|-|Opens everywhere. What print labs expect.	save new.JPG|jpeg|save|30|0|auto|0|-|-|0|-
+save_as M31.TIF|webp|no	ask Save as|=|M31.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+screen 150|480
+save_as p.pdf|fits|94 1	ask Save as|=|M31.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|p.pdf\n64 × 64 px\nThe 16-bit original is saved with 8 bits per channel.|74|-|A single page at the size and PPI chosen.	save p.pdf|pdf|save|94|0|auto|0|-|-|0|-
+mode print
+save_as Ünï 猫|jpeg|=	ask Save as|=|M31.pdf|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|*PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|Ünï 猫.jpg\n64 × 64 px\nThe 16-bit original is saved with 8 bits per channel.|30|-|Opens everywhere. What print labs expect.	save Ünï 猫.jpg|jpeg|save|30|0|auto|0|-|-|0|-
+scale 37
+export new.jxl	ask Export|=|M31_1x1in_10ppi.jxl|JPEG XL (*.jxl)	save new.jxl|jxl|print|86|1|auto|1|32 32 64 64|10 10|0|10
+export M31.tif	ask Export|=|M31_1x1in_10ppi.jxl|JPEG XL (*.jxl)	box Pick a different name: that would overwrite the original.
+mode screen
+save_as o.qoi|webp|88 0	ask Save as|=|M31.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save o.qoi|qoi|save|90|0|auto|0|-|-|0|-
+export new.jxl	ask Export|=|M31_150x480.jxl|JPEG XL (*.jxl)	save new.jxl|jxl|screen|86|1|auto|0|32 32 20 64|150 480|0|96
+export 	ask Export|=|M31_150x480.jxl|JPEG XL (*.jxl)
+save_as z.webp|pdf|=	ask Save as|=|M31.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as WebP|z.webp\n64 × 64 px\nThe 16-bit original is saved with 8 bits per channel.|55|1|Small files for the web. At most 16,383 px a side; lossy at most 150 megapixels.	save z.webp|webp|save|55|1|auto|0|-|-|0|-
+screen 20|20
+format tga
+scale 100
+open 2 65501 8 high.webp
+screen 640|480
+export 	ask Export|=|high_640x480.tga|TGA (uncompressed) (*.tga)
+save_as b.bmp|bmp|=	ask Save as|=|high.webp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|*WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box BMP can't hold more than 32,767 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+save_as =|bmp|=	ask Save as|=|high.webp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|*WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+export high.webp	ask Export|=|high_640x480.tga|TGA (uncompressed) (*.tga)	box Pick a different name: that would overwrite the original.
+export 	ask Export|=|high_640x480.tga|TGA (uncompressed) (*.tga)
+scale 100
+export =	ask Export|=|high_640x480.tga|TGA (uncompressed) (*.tga)	save high_640x480.tga|tga|screen|90|0|auto|0|1 32750.5 2 1.5|640 480|0|96
+print 8|3
+save_as new|webp|no	ask Save as|=|high.webp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|*WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box WebP can't hold more than 16,383 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+save_as |ppm|no	ask Save as|=|high.webp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|*WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)
+save_as a.avif|jxl|47 0	ask Save as|=|high.webp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|*WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box AVIF can't hold more than 16,384 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+save_as a new one|jp2|14 1	ask Save as|=|high.webp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|*WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG 2000|a new one.jp2\n2 × 65,501 px|55|1|Used in archives, cinema and medical imaging.	save a new one.jp2|jp2|save|14|1|auto|0|-|-|0|-
+export =	ask Export|=|high_640x480.tga|TGA (uncompressed) (*.tga)	save high_640x480.tga|tga|screen|90|0|auto|0|1 32750.5 2 1.5|640 480|0|96
+export =	ask Export|=|high_640x480.tga|TGA (uncompressed) (*.tga)	save high_640x480.tga|tga|screen|90|0|auto|0|1 32750.5 2 1.5|640 480|0|96
+save_as a.avif|png|98 1	ask Save as|=|high.jp2|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|*JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box AVIF can't hold more than 16,384 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+save_as a.avif|jpeg|98 1	ask Save as|=|high.jp2|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|*JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box AVIF can't hold more than 16,384 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+crop 1
+screen 640|20
+save_as o.qoi|jxl|=	ask Save as|=|high.jp2|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|*JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save o.qoi|qoi|save|90|0|auto|0|-|-|0|-
+export 	ask Export|=|high_640x20.tga|TGA (uncompressed) (*.tga)
+export 	ask Export|=|high_640x20.tga|TGA (uncompressed) (*.tga)
+save_as g.gif|png|=	ask Save as|=|high.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save g.gif|gif|save|90|0|auto|0|-|-|0|-
+save_as Ünï 猫|bmp|60 1	ask Save as|=|high.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box BMP can't hold more than 32,767 px on a side (this is 2 x 65,501). Use TIFF or PNG, or a smaller size.
+export 	ask Export|=|high_640x20.tga|TGA (uncompressed) (*.tga)
+open 30 20 16 Ünï 猫.tiff
+crop 1
+export new.tga	ask Export|=|Ünï 猫_640x20.tga|TGA (uncompressed) (*.tga)	save new.tga|tga|screen|90|0|auto|0|15 10 30 0.9375|640 20|0|96
+save_as f.fits|avif|=	ask Save as|=|Ünï 猫.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save f.fits|fits|save|90|0|auto|0|-|-|0|-
+put 19 8 0
+export NEW.TGA	ask Export|=|Ünï 猫_640x20.tga|TGA (uncompressed) (*.tga)	save NEW.TGA|tga|screen|90|0|auto|0|15 10 19 8|640 20|0|96
+save_as v1.2|webp|=	ask Save as|=|Ünï 猫.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as WebP|v1.2.webp\n30 × 20 px\nThe 16-bit original is saved with 8 bits per channel.|55|1|Small files for the web. At most 16,383 px a side; lossy at most 150 megapixels.	save v1.2.webp|webp|save|55|1|auto|0|-|-|0|-
+print 1|1
+save_as new.jpeg|fits|=	ask Save as|=|Ünï 猫.webp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|*WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.jpeg\n30 × 20 px\nThe 16-bit original is saved with 8 bits per channel.|30|-|Opens everywhere. What print labs expect.	save new.jpeg|jpeg|save|30|0|auto|0|-|-|0|-
+save_as v1.2|bmp|no	ask Save as|=|Ünï 猫.jpg|*JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save v1.2.bmp|bmp|save|90|0|auto|0|-|-|0|-
+open 16384 2 8 wide.tif
+save_as t.tga|jpeg|no	ask Save as|=|wide.bmp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|*BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save t.tga|tga|save|90|0|auto|0|-|-|0|-
+save_as =|gif|no	ask Save as|=|wide.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save wide.tga|tga|save|90|0|auto|0|-|-|0|-
+mode free
+save_as =|tiff|no	ask Save as|=|wide.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save wide.tga|tga|save|90|0|auto|0|-|-|0|-
+open 30 20 16 Ünï 猫.tiff
+save_as o.qoi|jp2|37 1	ask Save as|=|Ünï 猫.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save o.qoi|qoi|save|90|0|auto|0|-|-|0|-
+save_as y.png|jp2|=	ask Save as|=|Ünï 猫.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save y.png|png|save|90|0|auto|0|-|-|0|-
+export ünï 猫.tiff	ask Export|=|Ünï 猫_crop_30x20.tga|TGA (uncompressed) (*.tga)	box Pick a different name: that would overwrite the original.
+scale 37
+put 10 10 0
+save_as g.gif|jxl|no	ask Save as|=|Ünï 猫.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save g.gif|gif|save|90|0|auto|0|-|-|0|-
+mode free
+save_as new.JPG|fits|no	ask Save as|=|Ünï 猫.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.JPG\n30 × 20 px\nThe 16-bit original is saved with 8 bits per channel.|30|-|Opens everywhere. What print labs expect.
+linear 1
+save_as new|webp|1 0	ask Save as|=|Ünï 猫.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as WebP|new.webp\n30 × 20 px\nThe 16-bit original is saved with 8 bits per channel.|55|1|Small files for the web. At most 16,383 px a side; lossy at most 150 megapixels.	save new.webp|webp|save|1|0|auto|0|-|-|0|-
+open 30 20 16 Ünï 猫.tiff
+scale 50
+save_as i.ico|jp2|=	ask Save as|=|Ünï 猫.webp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|*WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save i.ico|ico|save|90|0|auto|0|-|-|0|-
+scale 50
+save_as t.tga|jxl|63 0	ask Save as|=|Ünï 猫.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	save t.tga|tga|save|90|0|auto|0|-|-|0|-
+put 8 15 0
+export =	ask Export|=|Ünï 猫_crop_4x8.tga|TGA (uncompressed) (*.tga)	save Ünï 猫_crop_4x8.tga|tga|free|90|0|auto|1|15 10 8 15|4 8|0|-
+save_as f.fits|pdf|45 1	ask Save as|=|Ünï 猫.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save f.fits|fits|save|90|0|auto|0|-|-|0|-
+export =	ask Export|=|Ünï 猫_crop_4x8.tga|TGA (uncompressed) (*.tga)	save Ünï 猫_crop_4x8.tga|tga|free|90|0|auto|1|15 10 8 15|4 8|0|-
+linear 1
+export NEW.TGA	ask Export|=|Ünï 猫_crop_4x8.tga|TGA (uncompressed) (*.tga)	save NEW.TGA|tga|free|90|0|auto|1|15 10 8 15|4 8|0|-
+format png
+scale 50
+save_as m.ppm|ico|=	ask Save as|=|Ünï 猫.fits|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|*FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save m.ppm|ppm|save|90|0|auto|0|-|-|0|-
+export ünï 猫.tiff	ask Export|=|Ünï 猫_crop_4x8.png|PNG (lossless) (*.png)	box Pick a different name: that would overwrite the original.
+open 16384 2 8 wide.tif
+save_as q.jxl|webp|=	ask Save as|=|wide.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|q.jxl\n16,384 × 2 px|86|1|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save q.jxl|jxl|save|86|1|auto|0|-|-|0|-
+save_as a.avif|jp2|35 0	ask Save as|=|wide.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|a.avif\n16,384 × 2 px|58|1|Very small files. Slow to write.	save a.avif|avif|save|35|0|auto|0|-|-|0|-
+srgb 0
+mode print
+save_as =|jpeg|28 1	ask Save as|=|wide.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as AVIF|wide.avif\n16,384 × 2 px|35|0|Very small files. Slow to write.	save wide.avif|avif|save|28|1|auto|0|-|-|0|-
+format ppm
+save_as q.jxl|jpeg|=	ask Save as|=|wide.avif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|*AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|q.jxl\n16,384 × 2 px|86|1|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save q.jxl|jxl|save|86|1|auto|0|-|-|0|-
+crop 0
+export =	ask Export|=|wide.ppm|PPM (uncompressed) (*.ppm)	save wide.ppm|ppm|whole|90|0|auto|0|-|-|0|-
+export new.ppm	ask Export|=|wide.ppm|PPM (uncompressed) (*.ppm)	save new.ppm|ppm|whole|90|0|auto|0|-|-|0|-
+save_as m.ppm|avif|no	ask Save as|=|wide.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save m.ppm|ppm|save|90|0|auto|0|-|-|0|-
+crop 1
+save_as |pdf|=	ask Save as|=|wide.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)
+export wide.tif	ask Export|=|wide_1x1in_10ppi.ppm|PPM (uncompressed) (*.ppm)	box Pick a different name: that would overwrite the original.
+format fits
+save_as g.gif|tga|=	ask Save as|=|wide.ppm|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|*PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save g.gif|gif|save|90|0|auto|0|-|-|0|-
+mode free
+save_as i.ico|tga|=	ask Save as|=|wide.gif|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|*GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save i.ico|ico|save|90|0|auto|0|-|-|0|-
+save_as p.pdf|tiff|72 1	ask Save as|=|wide.ico|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|*ICO (Windows icon) (*.ico)	options Save as PDF|p.pdf\n16,384 × 2 px|94|-|A single page at the size and PPI chosen.	save p.pdf|pdf|save|72|0|auto|0|-|-|0|-
+save_as =|tiff|no	ask Save as|=|wide.pdf|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|*PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as PDF|wide.pdf\n16,384 × 2 px|72|-|A single page at the size and PPI chosen.
+save_as Ünï 猫|jxl|46 0	ask Save as|=|wide.pdf|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|*PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG XL|Ünï 猫.jxl\n16,384 × 2 px|86|1|Smaller than JPEG at the same quality, or lossless. Newer apps only.	save Ünï 猫.jxl|jxl|save|46|0|auto|0|-|-|0|-
+export =	ask Export|=|wide_crop_1x1.fits|FITS (astronomy) (*.fits)	save wide_crop_1x1.fits|fits|free|90|0|auto|1|8192 1 2 2|1 1|0|-
+save_as wide.tif|fits|=	ask Save as|=|wide.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+save_as wide.tif|fits|no	ask Save as|=|wide.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+export NEW.FITS	ask Export|=|wide_crop_1x1.fits|FITS (astronomy) (*.fits)	save NEW.FITS|fits|free|90|0|auto|1|8192 1 2 2|1 1|0|-
+srgb 0
+print 2.5|3
+export =	ask Export|=|wide_crop_1x1.fits|FITS (astronomy) (*.fits)	save wide_crop_1x1.fits|fits|free|90|0|auto|1|8192 1 2 2|1 1|0|-
+srgb 1
+linear 1
+scale 200
+save_as x.tif|jpeg|34 0	ask Save as|=|wide.jxl|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|*JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save x.tif|tiff|save|90|0|auto|0|-|-|0|-
+export wide.tif	ask Export|=|wide_crop_4x4.fits|FITS (astronomy) (*.fits)	box Pick a different name: that would overwrite the original.
+open 200 300 8 a.b.c.png
+export new.fits	ask Export|=|a.b.c_crop_400x600.fits|FITS (astronomy) (*.fits)	save new.fits|fits|free|90|0|srgb|0|100 150 200 300|400 600|0|-
+save_as o.qoi|jxl|53 0	ask Save as|=|a.b.c.tif|JPEG (*.jpg)|PNG (lossless) (*.png)|*TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save o.qoi|qoi|save|90|0|auto|0|-|-|0|-
+export 	ask Export|=|a.b.c_crop_400x600.fits|FITS (astronomy) (*.fits)
+save_as A.B.C.PNG|ppm|98 0	ask Save as|=|a.b.c.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+print 8|3
+screen 20|90
+export 	ask Export|=|a.b.c_crop_400x600.fits|FITS (astronomy) (*.fits)
+ppi Native (no resampling)
+save_as y.png|jxl|=	ask Save as|=|a.b.c.qoi|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|*QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save y.png|png|save|90|0|auto|0|-|-|0|-
+export a.b.c.png	ask Export|=|a.b.c_crop_400x600.fits|FITS (astronomy) (*.fits)	box Pick a different name: that would overwrite the original.
+save_as =|pdf|no	ask Save as|=|a.b.c.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	box Pick a different name: that would overwrite the original.
+save_as z.webp|qoi|=	ask Save as|=|a.b.c.png|JPEG (*.jpg)|*PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as WebP|z.webp\n200 × 300 px|1|0|Small files for the web. At most 16,383 px a side; lossy at most 150 megapixels.	save z.webp|webp|save|1|0|auto|0|-|-|0|-
+screen 150|20
+save_as t.tga|fits|no	ask Save as|=|a.b.c.webp|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|*WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	save t.tga|tga|save|90|0|auto|0|-|-|0|-
+save_as new.JPG|webp|25 0	ask Save as|=|a.b.c.tga|JPEG (*.jpg)|PNG (lossless) (*.png)|TIFF (lossless, LZW) (*.tif)|WebP (*.webp)|JPEG XL (*.jxl)|AVIF (*.avif)|JPEG 2000 (*.jp2)|JPEG XR (*.jxr)|GIF (256 colours) (*.gif)|BMP (uncompressed) (*.bmp)|*TGA (uncompressed) (*.tga)|QOI (lossless, fast) (*.qoi)|PPM (uncompressed) (*.ppm)|FITS (astronomy) (*.fits)|PDF (one page) (*.pdf)|ICO (Windows icon) (*.ico)	options Save as JPEG|new.JPG\n200 × 300 px|30|-|Opens everywhere. What print labs expect.	save new.JPG|jpeg|save|25|0|auto|0|-|-|0|-
+export =	ask Export|=|a.b.c_crop_400x600.fits|FITS (astronomy) (*.fits)	save a.b.c_crop_400x600.fits|fits|free|90|0|srgb|0|100 150 200 300|400 600|0|-
+put 13 11 15
+open 64 64 16 M31.tif
+export =	ask Export|=|M31_crop_128x128.fits|FITS (astronomy) (*.fits)	save M31_crop_128x128.fits|fits|free|90|0|srgb|0|32 32 64 64|128 128|0|-

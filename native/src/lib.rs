@@ -18,12 +18,18 @@
 //! is passed without copying it.
 
 mod affine;
+pub mod api;
 mod cpu;
+#[cfg(test)]
+mod guarded;
 mod half;
 mod jpeg;
 mod png;
 mod pool;
 mod resize;
+#[cfg(test)]
+#[path = "../dfv_engine/tests/common/tries.rs"]
+mod tries;
 
 use std::cell::RefCell;
 use std::ffi::c_char;
@@ -70,6 +76,23 @@ impl Fail {
     pub fn args(message: impl Into<String>) -> Fail {
         Fail::new(ERR_ARGS, message)
     }
+    /// A file couldn't be opened, read or written, which `message` says; or there was no memory for it.
+    pub(crate) fn io(e: &std::io::Error, message: impl Into<String>) -> Fail {
+        Fail::new(if no_memory(e) { ERR_MEMORY } else { ERR_IO }, message)
+    }
+}
+
+/// Whether the system refused something because it has no memory left: a file can't be opened
+/// or read then, or written, and nothing is wrong with it (P6-N3g). On Windows also the errors
+/// that io::ErrorKind has no name for: 14 and 1450, 1455 (the promise of memory) and 1816 (a job's).
+#[cold]
+#[inline(never)]
+pub fn no_memory(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(8 | 14 | 1450 | 1455 | 1816)) {
+        return true;
+    }
+    e.kind() == std::io::ErrorKind::OutOfMemory
 }
 
 impl From<pool::Stop> for Fail {
@@ -93,17 +116,72 @@ pub(crate) struct NoMemory;
 /// cannot catch.
 pub(crate) fn grow<T: Clone + Default>(v: &mut Vec<T>, n: usize) -> Result<(), NoMemory> {
     if v.len() < n {
-        v.try_reserve_exact(n - v.len()).map_err(|_| NoMemory)?;
+        reserve(v, n - v.len())?;
         v.resize(n, T::default());
     }
     Ok(())
 }
 
-/// `n` zero bytes, or NoMemory.
-pub(crate) fn zeroed(n: usize) -> Result<Vec<u8>, NoMemory> {
-    let mut v = Vec::new();
-    grow(&mut v, n)?;
-    Ok(v)
+/// Room for exactly `more` entries behind those of `v`, or NoMemory.
+pub(crate) fn reserve<T>(v: &mut Vec<T>, more: usize) -> Result<(), NoMemory> {
+    could_be::<T>(v.len(), more)?;
+    v.try_reserve_exact(more).map_err(|_| NoMemory)
+}
+
+/// NoMemory when a buffer of `len + more` entries is more than this PC can
+/// have at all. Windows refuses such a buffer by itself. macOS and Linux
+/// promise far more than there is and kill the process once it is written
+/// to, so there one larger than the PC's whole memory is refused here.
+pub(crate) fn could_be<T>(len: usize, more: usize) -> Result<(), NoMemory> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let bytes = len.checked_add(more).and_then(|n| n.checked_mul(size_of::<T>().max(1)));
+        // Small ones are not worth the question.
+        if bytes.is_none_or(|b| b > 64 << 20 && b > physical_memory()) {
+            return Err(NoMemory);
+        }
+    }
+    let _ = (len, more);
+    Ok(())
+}
+
+/// The bytes of memory in this PC (usize::MAX when the system does not say).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn physical_memory() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        extern "C" {
+            fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
+        }
+        // _SC_PAGESIZE and _SC_PHYS_PAGES of each system's unistd.h.
+        #[cfg(target_os = "macos")]
+        const NAMES: (std::ffi::c_int, std::ffi::c_int) = (29, 200);
+        #[cfg(target_os = "linux")]
+        const NAMES: (std::ffi::c_int, std::ffi::c_int) = (30, 85);
+        // SAFETY: sysconf takes any number and answers -1 to one it does not know.
+        let (page, pages) = unsafe { (sysconf(NAMES.0), sysconf(NAMES.1)) };
+        if page <= 0 || pages <= 0 {
+            return usize::MAX;
+        }
+        (page as usize).saturating_mul(pages as usize)
+    })
+}
+
+/// `n` zeros, or NoMemory. A big buffer comes from the system as it is: what
+/// is never written to takes no memory.
+pub(crate) fn zeroed<T: Copy + From<u8>>(n: usize) -> Result<Vec<T>, NoMemory> {
+    could_be::<T>(0, n)?;
+    let layout = std::alloc::Layout::array::<T>(n).map_err(|_| NoMemory)?;
+    if layout.size() == 0 {
+        return Ok(Vec::new());
+    }
+    // SAFETY: the layout is not empty; all bits zero is a value of every type
+    // that a u8 can be turned into (they are numbers), and the vector takes
+    // over an allocation of exactly its own layout.
+    unsafe {
+        let p = std::alloc::alloc_zeroed(layout) as *mut T;
+        if p.is_null() { Err(NoMemory) } else { Ok(Vec::from_raw_parts(p, n, n)) }
+    }
 }
 
 /// Run the body of an exported function: no panic gets past this.
@@ -263,10 +341,13 @@ mod tests {
 
     #[test]
     fn memory_that_is_not_there_is_an_error_not_an_abort() {
-        assert_eq!(zeroed(1000).map(|v| v.len()), Ok(1000));
-        // More than any PC has (and more than an allocation may be at all).
-        assert_eq!(zeroed(usize::MAX / 2).map(|v| v.len()), Err(NoMemory));
-        assert_eq!(zeroed(1usize << 46).map(|v| v.len()), Err(NoMemory));
+        assert_eq!(zeroed::<u16>(1000), Ok(vec![0u16; 1000]));
+        assert_eq!(zeroed::<u8>(0), Ok(vec![]));
+        // More than any PC has (and more than an allocation may be at all). (`black_box`: memory that
+        // nobody looks at need not be asked for, and with `lto = "fat"` it isn't.)
+        let length = |v: Vec<u8>| std::hint::black_box(v).len();
+        assert_eq!(zeroed::<u8>(usize::MAX / 2).map(length), Err(NoMemory));
+        assert_eq!(zeroed::<u8>(1usize << 46).map(length), Err(NoMemory));
         let mut v = vec![7u16; 10];
         assert_eq!(grow(&mut v, (isize::MAX as usize) / 2), Err(NoMemory));
         assert_eq!(v, vec![7u16; 10], "a buffer that could not grow is left as it was");
@@ -274,6 +355,15 @@ mod tests {
         assert_eq!(v.len(), 10);
         assert_eq!(grow(&mut v, 12), Ok(()));
         assert_eq!(&v[9..], &[7, 0, 0]);
+    }
+
+    /// A wrong sysconf number would answer something else entirely.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_memory_of_this_pc_is_believable() {
+        let bytes = physical_memory();
+        println!("{:.1} GB of memory", bytes as f64 / (1u64 << 30) as f64);
+        assert!(((512 << 20)..(1usize << 46)).contains(&bytes), "{bytes}");
     }
 
     #[test]

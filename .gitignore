@@ -8,3 +8,5 @@ __pycache__/
 *_error.log
 *.part
 native/target/
+native/third_party/src/
+native/third_party/out/

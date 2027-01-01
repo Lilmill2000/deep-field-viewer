@@ -290,6 +290,7 @@ pub fn bound(len: usize, block: usize) -> usize {
 /// had (`out` is then as it was).
 pub fn deflate_literals(data: &[u8], block: usize, last: bool, out: &mut Vec<u8>) -> Result<(), crate::NoMemory> {
     let block = block.max(1024);
+    crate::could_be::<u8>(out.len(), bound(data.len(), block))?;
     out.try_reserve(bound(data.len(), block)).map_err(|_| crate::NoMemory)?;
     let start = out.len();
     unsafe {

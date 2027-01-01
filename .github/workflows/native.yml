@@ -1,0 +1,593 @@
+# Builds and tests the native rewrite (native/) on Windows, macOS and Linux
+# (PHASE6_DESIGN 7.1 and 7.2). It signs and publishes nothing.
+#
+#   fixtures      the test pictures, with Python's pixels, made as on the PC
+#   windows       builds the tests, and beside them the program itself, for x86-64 and for Arm (both on x86-64, P6-N3f)
+#   on-windows    runs each on a machine of its kind. Of x86-64's on Arm, where Windows emulates it, only the program
+#                 over the fixtures is left: who takes that zip there gets the right pixels
+#   unix          the same on two Macs, two Linux machines and two containers
+#                 with the oldest C library the program runs on
+#                 (Two machines of a slow kind share the tests: "part". The program is the window's job's there.)
+#   report        their numbers side by side
+#   window-on-linux  the program's window under Xvfb and weston (the Macs' is in `unix`)
+# What was kept of an earlier run may take 5 minutes to come: it stood still for 45 once.
+# Without it all is made anew.
+name: Native
+
+on:
+  push:
+    branches: [native-dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+    working-directory: native
+
+env:
+  # The oldest macOS the program runs on; nothing reads it elsewhere.
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+  # The newest NASM on 2026-12-21, by the hash in Homebrew's formula.
+  NASM: "3.02"
+  NASM_SHA256: 87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d
+  # Ninja for the container, from PyPI: its programs for x86-64 and Arm.
+  NINJA: ninja==1.13.2
+    --hash=sha256:65a24341b5ac09fcadcc37082660be40a94174e51a937fabf6e2cae26225fa2c
+    --hash=sha256:d775a5e43e9088f507a6250d57fcf5678eb31268c545feb5064ffeee33735622
+  PYTHONUTF8: "1"
+
+jobs:
+  # 1 GB that isn't in the repository. Made once and kept; each file is held
+  # to its hash from the PC where the first were made (fixture_values.py).
+  fixtures:
+    name: fixtures
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Files as they are in the repository
+        working-directory: .
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fixtures, kept
+        id: kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: native/target/fixtures
+          key: fixtures-${{ hashFiles('native/dfv_engine/tests/fixtures/*', '!native/dfv_engine/tests/fixtures/sweep.*', '*.py', 'tests/_util.py') }}
+      - if: steps.kept.outputs.cache-hit != 'true'
+        uses: ./native/ci/windows-tools
+      - if: steps.kept.outputs.cache-hit != 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14.3"
+      - name: Python's libraries
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: |
+          python -m pip install -q --no-deps --only-binary :all: --require-hashes -r dfv_engine/tests/fixtures/requirements.txt
+          # (All Python, but not to be had as a wheel: unpacked, nothing of it is run to install it.)
+          curl -fsSL --proto =https --retry 3 -o pyvips.tar.gz https://files.pythonhosted.org/packages/source/p/pyvips/pyvips-3.2.0.tar.gz
+          echo "5fa47cdce4e7f450747c118c12fde913e0710850c6015d8ec4f5af490003a347  pyvips.tar.gz" | sha256sum -c -
+          tar -xzf pyvips.tar.gz -C "$(cygpath "$RUNNER_TEMP")"
+          echo "PYTHONPATH=$RUNNER_TEMP\\pyvips-3.2.0" >> "$GITHUB_ENV"
+      - name: What they are made with (dfv_core.dll, libjpeg-turbo's cjpeg)
+        if: steps.kept.outputs.cache-hit != 'true'
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo build -p dfv_core --release --locked
+          cargo build -p turbojpeg-sys@1.2.0 --release --locked
+          cp target/release/dfv_core.dll ..
+      - name: Make them
+        id: made
+        if: steps.kept.outputs.cache-hit != 'true'
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          time python dfv_engine/tests/fixtures/make.py > "$RUNNER_TEMP/make.txt" || { tail -50 "$RUNNER_TEMP/make.txt" | cut -c1-2000; exit 1; }
+          time python dfv_engine/tests/fixtures/make_export.py | tail -20
+      # When some come out otherwise (another processor): these, for `keep`.
+      - name: As recorded
+        id: recorded
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: python dfv_engine/tests/fixtures/fixture_values.py check
+      # Microsoft's two colour profiles stay on this machine.
+      - name: To be passed on
+        if: steps.recorded.outcome == 'success'
+        run: python dfv_engine/tests/fixtures/fixture_values.py send
+      - name: Keep the fixtures
+        if: steps.recorded.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native/target/fixtures
+          key: ${{ steps.kept.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fixtures
+          path: native/target/fixtures
+          compression-level: 1
+          retention-days: 1
+
+  windows:
+    name: windows (build ${{ matrix.what }} for ${{ matrix.cpu }})
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [x64, arm64]
+        what: [tests, program]
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - name: Files as they are in the repository
+        working-directory: .
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./native/ci/windows-tools
+        with:
+          arm: ${{ matrix.cpu == 'arm64' }}
+      # `BUILT` is cargo's folder. What build.rs files need runs here and is for x86-64 in both.
+      - name: What is built for
+        run: |
+          if [ ${{ matrix.cpu }} = arm64 ]; then
+            { echo "CARGO_BUILD_TARGET=aarch64-pc-windows-gnullvm"; echo "BUILT=target/aarch64-pc-windows-gnullvm/release"; echo "LIBRARIES_FOR=--target aarch64-pc-windows-gnullvm"; } >> "$GITHUB_ENV"
+          else
+            echo "BUILT=target/release" >> "$GITHUB_ENV"
+          fi
+      - name: Versions
+        run: rustup show && cargo --version && python --version
+      - name: What the libraries are built from
+        id: libraries
+        run: |
+          echo "perl=$(cygpath -m /usr/bin/perl.exe)" >> "$GITHUB_OUTPUT"
+          echo "key=$(python -I third_party/build_deps.py $LIBRARIES_FOR --perl "$(cygpath -m /usr/bin/perl.exe)" --key)" | tee -a "$GITHUB_OUTPUT"
+          echo "rust=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      # (Arm's lie in a folder of their own inside x86-64's, and package-windows.yml takes both.)
+      - name: Libraries, kept
+        id: kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: native/third_party/out${{ matrix.cpu == 'arm64' && '/aarch64-pc-windows-gnullvm' || '' }}
+          key: libraries-${{ matrix.cpu == 'arm64' && 'arm-windows' || 'windows' }}-${{ steps.libraries.outputs.key }}
+          restore-keys: libraries-${{ matrix.cpu == 'arm64' && 'arm-windows' || 'windows' }}-
+      - name: Build the libraries
+        id: built
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: time python -I third_party/build_deps.py $LIBRARIES_FOR --perl "${{ steps.libraries.outputs.perl }}" --fetch
+      - name: Keep the libraries
+        if: steps.built.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native/third_party/out${{ matrix.cpu == 'arm64' && '/aarch64-pc-windows-gnullvm' || '' }}
+          key: libraries-${{ matrix.cpu == 'arm64' && 'arm-windows' || 'windows' }}-${{ steps.libraries.outputs.key }}
+      # The crates of others, as cargo built them: only what is ours is built anew.
+      - name: Crates, kept
+        id: crates
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: |
+            native/target/quick/release/build/*
+            native/target/release/build/*
+            native/target/quick/aarch64-pc-windows-gnullvm/release/build/*
+            native/target/aarch64-pc-windows-gnullvm/release/build/*
+            !native/target/quick/release/build/dfv_*
+            !native/target/release/build/dfv_*
+            !native/target/quick/aarch64-pc-windows-gnullvm/release/build/dfv_*
+            !native/target/aarch64-pc-windows-gnullvm/release/build/dfv_*
+          key: crates-windows-${{ matrix.cpu }}-${{ matrix.what }}-${{ steps.libraries.outputs.rust }}-${{ hashFiles('native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
+      - name: Build the tests
+        if: matrix.what == 'tests'
+        run: python ci/run_tests.py build && python ci/run_tests.py pack pack
+      - name: Build the program
+        if: matrix.what == 'program'
+        run: |
+          time cargo build -p dfv_app --release --locked
+          mkdir -p pack/target/release
+          cp $BUILT/dfv_app.exe pack/target/release/
+          # Which processor it is for, and only DLLs that every such Windows has by itself.
+          python ci/import_check.py --for ${{ matrix.cpu }} $BUILT/dfv_app.exe $BUILT/dfv_console.exe
+      - name: Keep the crates
+        if: steps.crates.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            native/target/quick/release/build/*
+            native/target/release/build/*
+            native/target/quick/aarch64-pc-windows-gnullvm/release/build/*
+            native/target/aarch64-pc-windows-gnullvm/release/build/*
+            !native/target/quick/release/build/dfv_*
+            !native/target/release/build/dfv_*
+            !native/target/quick/aarch64-pc-windows-gnullvm/release/build/dfv_*
+            !native/target/aarch64-pc-windows-gnullvm/release/build/dfv_*
+          key: ${{ steps.crates.outputs.cache-primary-key }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-${{ matrix.cpu }}-${{ matrix.what }}
+          path: native/pack
+          compression-level: 1
+          retention-days: 1
+
+  on-windows:
+    name: ${{ matrix.os }} (part ${{ matrix.part }})
+    needs: [fixtures, windows]
+    # (What failed to build for one kind of PC doesn't keep the other's from being tested.)
+    if: ${{ !cancelled() && needs.fixtures.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, windows-11-arm]
+        part: [1, 2]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - name: Files as they are in the repository
+        working-directory: .
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: windows-${{ matrix.os == 'windows-11-arm' && 'arm64' || 'x64' }}-*
+          merge-multiple: true
+          path: native
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fixtures
+          path: native/target/fixtures
+      - name: Fixtures
+        run: python dfv_engine/tests/fixtures/fixture_values.py arrived
+      - name: Tests
+        run: python ci/run_tests.py run --part ${{ matrix.part }} --report report/tests.json
+      - name: The program over all fixtures
+        if: ${{ !cancelled() && matrix.part == 2 }}
+        run: python ci/sweep.py check target/release/dfv_app.exe --report report/sweep.json
+      # (Its numbers are not in the report: they are to be x86-64's own, and what isn't fails here.)
+      - name: The program for x86-64, emulated on Arm
+        if: ${{ !cancelled() && matrix.os == 'windows-11-arm' && matrix.part == 1 }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-x64-program
+          path: native/x64
+      - name: That one over all fixtures
+        if: ${{ !cancelled() && matrix.os == 'windows-11-arm' && matrix.part == 1 }}
+        run: python ci/sweep.py check x64/target/release/dfv_app.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: report-${{ matrix.os }}-${{ matrix.part }}
+          path: native/report
+
+  unix:
+    name: ${{ matrix.os }}${{ matrix.container && ' (glibc 2.28)' }}${{ matrix.part && format(' (part {0})', matrix.part) }}
+    needs: fixtures
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, ubuntu-24.04, ubuntu-24.04-arm]
+        glibc: [own]
+        # Where the Linux program is to be built (PHASE6_DESIGN 7.1): a C
+        # library as old as the oldest it runs on, and a new GCC. The Rust
+        # there is the runner's.
+        include:
+          - { os: macos-26-intel, glibc: own, part: 1 }
+          - { os: macos-26-intel, glibc: own, part: 2 }
+          - os: ubuntu-24.04
+            glibc: "2.28"
+            container:
+              image: quay.io/pypa/manylinux_2_28_x86_64:2026.12.19-1@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7
+              volumes: ["/home/runner/.rustup:/opt/rustup", "/home/runner/.cargo:/opt/cargo"]
+          - os: ubuntu-24.04-arm
+            glibc: "2.28"
+            container:
+              image: quay.io/pypa/manylinux_2_28_aarch64:2026.12.19-1@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6
+              volumes: ["/home/runner/.rustup:/opt/rustup", "/home/runner/.cargo:/opt/cargo"]
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The container's tools
+        if: matrix.glibc == '2.28'
+        run: |
+          # Ninja is all the image lacks.
+          echo "$NINJA" > "$RUNNER_TEMP/ninja.txt"
+          python=/opt/python/cp312-cp312/bin
+          $python/python -m pip install -q --no-deps --only-binary :all: --require-hashes -r "$RUNNER_TEMP/ninja.txt"
+          $python/ninja --version
+          { echo "RUSTUP_HOME=/opt/rustup"; echo "CARGO_HOME=/opt/cargo"; } >> "$GITHUB_ENV"
+          { echo $python; echo /opt/cargo/bin; } >> "$GITHUB_PATH"
+      - name: Versions
+        run: rustup show && cargo --version && cmake --version | head -1 && python3 --version
+
+      # The C and C++ libraries (P6-S3). NASM, for x86-64's, from its own
+      # source by hash: Homebrew has no packages for Intel Macs any more.
+      - name: Ninja
+        if: runner.os == 'Linux'
+        run: command -v ninja || { sudo apt-get update -q && sudo apt-get install -yq ninja-build; }
+      - name: NASM, kept
+        id: nasm
+        if: runner.arch == 'X64'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: ~/nasm
+          key: nasm-${{ env.NASM_SHA256 }}-${{ matrix.os }}-${{ matrix.glibc }}
+      - name: NASM
+        if: runner.arch == 'X64'
+        run: |
+          if [ ! -x ~/nasm/nasm ]; then
+            mkdir -p ~/nasm/src && cd ~/nasm/src
+            curl -fsSL --retry 3 -o ../nasm.tar.xz "https://www.nasm.us/pub/nasm/releasebuilds/$NASM/nasm-$NASM.tar.xz"
+            echo "$NASM_SHA256  ../nasm.tar.xz" | $(command -v sha256sum || echo shasum -a 256) -c -
+            tar -xf ../nasm.tar.xz --strip-components=1
+            ./configure > /dev/null
+            make -j4 nasm > /dev/null
+            cp nasm ..
+            cd ..
+            rm -rf src nasm.tar.xz
+          fi
+          ~/nasm/nasm -v
+          echo ~/nasm >> "$GITHUB_PATH"
+          # For libjpeg-turbo, as build_deps.py does for the others.
+          if [ "$RUNNER_OS" = macOS ]; then echo "NASMENV=!--before!build_version macos,11,0" >> "$GITHUB_ENV"; fi
+      - name: What the libraries are built from
+        id: libraries
+        run: |
+          echo "key=$(python3 -I third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
+          echo "rust=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+      - name: Libraries, kept
+        id: kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: native/third_party/out
+          key: libraries-${{ matrix.os }}-${{ matrix.glibc }}-${{ steps.libraries.outputs.key }}
+          # Else the last ones: only what has changed is built again.
+          restore-keys: libraries-${{ matrix.os }}-${{ matrix.glibc }}-
+      - name: Build the libraries
+        id: built
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: time python3 -I third_party/build_deps.py --fetch
+      - name: Keep the libraries
+        if: steps.built.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native/third_party/out
+          key: libraries-${{ matrix.os }}-${{ matrix.glibc }}-${{ steps.libraries.outputs.key }}
+
+      # The crates of others, as cargo built them: only what is ours is built anew.
+      - name: Crates, kept
+        id: crates
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: |
+            native/target/quick/release/build/*
+            native/target/release/build/*
+            !native/target/quick/release/build/dfv_*
+            !native/target/release/build/dfv_*
+          key: crates-${{ matrix.os }}-${{ matrix.glibc }}-${{ steps.libraries.outputs.rust }}-${{ hashFiles('native/Cargo.lock', 'native/Cargo.toml', 'native/*/Cargo.toml') }}
+      - name: Build the tests
+        run: python3 ci/run_tests.py build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fixtures
+          path: native/target/fixtures
+      - name: Fixtures
+        run: python3 dfv_engine/tests/fixtures/fixture_values.py arrived
+      - name: Tests
+        run: python3 ci/run_tests.py run --part ${{ matrix.part || 0 }} --report report/tests.json
+      # (Where two share the tests the window's job has the program, and sweeps: building it takes the Intel Mac 16 minutes.)
+      - name: Build the program
+        id: program
+        if: ${{ !cancelled() && !matrix.part }}
+        run: time cargo build -p dfv_app --release --locked
+      - name: Keep the crates
+        if: ${{ !cancelled() && (steps.program.outcome == 'success' || matrix.part == 1) && steps.crates.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            native/target/quick/release/build/*
+            native/target/release/build/*
+            !native/target/quick/release/build/dfv_*
+            !native/target/release/build/dfv_*
+          key: ${{ steps.crates.outputs.cache-primary-key }}
+      - name: The program over all fixtures
+        if: ${{ !cancelled() && steps.program.outcome == 'success' }}
+        run: python3 ci/sweep.py check target/release/dfv_app --report report/sweep.json
+      - name: What the program needs of its system
+        if: ${{ !cancelled() && steps.program.outcome == 'success' }}
+        run: python3 ci/needs.py target/release/dfv_app ${{ matrix.glibc == '2.28' && '--glibc 2.28 --gcc 8.0.0' || '' }}
+      - name: Room on the disk and in memory
+        if: ${{ !cancelled() }}
+        run: df -h . && du -sh target/* && (free -m 2> /dev/null || sysctl hw.memsize vm.swapusage kern.osproductversion; ulimit -a) || true
+      # Another reader than ours for the PDFs that export_pdf.rs wrote.
+      - name: PDFs drawn by poppler
+        if: ${{ !cancelled() && matrix.os == 'ubuntu-24.04' && matrix.glibc == 'own' }}
+        run: |
+          command -v pdftoppm || { sudo apt-get update -q && sudo apt-get install -yq poppler-utils; }
+          python3 ci/check_pdf_poppler.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: report-${{ matrix.os }}${{ matrix.glibc == '2.28' && '-glibc-2.28' || '' }}${{ matrix.part && format('-{0}', matrix.part) }}
+          path: native/report
+
+  report:
+    name: report
+    needs: [on-windows, unix, window-on-macos]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: report-*
+          path: native/reports
+      - run: python3 ci/report.py reports | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # The program's window under Xvfb and under weston (P6-L1), and pictures of it.
+  # The libraries come from the cache that the job above fills.
+  window-on-linux:
+    name: window on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+        working-directory: native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Screens without a screen, and who works at them
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends ninja-build xvfb xserver-xephyr openbox weston sway grim x11-xkb-utils x11-xserver-utils xclip \
+            strace gdb python3-xlib python3-pil python3-gi gir1.2-gtk-3.0 libxkbcommon-x11-0 libxcursor1 libxi6 dbus > /dev/null
+          weston --version; dpkg-query -W xvfb openbox libx11-6 libxkbcommon0 libwayland-client0
+      - name: NASM, kept
+        if: runner.arch == 'X64'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/nasm
+          key: nasm-${{ env.NASM_SHA256 }}-${{ matrix.os }}-own
+      - name: What the libraries are built from
+        id: libraries
+        run: |
+          echo ~/nasm >> "$GITHUB_PATH"
+          echo "key=$(python3 -I third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
+      - name: Libraries, kept
+        id: kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native/third_party/out
+          key: libraries-${{ matrix.os }}-own-${{ steps.libraries.outputs.key }}
+          restore-keys: libraries-${{ matrix.os }}-own-
+      - name: Build the libraries
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: time python3 -I third_party/build_deps.py --fetch
+      - name: Build the program
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: "none" # (the names of its functions, for a core)
+        run: time cargo build -p dfv_app --release --locked
+      - name: Build its tests
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+        run: |
+          cargo test -p dfv_app --release --locked --target-dir target/quick --no-run --bin dfv_app --test cli_no_screen --message-format=json |
+            python3 -c "import json, sys; print(*(f\"{m['target']['name']}={m['executable']}\" for m in map(json.loads, filter(lambda l: l[0] == '{', sys.stdin)) if m.get('executable') and m['profile']['test']), sep='\n')" | tee tests.txt
+      - name: Without a screen
+        run: env -u DISPLAY -u WAYLAND_DISPLAY $(sed -n 's/^cli_no_screen=//p' tests.txt)
+      - name: The window
+        timeout-minutes: 20
+        run: |
+          sudo sysctl -qw kernel.core_pattern=/tmp/core.%e.%p
+          ulimit -c unlimited
+          python3 ci/window.py target/release/dfv_app --tests "$(sed -n 's/^dfv_app=//p' tests.txt)" --out window
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: window-${{ matrix.os }}
+          path: native/window
+          if-no-files-found: ignore
+
+  # The program's window on both Macs (P6-L3): a job of its own, for on an Intel Mac there is
+  # no time left for it beside the libraries' tests.
+  window-on-macos:
+    name: window on ${{ matrix.os }}
+    needs: fixtures
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
+        # (The Intel Mac builds the program for 17 minutes and its tests for 13, runs them for 11 and shows the window
+        # for 23: with what --times builds besides, for another 17 and 9, it was cut off at 90. It times the layer
+        # alone; words and changes are timed on the other one.)
+        include:
+          - os: macos-26
+            times: all
+          - os: macos-26-intel
+            times: window
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: NASM, kept
+        if: runner.arch == 'X64'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/nasm
+          key: nasm-${{ env.NASM_SHA256 }}-${{ matrix.os }}-own
+      - name: What the libraries are built from
+        id: libraries
+        run: |
+          echo ~/nasm >> "$GITHUB_PATH"
+          echo "key=$(python3 -I third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
+      - name: Libraries, kept
+        id: kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: native/third_party/out
+          key: libraries-${{ matrix.os }}-own-${{ steps.libraries.outputs.key }}
+          restore-keys: libraries-${{ matrix.os }}-own-
+      - name: Build the libraries
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: time python3 -I third_party/build_deps.py --fetch
+      - name: Build the program
+        run: time cargo build -p dfv_app --release --locked
+      - name: The window
+        timeout-minutes: 40
+        run: python3 ci/window.py target/release/dfv_app --out window
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: fixtures
+          path: native/target/fixtures
+      - name: Fixtures
+        if: ${{ !cancelled() }}
+        run: python3 dfv_engine/tests/fixtures/fixture_values.py arrived
+      # (On the other Mac the job with the tests does this.)
+      - name: The program over all fixtures
+        if: ${{ !cancelled() && matrix.os == 'macos-26-intel' }}
+        run: python3 ci/sweep.py check target/release/dfv_app --report report/sweep.json
+      - name: What the program needs of its system
+        if: ${{ !cancelled() && matrix.os == 'macos-26-intel' }}
+        run: python3 ci/needs.py target/release/dfv_app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && matrix.os == 'macos-26-intel' }}
+        with:
+          name: report-${{ matrix.os }}-3
+          path: native/report
+      # The tests of dfv_app; words, the window's layer and the menu bar by themselves (P6-L3a).
+      - name: The window's macOS side
+        if: ${{ !cancelled() }}
+        run: python3 ci/mac_window.py --pictures --times ${{ matrix.times }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: window-${{ matrix.os }}
+          path: native/window
+          if-no-files-found: ignore

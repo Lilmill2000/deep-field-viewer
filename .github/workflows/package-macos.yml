@@ -1,0 +1,199 @@
+# The macOS download (P6-R4, docs/PHASE6_DESIGN.md 7.4): one app for both kinds of Mac in a .dmg, made by
+# packaging/macos/build.sh and tried on both. It publishes nothing: release.yml (R8) calls it for a version tag and
+# publishes what it leaves as the artifact `macos-package`.
+#
+#   half      the program, on each kind of Mac for itself
+#   package   both in one app, signed, in the .dmg, looked through (packaging/check_package.py)
+#   try       from the mounted .dmg on both: version, formats, conversion, Launch Services, a window
+#
+# Apple's signature switches on for version tags once these secrets exist (an Apple Developer account, 99 dollars a
+# year); without them the app is signed ad hoc, and macOS wants "Open Anyway" at its first start:
+#   APPLE_CERTIFICATE_P12        the "Developer ID Application" certificate with its key, exported as .p12, in base64
+#   APPLE_CERTIFICATE_PASSWORD   that file's password
+#   APPLE_NOTARY_KEY             an App Store Connect API key (the .p8 file's text), its id and its issuer
+#   APPLE_NOTARY_KEY_ID
+#   APPLE_NOTARY_ISSUER
+name: macOS package
+
+on:
+  push:
+    branches: [native-dev]
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      APPLE_CERTIFICATE_P12:
+        required: false
+      APPLE_CERTIFICATE_PASSWORD:
+        required: false
+      APPLE_NOTARY_KEY:
+        required: false
+      APPLE_NOTARY_KEY_ID:
+        required: false
+      APPLE_NOTARY_ISSUER:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-macos-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONUTF8: "1"
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+  # As in native.yml, whose cached libraries these are: what is changed there is changed here.
+  NASM: "3.02"
+  NASM_SHA256: 87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d
+
+jobs:
+  half:
+    name: program (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, os: macos-26 }
+          - { arch: x86_64, os: macos-26-intel }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The package names the licences of one version of Rust: it is built with that one.
+      - name: Rust, the version of the licences
+        run: |
+          rust=$(python3 packaging/unix.py rust macos)
+          rustup toolchain install "$rust" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$rust" >> "$GITHUB_ENV"
+      - name: NASM, kept
+        if: matrix.arch == 'x86_64'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: ~/nasm
+          key: nasm-${{ env.NASM_SHA256 }}-${{ matrix.os }}-own
+      - name: NASM
+        if: matrix.arch == 'x86_64'
+        run: |
+          if [ ! -x ~/nasm/nasm ]; then
+            mkdir -p ~/nasm/src && cd ~/nasm/src
+            curl -fsSL --retry 3 -o ../nasm.tar.xz "https://www.nasm.us/pub/nasm/releasebuilds/$NASM/nasm-$NASM.tar.xz"
+            echo "$NASM_SHA256  ../nasm.tar.xz" | shasum -a 256 -c -
+            tar -xf ../nasm.tar.xz --strip-components=1
+            ./configure > /dev/null
+            make -j4 nasm > /dev/null
+            cp nasm ..
+            cd ..
+            rm -rf src nasm.tar.xz
+          fi
+          ~/nasm/nasm -v
+          echo ~/nasm >> "$GITHUB_PATH"
+      - name: What the libraries are built from
+        id: libraries
+        run: echo "key=$(python3 -I native/third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
+      - name: Libraries, kept
+        id: kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: native/third_party/out
+          key: libraries-${{ matrix.os }}-own-${{ steps.libraries.outputs.key }}
+          restore-keys: libraries-${{ matrix.os }}-own-
+      - name: Build the libraries
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: python3 -I native/third_party/build_deps.py --fetch
+      - name: Build the program
+        run: bash packaging/macos/build.sh half
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-program-${{ matrix.arch }}
+          path: native/target/package/release/dfv_app
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: package
+    needs: half
+    runs-on: macos-26
+    timeout-minutes: 90 # (Apple may take its time)
+    env:
+      SIGN: ${{ secrets.APPLE_CERTIFICATE_P12 != '' && startsWith(github.ref, 'refs/tags/v') }}
+      NOTARISE: ${{ secrets.APPLE_NOTARY_KEY != '' && secrets.APPLE_CERTIFICATE_P12 != '' && startsWith(github.ref, 'refs/tags/v') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: macos-program-*
+          path: programs
+      - name: The version is the tag's
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          eval "$(python3 packaging/unix.py names | grep '^version=')"
+          [ "$GITHUB_REF_NAME" = "v$version" ] || { echo "Tag $GITHUB_REF_NAME, but native/dfv_app/Cargo.toml says $version"; exit 1; }
+      - name: The certificate, in a keychain of this job's
+        if: env.SIGN == 'true'
+        env:
+          P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/sign.keychain-db"
+          password=$(openssl rand -hex 24)
+          printf '%s' "$P12" | base64 --decode > "$RUNNER_TEMP/sign.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 7200 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/sign.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/sign.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" login.keychain-db
+          identity=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)"$/\1/p' | head -n 1)
+          [ -n "$identity" ] || { echo "The certificate is no Developer ID Application"; exit 1; }
+          echo "DFV_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+      - name: The key for Apple's notary
+        if: env.NOTARISE == 'true'
+        env:
+          KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          (umask 077 && printf '%s\n' "$KEY" > "$RUNNER_TEMP/notary.p8")
+          { echo "DFV_NOTARY_KEY=$RUNNER_TEMP/notary.p8"; echo "DFV_NOTARY_KEY_ID=$KEY_ID"; echo "DFV_NOTARY_ISSUER=$ISSUER"; } >> "$GITHUB_ENV"
+      - name: Package
+        run: bash packaging/macos/build.sh package programs/macos-program-arm64/dfv_app programs/macos-program-x86_64/dfv_app
+      - name: As Gatekeeper sees it
+        if: env.NOTARISE == 'true'
+        run: spctl --assess --type open --context context:primary-signature --verbose=2 build/release/*.dmg
+      - name: Take the certificate and the key away
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/sign.keychain-db" 2> /dev/null || true
+          rm -f "$RUNNER_TEMP/sign.p12" "$RUNNER_TEMP/notary.p8"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-package
+          path: build/release/
+          if-no-files-found: error
+
+  try:
+    name: from the .dmg on ${{ matrix.os }}
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-package
+          path: package
+      - name: Version, formats, conversion, document types, a window
+        run: python3 packaging/macos/try_dmg.py package/*.dmg
