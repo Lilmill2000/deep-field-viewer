@@ -71,9 +71,12 @@ mod linux {
     /// Threads, files and memory that isn't counted: it is ended for them, soon, and the
     /// others have their pictures meanwhile.
     pub fn more_than_it_may_have() {
+        // (Some more than `worker::most_threads`, and no more: on Arm a thread's stack takes 128 KB at least, and 400 of them
+        // are more than a worker may have while it looks. Then it ends by itself, before anybody sees to it.)
+        let many = 64 + 4 * std::thread::available_parallelism().map_or(1, |n| n.get()) + 20;
         for (words, what) in [
-            ("threads 20 asleep 400", "threads"),
-            ("threads 20 busy 400", "threads"),
+            (&*format!("threads 20 asleep {many}"), "threads"),
+            (&*format!("threads 20 busy {many}"), "threads"),
             ("files 20", "files"),
             ("memory 6000 private", "MB of memory"),
         ] {

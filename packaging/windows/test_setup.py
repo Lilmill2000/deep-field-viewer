@@ -22,6 +22,7 @@ What is looked at in the registry is asked for through `Registry`, so that
 tests_native/test_packages.py can try it on what installer.iss would write, without an install.
 """
 import argparse
+import faulthandler
 import json
 import os
 import re
@@ -440,6 +441,9 @@ def main():
         must(not check_package.faults, "; ".join(check_package.faults))
         print(f"{a.setup.name}: unpacked it converts")
         return
+    # (One that hangs says where, before the job's own time is over and its log with it. It takes a minute or two.)
+    sys.stdout.reconfigure(line_buffering=True)
+    faulthandler.dump_traceback_later(480, exit=True)
     app = Path(os.environ["LOCALAPPDATA"]) / "Programs" / NAME / EXE
     must(not app.parent.exists(), f"{app.parent} is there already")
     registry, version = Registry(), filetypes.version()

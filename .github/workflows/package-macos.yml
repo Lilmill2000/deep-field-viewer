@@ -82,7 +82,8 @@ jobs:
         run: |
           if [ ! -x ~/nasm/nasm ]; then
             mkdir -p ~/nasm/src && cd ~/nasm/src
-            curl -fsSL --retry 3 -o ../nasm.tar.xz "https://www.nasm.us/pub/nasm/releasebuilds/$NASM/nasm-$NASM.tar.xz"
+            curl -fsSL --retry 3 -o ../nasm.tar.xz "https://www.nasm.us/pub/nasm/releasebuilds/$NASM/nasm-$NASM.tar.xz" ||
+                curl -fsSL --retry 3 -o ../nasm.tar.xz "https://ftp.osuosl.org/pub/blfs/conglomeration/nasm/nasm-$NASM.tar.xz" # (the same file: its hash is checked)
             echo "$NASM_SHA256  ../nasm.tar.xz" | shasum -a 256 -c -
             tar -xf ../nasm.tar.xz --strip-components=1
             ./configure > /dev/null
