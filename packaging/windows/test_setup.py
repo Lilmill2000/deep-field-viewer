@@ -218,7 +218,7 @@ def opens(command, tmp):
 
 def install_over_open(setup, command, app, tmp):
     """The installer while the installed viewer shows a picture: it closes the viewer and puts every
-    file in place (CloseApplications, for a file in use can be neither replaced nor deleted)."""
+    file in place (close.iss, for a file in use can be neither replaced nor deleted)."""
     long_ago = 1_000_000_000
     os.utime(app, (long_ago, long_ago))          # (Setup gives a file the time it was built)
     p, _ = shown(command, tmp)
@@ -234,6 +234,51 @@ def install_over_open(setup, command, app, tmp):
     must(app.stat().st_mtime != long_ago, f"{app.name} was open and wasn't replaced")
     must(not (app.parent / "_internal").exists(), "_internal is still there")
     installed(app, filetypes.version())
+
+
+# A script in a console window of its own, which reads the program (1) and converts a large picture (2, 3) with its helper (4),
+# and says how that ended (5). (Others may delete what it has open, as with a virus scanner.)
+SCRIPT = """
+import ctypes, pathlib, subprocess, sys, time
+program, picture, made, helper, said = sys.argv[1:]
+ctypes.windll.kernel32.CreateFileW.restype = ctypes.c_void_p
+held = ctypes.windll.kernel32.CreateFileW(ctypes.c_wchar_p(program), 0x80000000, 7, None, 3, 0, None)
+converts = subprocess.Popen([helper, "convert", picture, made])
+pathlib.Path(said + " begun").write_text(str(held))
+pathlib.Path(said).write_text(str(converts.wait()))
+time.sleep(600)
+"""
+
+
+def leaves_others_alone(setup, app, tmp):
+    """A silent install over this one while another program only reads ours, and converts with it: our conversion is stopped, as
+    its file is replaced, and the other program goes on. (Setup once closed whoever had the file open, and with a program on
+    a console all others there: on GitHub's machines their own agent, and the machine was lost.)"""
+    said, made, large = tmp / "said", tmp / "large.jxl", tmp / "large.ppm"
+    side = 12000
+    with open(large, "wb") as f:
+        f.write(b"P6\n%d %d\n255\n" % (side, side))
+        line = os.urandom(side * 3)
+        f.writelines(line[y:] + line[:y] for y in range(side))
+    hidden = subprocess.STARTUPINFO(dwFlags=subprocess.STARTF_USESHOWWINDOW, wShowWindow=0)
+    other = subprocess.Popen([sys.executable, "-c", SCRIPT, app, large, made, app.with_suffix(".com"), said], creationflags=subprocess.CREATE_NEW_CONSOLE,
+                             startupinfo=hidden)
+    try:
+        until = time.time() + 60
+        while not Path(f"{said} begun").is_file() and time.time() < until:
+            must(other.poll() is None, f"the other program ended by itself, with {other.returncode}")
+            time.sleep(0.05)
+        time.sleep(1)
+        must(not said.is_file(), f"the conversion was over before the install: {said.is_file() and said.read_text()}")
+        silent(setup)
+        must(other.poll() is None, f"an install over this one ended a program that only reads ours, with {other.returncode:#x}" if other.poll() is not None else "")
+        must(said.is_file() and said.read_text() != "0", f"the conversion ended with {said.read_text() if said.is_file() else 'nothing'}")
+        must(not [f for f in tmp.iterdir() if f.name.startswith(made.name)], "the conversion left half a picture")
+    finally:
+        other.kill()
+        other.wait()
+        large.unlink()
+    print("an install over this one stops its own conversion, and leaves another program alone that reads ours")
 
 
 def this_pc():
@@ -486,6 +531,7 @@ def main():
             thumbnails(app, registry, tmp)
         opens(old_entry or registry.values(rf"{KEY}\shell\open\command")[""], tmp)
         if a.what == "install":
+            leaves_others_alone(a.setup, app, tmp)
             updates(a.setup, app, registry)
             run(app.with_suffix(".com"), "thumbnails", "all", check=True)
         uninstall(app, registry, before, files_before)

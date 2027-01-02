@@ -68,8 +68,8 @@ SolidCompression=yes
 LZMAUseSeparateProcess=yes
 WizardStyle=modern
 ChangesAssociations=yes
-CloseApplications=yes
-CloseApplicationsFilter=*.exe,*.com
+; (Our own programs are closed by windows\close.iss. This would close whoever has one of the files open.)
+CloseApplications=no
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
@@ -159,6 +159,7 @@ Type: filesandordirs; Name: "{%TEMP}\Deep Field Viewer thumbnails"
 
 [Code]
 #include AddBackslash(SourcePath) + "windows\thumbnails.iss"
+#include AddBackslash(SourcePath) + "windows\close.iss"
 
 function ForEverybody(Param: String): String;
 begin

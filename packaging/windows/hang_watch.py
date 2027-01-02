@@ -126,28 +126,33 @@ def one_step():
         log = HERE / f"setup-{name}.log"
         told(f"install {name} {more}")
         r = subprocess.run([setup, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", *words, *more, f"/LOG={log}"], timeout=300)
-        said = [x[26:] for x in log.read_text(encoding="utf-8", errors="replace").splitlines() if re.search("using one of|RestartM|hutting|hut down", x)]
+        said = [x[26:] for x in log.read_text(encoding="utf-8", errors="replace").splitlines() if re.search("using one of|hutting|hut down|open, and is left|Our windows|in use|etrying|rror", x)]
         told(f"install {name}: {r.returncode} {said}")
     install("first", "/CURRENTUSER", "/TASKS=openwith,thumbnails")
-    # A program that reads ours, and its parent that only shares its console.
-    child = f"import time; f = open(r'{app}', 'rb'); time.sleep(600)"
-    parent = f"import subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', {child!r}]); print(p.pid, flush=True); time.sleep(600)"
-    hidden = subprocess.STARTUPINFO(dwFlags=1, wShowWindow=0)
-    p = subprocess.Popen([sys.executable, "-c", parent], creationflags=0x10, startupinfo=hidden, stdout=subprocess.PIPE, text=True)
-    reader = int(p.stdout.readline())
-    time.sleep(1)
-    told(f"DECOY: {reader} reads our program, {p.pid} shares its console; they hold: {holders([app])}")
-    install("decoy")
-    time.sleep(2)
-    alive = {q[0] for q in processes()}
-    told(f"DECOY: after the install the reader {'lives' if reader in alive else 'IS GONE'}, the one on its console {'lives' if p.poll() is None else f'IS GONE, {p.returncode:#x}'}")
-    subprocess.run(["taskkill", "/f", "/t", "/pid", str(p.pid)], capture_output=True)
+    with tempfile.TemporaryDirectory(prefix="dfv setup ") as folder:
+        t.silent = lambda setup, *words: install("decoy", *words)
+        was = app.stat().st_mtime
+        try:
+            t.leaves_others_alone(setup, app, Path(folder))
+            told("DECOY: after the install it is as it should be")
+        except SystemExit as e:
+            told(f"DECOY: after the install: {e}")
+        # A viewer that a console started, and one by itself.
+        pic = t.ppm(Path(folder) / "seen.ppm")
+        for how in (["powershell", "-NoProfile", "-Command", f"& '{app}' '{pic}'; Start-Sleep 60"], ["cmd", "/c", "start", "/wait", "", str(app), str(pic)]):
+            p = subprocess.Popen(how, creationflags=0x10, startupinfo=subprocess.STARTUPINFO(dwFlags=1, wShowWindow=0))
+            time.sleep(6)
+            told(f"VIEWER by {how[0]}: {holders([app])}")
+            install(f"viewer-{how[0]}")
+            told(f"VIEWER by {how[0]}: after: {holders([app])}, {how[0]} {p.poll()}")
+            subprocess.run(["taskkill", "/f", "/t", "/pid", str(p.pid)], capture_output=True)
     threading.Thread(target=probe, args=([app, app.with_suffix(".com")],), daemon=True).start()
     with tempfile.TemporaryDirectory(prefix="dfv setup ") as folder:
         command = t.Registry().values(rf"{t.KEY}\shell\open\command")[""]
         for n in range(times):
             t.opens(command, Path(folder))
             for word in ("all", "missing"):
+                time.sleep(0.3)
                 subprocess.run([app.with_suffix(".com"), "thumbnails", word], stdout=subprocess.DEVNULL)
             install(f"again {n}")
     told("=== the steps are done")
