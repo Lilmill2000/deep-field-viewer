@@ -263,6 +263,8 @@ def leaves_others_alone(setup, app, tmp):
     its file is replaced, and the other program goes on. (Setup once closed whoever had the file open, and with a program on
     a console all others there: on GitHub's machines their own agent, and the machine was lost.)"""
     said, made, large = tmp / "said", tmp / "large.jxl", tmp / "large.ppm"
+    for old in (said, Path(f"{said} begun")):
+        old.unlink(missing_ok=True)
     side = 12000
     with open(large, "wb") as f:
         f.write(b"P6\n%d %d\n255\n" % (side, side))
