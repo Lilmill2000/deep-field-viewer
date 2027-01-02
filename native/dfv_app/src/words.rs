@@ -382,6 +382,9 @@ pub fn thumbnails_stuck(stuck: &[String]) -> String {
     format!("This program isn't allowed to give back {}: their thumbnails are still Deep Field Viewer's.", stuck.join(" "))
 }
 
+#[cfg(windows)]
+pub const THUMBNAILS_HANG: &str = "Windows doesn't answer, so the thumbnails may not have been changed. Try again later.";
+
 /// Also what the viewer's setting says under its ticks.
 pub fn no_thumbnails(no: &No) -> String {
     match no {

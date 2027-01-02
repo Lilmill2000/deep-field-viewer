@@ -52,7 +52,12 @@ pub fn run(word: &str, all_users: bool, test_hive: Option<&std::ffi::OsStr>) -> 
         crate::tell("not a file of the test's own");
         return crate::EXIT_FAILED;
     }
-    match switch(word, all_users) {
+    #[cfg(windows)]
+    let limit = here::Limit::of(here::LONGEST);
+    let switched = switch(word, all_users);
+    #[cfg(windows)]
+    drop(limit);
+    match switched {
         Ok(Switched { taken, left, stuck }) => {
             crate::say(&crate::words::thumbnails_now(&taken, &stuck));
             if !left.is_empty() {
@@ -93,12 +98,14 @@ mod here {
     use std::ffi::{c_void, OsStr};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+    use std::time::{Duration, Instant};
 
     use dfv_engine::kinds::KINDS;
     use dfv_engine::small::wic;
     use windows::core::w;
     use windows::Win32::Foundation::{CloseHandle, WAIT_ABANDONED, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+    use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, ReleaseMutex, TerminateProcess, WaitForSingleObject};
 
     use super::keys::{self, Mode, World, MACHINE, USER};
     use super::{No, Switched};
@@ -109,6 +116,64 @@ mod here {
 
     /// The registry is one of a test's own, which the Explorer knows nothing of.
     static TESTED: AtomicBool = AtomicBool::new(false);
+
+    /// It takes well under a second, and waits 20 for another that is switching.
+    pub const LONGEST: Duration = Duration::from_secs(60);
+
+    /// The setup and the uninstaller wait for the command without a limit of their own, and it asks
+    /// what others made (a decoder from Windows' Store): if it hangs there, the process ends after
+    /// this long, unless this is dropped before. What is half written the next switch and the uninstaller give back.
+    pub struct Limit(#[allow(dead_code)] Sender<()>);
+
+    impl Limit {
+        pub fn of(longest: Duration) -> Limit {
+            let (limit, ended) = channel();
+            std::thread::spawn(move || {
+                if ended.recv_timeout(longest) != Err(RecvTimeoutError::Timeout) {
+                    return;
+                }
+                // (Told by a thread of its own: what hangs may hold the output.)
+                let told = std::thread::spawn(|| crate::tell(crate::words::THUMBNAILS_HANG));
+                let until = Instant::now() + Duration::from_secs(2);
+                while !told.is_finished() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                // SAFETY: this process itself. (An ordinary exit waits for DLLs, and one may be what hangs.)
+                let _ = unsafe { TerminateProcess(GetCurrentProcess(), crate::EXIT_FAILED as u32) };
+            });
+            Limit(limit)
+        }
+    }
+
+    /// A process that hangs as no exit gets out of: a thread holds the lock on the DLLs for good.
+    #[cfg(test)]
+    #[test]
+    fn a_hang_comes_to_an_end() {
+        #[link(name = "ntdll")]
+        unsafe extern "system" {
+            fn LdrLockLoaderLock(flags: u32, state: *mut u32, cookie: *mut usize) -> i32;
+        }
+        const CHILD: &str = "DFV_TEST_HANGS";
+        if std::env::var_os(CHILD).is_some() {
+            drop(Limit::of(Duration::from_millis(50)));
+            std::thread::sleep(Duration::from_millis(300));
+            println!("one that ended in time goes on");
+            let _limit = Limit::of(Duration::from_millis(1000));
+            // (A thread that begins needs that lock, too.)
+            std::thread::sleep(Duration::from_millis(500));
+            let (mut state, mut cookie) = (0, 0);
+            // SAFETY: two places for the answers.
+            assert_eq!(unsafe { LdrLockLoaderLock(0, &mut state, &mut cookie) }, 0);
+            std::thread::sleep(Duration::from_secs(600));
+        }
+        let began = Instant::now();
+        let name = "cmd_thumbnails::here::a_hang_comes_to_an_end";
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args([name, "--exact", "--nocapture"]).env(CHILD, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("one that ended in time goes on"), "{said}");
+        assert_eq!(out.status.code(), Some(crate::EXIT_FAILED), "{said}");
+        assert!(began.elapsed() < Duration::from_secs(30), "{:?}", began.elapsed());
+    }
 
     fn folder() -> Option<PathBuf> {
         Some(std::env::current_exe().ok()?.parent()?.to_path_buf())

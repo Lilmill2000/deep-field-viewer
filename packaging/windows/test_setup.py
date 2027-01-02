@@ -6,7 +6,8 @@ the user's registry and folders, and opens the program's window. Anywhere else i
         cmd and PowerShell, "Open with" has an entry for every extension that opens, and one opens a
         picture, the Explorer gets a thumbnail of a type that Windows has none for, also of "all" and after "off"
         what it had, and silent updates leave that as it is, and other programs that have its files open; after
-        uninstalling nothing is left, also when the program itself was gone before
+        uninstalling nothing is left, also when the program itself was gone before. Then the setup with its windows,
+        answered as a person would, over the open viewer; and the install for everybody, over itself and gone again
     python packaging/windows/test_setup.py update SETUP.exe --old DeepFieldViewer-1.1.0-Setup.exe
         the published 1.1.0, then this one over it while 1.1.0 shows a picture: it is closed, Python is
         gone, the program is the new one, what the user had chosen and set is there. Then this one over
@@ -288,6 +289,106 @@ def leaves_others_alone(setup, app, tmp):
     print("an install over this one stops its own conversion, and leaves another program alone that reads ours")
 
 
+def by_hand(setup, command, app, tmp):
+    """The setup with its windows over the open viewer: it says that it will close it. "Cancel" leaves the viewer alone and
+    one can go back; "OK" closes it. At the end it starts the new one."""
+    import ctypes
+    from ctypes import wintypes as W
+    u32 = ctypes.WinDLL("user32")
+    callback = ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+    u32.SendMessageTimeoutW.argtypes = [W.HWND, W.UINT, W.WPARAM, ctypes.c_void_p, W.UINT, W.UINT, ctypes.c_void_p]
+    u32.PostMessageW.argtypes = [W.HWND, W.UINT, W.WPARAM, W.LPARAM]
+    u32.GetParent.restype, u32.GetParent.argtypes = W.HWND, [W.HWND]
+
+    def text(hwnd):
+        said = ctypes.create_unicode_buffer(20000)
+        u32.SendMessageTimeoutW(hwnd, 0x000D, len(said), said, 2, 1000, None)       # WM_GETTEXT, SMTO_ABORTIFHUNG
+        return said.value
+
+    def kind(hwnd):
+        name = ctypes.create_unicode_buffer(100)
+        u32.GetClassNameW(W.HWND(hwnd), name, 100)
+        return name.value
+
+    def visible(parent=None):
+        found = []
+        look = callback(lambda hwnd, _: bool(u32.IsWindowVisible(W.HWND(hwnd)) and found.append(hwnd)) or True)
+        u32.EnumWindows(look, 0) if parent is None else u32.EnumChildWindows(W.HWND(parent), look, 0)
+        return found
+
+    def press(button):
+        # (What its window is told when it is clicked. A click itself needs the window to be the active one.)
+        u32.PostMessageW(u32.GetParent(button), 0x0111, u32.GetDlgCtrlID(W.HWND(button)) & 0xFFFF, button)      # WM_COMMAND, BN_CLICKED
+    LOG.unlink(missing_ok=True)
+    viewer, _ = shown(command, tmp)
+    installer = subprocess.Popen([str(setup), "/CURRENTUSER", "/NORESTART", f"/LOG={LOG}"])
+    answers, back, until, seen = ["Cancel", "OK"], False, time.time() + 150, []
+    try:
+        while installer.poll() is None:
+            must(time.time() < until, f"the setup with its windows doesn't come to an end; seen last: {seen[-3:]}")
+            time.sleep(0.5)
+            for window in visible():
+                box = kind(window) == "#32770" and text(window) == "Setup"
+                if not (box or kind(window) == "TWizardForm") or not u32.IsWindowEnabled(W.HWND(window)):
+                    continue
+                parts = {text(h): h for h in visible(window)}
+                said = [t for t in parts if t and len(t) < 300]
+                if not seen or seen[-1] != said:
+                    seen.append(said)
+                buttons = {t.replace("&", "").strip("<> "): h for t, h in parts.items() if u32.IsWindowEnabled(W.HWND(h))}
+                if box:
+                    must(answers and any("is open. Setup will close it now." in t for t in said), f"the setup asks {said}")
+                    must(viewer.poll() is None, "the viewer was closed before the setup asked")
+                    back = answers[0] == "Cancel"
+                    press(buttons[answers.pop(0)])
+                elif back:
+                    if any("is still open" in t for t in said):
+                        must(viewer.poll() is None, "Cancel closed the viewer")
+                        must("Back" in buttons, f"after Cancel there is no way back: {said}")
+                        press(buttons["Back"])
+                        back = False
+                elif "I accept the agreement" in buttons and "Next" not in buttons:
+                    press(buttons["I accept the agreement"])
+                else:
+                    for name in ("Next", "Install", "Finish"):
+                        if name in buttons:
+                            press(buttons[name])
+                            break
+        must(installer.returncode == 0 and not answers, f"the setup ended with {installer.returncode}, and {answers} weren't asked for; seen: {seen}")
+        must(viewer.wait(30) is not None, "")
+        # (The new one, by the tick on the last page.)
+        must(run("taskkill", "/f", "/im", EXE, capture_output=True).returncode == 0, "the setup didn't start the new viewer")
+    finally:
+        for p in (viewer, installer):
+            if p.poll() is None:
+                p.kill()
+    installed(app, filetypes.version())
+    print("the setup with its windows says that the viewer is open, leaves it at Cancel, and closes it at OK")
+
+
+def install_for_everybody(setup, app, tmp, registry, before, files_before):
+    """Installed for all users, and over itself, where the setup has an administrator's rights: others are left alone then, too."""
+    import ctypes
+    import winreg
+    if not ctypes.WinDLL("shell32").IsUserAnAdmin():
+        return print("for everybody: not tried, this is no administrator")
+    everybody, menu = Registry(winreg.HKEY_LOCAL_MACHINE), Path(os.environ["ProgramData"]) / r"Microsoft\Windows\Start Menu\Programs"
+    keys = (KEY, RECORDS, rf"{WATCHED[3]}\{{6F1C2B9E-4D7A-4E3B-9C8F-2A5D1E7B3C40}}_is1", r"Software\Classes\CLSID\{409607BC-907D-4FB2-89CB-37ADFFFEF8F7}")
+    must(not any(everybody.values(k) is not None for k in keys), "it is installed for everybody already")
+    silent(setup, "/ALLUSERS", "/TASKS=openwith,thumbnails")
+    installed(app, filetypes.version())
+    must(mode(everybody) == "missing" and mode(registry) is None, f"for everybody: {mode(everybody)}, for the user {mode(registry)}")
+    leaves_others_alone(setup, app, tmp)            # (Setup knows by itself that it was for everybody.)
+    must(all(everybody.values(k) is not None for k in keys) and registry.values(keys[2]) is None, "the second install wasn't for everybody")
+    must(list(menu.rglob(f"{NAME}*")), "nothing in everybody's Start menu")
+    uninstall(app, registry, before, files_before)
+    until = time.time() + 30
+    while (left := [k for k in keys if everybody.values(k) is not None] + list(menu.rglob(f"{NAME}*"))) and time.time() < until:
+        time.sleep(0.5)
+    must(not left, f"left for everybody: {left}")
+    print("installed for everybody, over itself, and gone again")
+
+
 def this_pc():
     """The machine of this PC, as a program's header has it, whatever this Python is made for."""
     import ctypes
@@ -564,6 +665,10 @@ def main():
                     must(time.time() < until, f"{app.name} can't be deleted")
                     time.sleep(0.2)
             uninstall(app, registry, before, files_before)
+            silent(a.setup, "/CURRENTUSER", "/TASKS=openwith,thumbnails")
+            by_hand(a.setup, registry.values(rf"{KEY}\shell\open\command")[""], app, tmp)
+            uninstall(app, registry, before, files_before)
+            install_for_everybody(a.setup, app, tmp, registry, before, files_before)
 
 
 if __name__ == "__main__":
