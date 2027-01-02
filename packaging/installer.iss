@@ -154,6 +154,8 @@ Filename: "{app}\{#AppExe}"; Parameters: "thumbnails off{code:ForEverybody}"; Fl
 [UninstallDelete]
 ; the window's place and last choices, cached previews, 1.1.0's error log
 Type: filesandordirs; Name: "{localappdata}\DeepFieldViewer"
+; what an update from 1.1.0 couldn't remove
+Type: filesandordirs; Name: "{app}\_internal"
 ; where the thumbnails' DLL puts large files while it reads them; one may be there still if Windows ended it then
 Type: filesandordirs; Name: "{%TEMP}\Deep Field Viewer thumbnails"
 
@@ -200,6 +202,22 @@ begin
   Old := ExpandConstant('{app}\{#Thumbs}');
   if FileExists(Old) and not DeleteFile(Old) then
     RenameFile(Old, ExpandConstant('{app}\dfv_thumbs-') + GetDateTimeString('yyyymmddhhnnss', #0, #0) + '.old.dll');
+end;
+
+{ [InstallDelete] tries once. 1.1.0 is a program for x86-64: an Arm PC's Windows, which translates those, has its libraries
+  open for a while after it has been closed. }
+procedure CurStepChanged(Step: TSetupStep);
+var
+  Old: String;
+  Tries: Integer;
+begin
+  Old := ExpandConstant('{app}\_internal');
+  if (Step <> ssPostInstall) or not DirExists(Old) then exit;
+  for Tries := 1 to 120 do begin
+    if DelTree(Old, True, True, True) then break;
+    Sleep(250);
+  end;
+  Log(Format('_internal: tried %d times, is there: %d', [Tries, Ord(DirExists(Old))]));
 end;
 
 { The DLL of before: Windows lets go of it a few seconds after the last thumbnail. }

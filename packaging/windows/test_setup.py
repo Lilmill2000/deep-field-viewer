@@ -239,6 +239,7 @@ def install_over_open(setup, command, app, tmp):
             p.kill()
     must(app.stat().st_mtime != long_ago, f"{app.name} was open and wasn't replaced")
     must(not (app.parent / "_internal").exists(), "_internal is still there")
+    print(*(line[26:] for line in LOG.read_text(encoding="utf-8-sig", errors="replace").splitlines() if "_internal: tried" in line), sep="\n")
     installed(app, filetypes.version())
 
 
@@ -493,7 +494,8 @@ def main():
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
         sys.exit("This installs and uninstalls Deep Field Viewer: on GitHub's own machines only.")
     if a.what == "portable":
-        with tempfile.TemporaryDirectory(prefix="dfv zip ") as folder, zipfile.ZipFile(a.setup) as z:
+        # (Windows or GitHub's agent may have the program open for a moment still.)
+        with tempfile.TemporaryDirectory(prefix="dfv zip ", ignore_cleanup_errors=True) as folder, zipfile.ZipFile(a.setup) as z:
             z.extractall(folder)
             of_this_pc(Path(folder) / NAME)
             check_package.convert(Path(folder) / NAME / COM, filetypes.version(), Path(folder))
