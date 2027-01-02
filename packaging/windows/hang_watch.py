@@ -80,6 +80,79 @@ def test():
     told("=== the test is done")
 
 
+# ---------------------------------------------------------------- the one step, by itself
+
+def holders(files):
+    """Who has one of these files open, by the Restart Manager: [(pid, name, its type)]. It closes nobody."""
+    rm, session, key = ctypes.WinDLL("rstrtmgr"), ctypes.c_ulong(), ctypes.create_unicode_buffer(40)
+    if rm.RmStartSession(ctypes.byref(session), 0, key):
+        return []
+    try:
+        names = (ctypes.c_wchar_p * len(files))(*map(str, files))
+        rm.RmRegisterResources(session, len(files), names, 0, None, 0, None)
+        need, n, why, buf = ctypes.c_uint(), ctypes.c_uint(20), ctypes.c_ulong(), (ctypes.c_ubyte * (668 * 20))()
+        if rm.RmGetList(session, ctypes.byref(need), ctypes.byref(n), buf, ctypes.byref(why)):
+            return []
+        b = bytes(buf)
+        return [(int.from_bytes(b[i * 668:i * 668 + 4], "little"), b[i * 668 + 12:i * 668 + 524].decode("utf-16-le").split("\0")[0], b[i * 668 + 652]) for i in range(n.value)]
+    finally:
+        rm.RmEndSession(session)
+
+
+def probe(files):
+    """Tell who has them open, from when to when, as long as this process lives."""
+    there, asked = {}, 0
+    while True:
+        now = {h for h in holders(files) if h[0] != os.getpid() and "Deep Field Viewer" not in h[1]}
+        asked += 1
+        for h in now - set(there):
+            there[h] = time.time()
+            told(f"    probe {asked}: {h} has our program open")
+        for h in set(there) - now:
+            told(f"    probe {asked}: {h} no longer, after {time.time() - there.pop(h):.2f} s")
+        time.sleep(0.02)
+
+
+def one_step():
+    """What a silent install over this program does to others that read its file; then N times: open it, close it, install over it."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import tempfile
+    import test_setup as t
+    setup, times = sys.argv[2], int(sys.argv[3])
+    more = os.environ.get("DFV_SETUP_WORDS", "").split()
+    app = Path(os.environ["LOCALAPPDATA"]) / "Programs" / t.NAME / t.EXE
+
+    def install(name, *words):
+        log = HERE / f"setup-{name}.log"
+        told(f"install {name} {more}")
+        r = subprocess.run([setup, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", *words, *more, f"/LOG={log}"], timeout=300)
+        said = [x[26:] for x in log.read_text(encoding="utf-8", errors="replace").splitlines() if re.search("using one of|RestartM|hutting|hut down", x)]
+        told(f"install {name}: {r.returncode} {said}")
+    install("first", "/CURRENTUSER", "/TASKS=openwith,thumbnails")
+    # A program that reads ours, and its parent that only shares its console.
+    child = f"import time; f = open(r'{app}', 'rb'); time.sleep(600)"
+    parent = f"import subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', {child!r}]); print(p.pid, flush=True); time.sleep(600)"
+    hidden = subprocess.STARTUPINFO(dwFlags=1, wShowWindow=0)
+    p = subprocess.Popen([sys.executable, "-c", parent], creationflags=0x10, startupinfo=hidden, stdout=subprocess.PIPE, text=True)
+    reader = int(p.stdout.readline())
+    time.sleep(1)
+    told(f"DECOY: {reader} reads our program, {p.pid} shares its console; they hold: {holders([app])}")
+    install("decoy")
+    time.sleep(2)
+    alive = {q[0] for q in processes()}
+    told(f"DECOY: after the install the reader {'lives' if reader in alive else 'IS GONE'}, the one on its console {'lives' if p.poll() is None else f'IS GONE, {p.returncode:#x}'}")
+    subprocess.run(["taskkill", "/f", "/t", "/pid", str(p.pid)], capture_output=True)
+    threading.Thread(target=probe, args=([app, app.with_suffix(".com")],), daemon=True).start()
+    with tempfile.TemporaryDirectory(prefix="dfv setup ") as folder:
+        command = t.Registry().values(rf"{t.KEY}\shell\open\command")[""]
+        for n in range(times):
+            t.opens(command, Path(folder))
+            for word in ("all", "missing"):
+                subprocess.run([app.with_suffix(".com"), "thumbnails", word], stdout=subprocess.DEVNULL)
+            install(f"again {n}")
+    told("=== the steps are done")
+
+
 # ---------------------------------------------------------------- the watcher
 
 API = f"https://api.github.com/repos/{os.environ.get('GITHUB_REPOSITORY')}/check-runs"
@@ -171,6 +244,7 @@ def worker_log():
 def watch():
     first = {p[0]: p[2] for p in processes()}
     began, sent, last_size, last_move, check, troubled = time.time(), 0, -1, time.time(), None, False
+    told_of = set()
     name = f"watch {os.environ['HANG_NAME']}"
     ends = HERE / "end"
     extra, kept, lost = [], [], 0
@@ -180,9 +254,15 @@ def watch():
             last_size, last_move = size, time.time()
         still = time.time() - last_move
         over = ends.exists()
-        every = 12 if still < 60 else 30
+        every = 15 if still < 60 else 30
+        logs = sorted(HERE.glob("setup-*.log"), key=lambda p: p.stat().st_mtime)[-1:]
+        caught = [x for p in logs if p not in told_of for x in p.read_text(encoding="utf-8", errors="replace").splitlines() if "an application using" in x or "hutting" in x]
+        if caught and len(caught) > 1:
+            told_of.update(logs)
+            told(f"!!! {logs[0].name}: {caught}")
+            sent = 0
         if time.time() - sent < every and not over:
-            time.sleep(1)
+            time.sleep(0.1)
             continue
         sent = time.time()
         lines, now = seen(first)
@@ -227,4 +307,4 @@ def start():
 
 
 if __name__ == "__main__":
-    {"start": start, "watch": watch, "test": test}[sys.argv[1]]()
+    {"start": start, "watch": watch, "test": test, "one": one_step}[sys.argv[1]]()
