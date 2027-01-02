@@ -117,8 +117,13 @@ def entries(registry, app, kinds):
     return wrong
 
 
+LOG = Path(tempfile.gettempdir()) / "dfv-setup.log"          # what the last install or uninstall says of itself
+
+
 def must(ok, why):
     if not ok:
+        if LOG.is_file():
+            print("The last setup said:", LOG.read_text(encoding="utf-8-sig", errors="replace"), sep="\n")
         sys.exit(f"FAILED: {why}")
 
 
@@ -127,7 +132,8 @@ def run(*args, **kw):
 
 
 def silent(program, *args):
-    r = run(program, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", *args)
+    LOG.unlink(missing_ok=True)
+    r = run(program, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", f"/LOG={LOG}", *args)
     must(r.returncode == 0, f"{Path(program).name} ended with {r.returncode}")
 
 
@@ -459,11 +465,15 @@ def uninstall(app, registry, before, files_before):
     silent(app.parent / "unins000.exe")
     until = time.time() + 60
     while True:
-        new = registry.everything() - before - SHARED
-        stores = not_ours(new)
-        # (Its last part goes on by itself: the folder may be gone before the thumbnails are given back.)
-        if not (app.parent.exists() or new - stores) or time.time() > until:
-            break
+        # (Its last part goes on by itself: the folder may be gone before the thumbnails are given back, and then
+        # keys go while they are read.)
+        try:
+            new = registry.everything() - before - SHARED
+            stores = not_ours(new)
+            if not (app.parent.exists() or new - stores) or time.time() > until:
+                break
+        except OSError:
+            must(time.time() < until, "the registry changes all the time")
         time.sleep(0.5)
     if stores:
         print(f"{len(stores)} new entries of an app of Windows' Store are not looked at")
