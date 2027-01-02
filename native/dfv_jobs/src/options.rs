@@ -285,7 +285,7 @@ fn four(v: &str) -> Option<[f64; 4]> {
 
 /// The ending of a file's name, if it is one that pictures have: nothing else of what a
 /// stranger calls a file becomes part of the name of one.
-fn ext_of(name: &str) -> Option<String> {
+pub fn ext_of(name: &str) -> Option<String> {
     let ext = format!(".{}", name.rsplit_once('.')?.1.to_lowercase());
     KINDS.iter().flat_map(|k| k.exts).find(|e| **e == ext).map(|e| e[1..].to_string())
 }

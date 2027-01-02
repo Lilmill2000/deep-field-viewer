@@ -251,8 +251,13 @@ pub fn replace(part: &Path, out: &Path) -> Result<(), Error> {
 
 /// `imaging._remove(path)`: delete a half-written file, retrying briefly
 /// (20 tries, 100 ms apart) while it is still open. Not there is done.
+///
+/// A large one only loses its name here, on Unix: what is in it goes on a thread of its own,
+/// which takes as long as giving back as much memory.
 pub fn remove(path: &Path) {
     let path = long_path(path);
+    #[cfg(unix)]
+    let _goes = Goes::of(&path);
     for _ in 0..20 {
         match sys::delete(&path) {
             Ok(()) | Err(2) => return,
@@ -276,6 +281,28 @@ fn names_of_parts() {
     assert!(is_part(part_path(Path::new("a/b.png")).file_name().unwrap()));
     for not in ["dfv-0123456789abcdef-.part", "dfv-0123456789abcde-1.part", "dfv-0123456789abcdeg-1.part", "dfv-0123456789abcdef-1.png"] {
         assert!(!is_part(not.as_ref()), "{not}");
+    }
+}
+
+/// A file that is held open until it has no name any more (`remove`).
+#[cfg(unix)]
+struct Goes(Option<std::fs::File>);
+
+#[cfg(unix)]
+impl Goes {
+    fn of(path: &Path) -> Goes {
+        use std::os::unix::fs::OpenOptionsExt;
+        // (Neither a link nor what would be waited for.)
+        Goes(std::fs::File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Goes {
+    fn drop(&mut self) {
+        let Some(file) = self.0.take() else { return };
+        let bytes = file.metadata().map_or(0, |is| is.len());
+        crate::room::given_back(file, usize::try_from(bytes).unwrap_or(usize::MAX));
     }
 }
 
@@ -557,6 +584,24 @@ mod unix_tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    /// Large or small, a file is gone when `remove` is back; of a link, the link alone.
+    #[test]
+    fn what_is_removed_is_gone_at_once() {
+        let d = std::env::temp_dir().join(format!("dfv-target-goes-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let (large, small, link) = (d.join("large"), d.join("small"), d.join("link"));
+        fs::write(&large, vec![1u8; 40 << 20]).unwrap();
+        fs::write(&small, b"1").unwrap();
+        std::os::unix::fs::symlink(&small, &link).unwrap();
+        remove(&link);
+        assert!(small.exists() && link.symlink_metadata().is_err());
+        remove(&large);
+        remove(&small);
+        remove(&small); // (Not there is done.)
+        // (The folder can go as well: nothing is in it.)
+        fs::remove_dir(&d).unwrap();
+    }
 
     #[test]
     fn a_save_on_unix() {

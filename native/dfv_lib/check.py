@@ -4,8 +4,8 @@
 
 LIBRARY: deepfield.dll, libdeepfield.so or libdeepfield.dylib. Its exports are dfe_* and
 all that deepfield.h names; the example runs; tests/border.c finds nothing wrong, on many
-threads at once. (A JPEG that is read at half its size by one thread alone, such as one of
-419 x 301 pixels for 100, has another answer there: EMBED.md. --tool: valgrind, with tests/valgrind.supp.) Needs a C compiler (CC, else gcc or cc), on Windows also objdump.
+threads at once. (--tool: valgrind, with tests/valgrind.supp.) Needs a C compiler (CC, else gcc
+or cc), on Windows also objdump.
 """
 
 import argparse

@@ -324,7 +324,11 @@ fn write_part(part: &Path, write: impl FnOnce(&mut dyn Out) -> Result<(), Refusa
     // file that isn't on the disk yet, 50 ms and more for 500 MB, when it is removed: of
     // several files one after the other, but of files that are cut at the same time.)
     if written.is_err() {
-        let _ = out.given_up().set_len(0);
+        let out = out.given_up();
+        // (Elsewhere `remove` sees to that.)
+        #[cfg(windows)]
+        let _ = out.set_len(0);
+        drop(out);
         target::remove(part);
     } else {
         drop(out);

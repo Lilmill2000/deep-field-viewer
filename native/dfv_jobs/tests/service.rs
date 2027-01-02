@@ -6,12 +6,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicI32;
 
 use dfv_engine::fit::{Mode, Want};
+use dfv_engine::sniff::RAW_EXTS;
 use dfv_engine::{Budget, Kind, Store};
 use dfv_jobs::ask::{Colour, Convert, Remove, Subsampling};
 use dfv_jobs::convert::{convert, Who};
 use dfv_jobs::options::{parse, Ask, Format, Route};
 use dfv_jobs::service::{info, look, make, pixels, Code, Fault, Grant, Limits, Made, Pixels};
 use dfv_jobs::trace::Trace;
+
+#[allow(dead_code)]
+#[path = "../../dfv_engine/tests/common/raws.rs"]
+mod raws;
 
 /// As in the programs: a refused request for memory is an error.
 #[global_allocator]
@@ -362,19 +367,19 @@ fn smaller_in_linear_light() {
 fn what_is_told_of_a_picture() {
     let d = Folder::new("info");
     let photo = d.photo("a.ppm", 60, 40);
-    let json = info(&photo).unwrap();
+    let json = info(&photo, None).unwrap();
     assert!(json.starts_with(r#"{"type":"picture","kind":"pnm","width":60,"height":40,"#) && !json.contains("path"), "{json}");
     assert!(json.ends_with(r#""alpha":false,"moves":false}"#), "{json}");
     // (Two frames of one pixel.)
     let frame = [0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0];
     let gif = [&b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff"[..], &frame, &frame, b";"].concat();
-    let moves = info(&d.file("a.gif", &gif)).unwrap();
+    let moves = info(&d.file("a.gif", &gif), None).unwrap();
     assert!(moves.ends_with(r#""moves":true}"#), "{moves}");
     // By way of a worker.
     let out = d.0.join("out");
     let made = run(&photo, &Ask::new(Route::Info), &out).unwrap();
     assert_eq!((made.width, made.height, made.mime, std::fs::read_to_string(&out).unwrap()), (60, 40, "application/json", json));
-    assert_eq!(info(&d.0.join("none")).unwrap_err().code, Code::BadRequest);
+    assert_eq!(info(&d.0.join("none"), None).unwrap_err().code, Code::BadRequest);
 }
 
 /// Beside others a picture has one thread, and alone all of them.
@@ -408,6 +413,17 @@ fn what_goes_wrong_has_its_code() {
     let empty = d.file("empty.png", b"");
     let cut = d.file("cut.png", &png[..40]);
     let pages = d.file("pages.tif", &tiff(&[(40, 30), (200, 500)]));
+    let wide = d.photo("wide.ppm", 6_000_000, 1);
+    // (A cursor of 32 x 32 whose bitmap says that it is 0 high.)
+    let mut icon = b"\0\0\x02\0\x01\0\x20\x20\0\0\x05\0\x07\0\xa8\x0c\0\0\x16\0\0\0\x28\0\0\0\x20\0\0\0\0\0\0\0\x01\0\x18".to_vec();
+    icon.resize(3262, 0);
+    let none_high = d.file("none_high.cur", &icon);
+    // (It lists one strip of 400 million. Written out it took minutes, and was "crashed" in the end.)
+    let tags: [(u16, u16, u32); 9] = [(256, 4, 8), (257, 4, 1 << 31), (258, 3, 16), (259, 3, 32773), (262, 3, 1), (273, 4, 200), (277, 3, 1), (278, 4, 5), (279, 4, 99)];
+    let mut high = b"II*\0\x08\0\0\0\x09\0".to_vec();
+    high.extend(tags.iter().flat_map(|(tag, kind, value)| [&tag.to_le_bytes()[..], &kind.to_le_bytes(), &1u32.to_le_bytes(), &value.to_le_bytes()].concat()));
+    high.resize(300, 0);
+    let high = d.file("high.tif", &high);
     let fault = |input: &Path, ask: &Ask, limits: Limits| look(input, ask, &limits, Budget { ram: GB, workers: 2 }).and_then(|l| make(l, &out, grant(), &GO)).expect_err("it is made");
     let ask = small("width=100");
     for (input, ask, limits, code, words) in [
@@ -422,6 +438,9 @@ fn what_goes_wrong_has_its_code() {
         (&photo, &whole("format=png&width=9000&enlarge=true"), Limits { out_pixels: 9000 * 6000 - 1, ..ANY }, Code::TooManyPixels, "The picture asked for has 9,000 x 6,000 pixels"),
         (&photo, &whole("format=png&crop=0,0,9000,9000"), Limits { out_pixels: 1_000_000, ..ANY }, Code::TooManyPixels, "The picture asked for has 9,000 x 9,000 pixels"),
         (&photo, &whole("format=webp&width=20000&enlarge=true"), ANY, Code::TooManyPixels, "WebP can't hold more than 16,383 px"),
+        // (No file of ours goes that far; a changed fax did, and was "crashed".)
+        (&wide, &whole("format=png"), ANY, Code::TooManyPixels, "This picture is too wide to be saved as a PNG here."),
+        (&high, &whole("format=png"), ANY, Code::Damaged, "This TIFF file is damaged or incomplete: it says the picture is 8 x 2,147,483,648 px"),
         // (The second of its pages.)
         (&pages, &whole("format=tiff"), Limits { pixels: 99_999, ..ANY }, Code::TooManyPixels, "This picture has 200 x 500 pixels"),
         (&photo, &whole("format=png&crop=5,5,0.2,9"), ANY, Code::BadRequest, "There is nothing to save"),
@@ -432,6 +451,11 @@ fn what_goes_wrong_has_its_code() {
         assert!(fault.message.starts_with(words) && !fault.message.contains('\n'), "{}", fault.message);
     }
     assert!(run(&photo, &ask, &out).is_ok());
+    // (Windows' own reader takes it, others don't. It was "crashed".)
+    for query in ["width=130&height=130", "width=130&height=130&fit=cover"] {
+        let got = run(&none_high, &small(query), &out).map_err(|fault| fault.code);
+        assert!(if cfg!(windows) { got.is_ok() } else { matches!(got, Err(Code::Damaged)) }, "{query}: {:?}", got.err());
+    }
 
     // A drawing has as many pixels as it is drawn with.
     let huge = d.file("huge.svg", br#"<svg xmlns="http://www.w3.org/2000/svg" width="20000" height="10000"><circle cx="9000" cy="5000" r="4000"/></svg>"#);
@@ -457,6 +481,121 @@ fn what_goes_wrong_has_its_code() {
         let ask = Ask { format: Format::Key("heic"), ..ask.clone() };
         assert_eq!(fault(&photo, &ask, ANY).code, Code::NotAvailable);
     }
+}
+
+/// A camera's file without its name gives the same as with it, to the byte; also with a name that
+/// says nothing, or given beside it. (Of `DFV_BENCH_DATA`'s `raw`, where that is, every one.)
+#[test]
+fn a_raw_without_its_name() {
+    let d = Folder::new("nameless");
+    let mut files = vec![("made.dng".to_string(), raws::dng(300, 200, 6, false))];
+    let dir = std::env::var_os("DFV_BENCH_DATA").map(|data| PathBuf::from(data).join("raw"));
+    for file in dir.and_then(|dir| std::fs::read_dir(dir).ok()).into_iter().flatten() {
+        let path = file.unwrap().path();
+        if path.extension().is_some_and(|e| RAW_EXTS.contains(&&*format!(".{}", e.to_string_lossy().to_lowercase()))) {
+            files.push((path.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(&path).unwrap()));
+        }
+    }
+    println!("{} files", files.len());
+    for (name, data) in &files {
+        let named = d.file(name, data);
+        // (Two of a RAW's reader at a time would be enough to miss it, should it not be let go.)
+        let others = [(d.file("in", data), None), (d.file("upload.tmp", data), None), (d.file("other", data), name.rsplit_once('.').map(|n| n.1.to_lowercase()))];
+        for query in ["width=256&format=png", "width=2048&format=png"] {
+            let made = |input: &Path, ext: Option<&String>| {
+                let out = d.0.join("out");
+                let made = run(input, &Ask { ext: ext.cloned(), ..small(query) }, &out).unwrap_or_else(|f| panic!("{name}: {}", f.message));
+                (made.width, made.height, made.note, std::fs::read(&out).unwrap())
+            };
+            let want = made(&named, None);
+            for (file, ext) in &others {
+                assert!(made(file, ext.as_ref()) == want, "{name} as {} {ext:?}, {query}", file.display());
+            }
+        }
+        let want = info(&named, None).unwrap();
+        for (file, ext) in &others {
+            assert_eq!(info(file, ext.as_deref()).unwrap(), want, "{name}");
+        }
+        // Nothing of that is left behind: the engine by itself goes by the name, as ever.
+        assert_eq!(dfv_engine::sniff::extension(&others[0].0), "");
+        // Cut short it is refused in words, or warned of; never anything worse.
+        for part in [0, 7, 100, data.len() / 50, data.len() / 2] {
+            let _ = look(&d.file("in", &data[..part]), &small("width=99"), &ANY, Budget { ram: GB, workers: 2 }).and_then(|l| make(l, &d.0.join("out"), grant(), &GO));
+        }
+        std::fs::remove_file(&named).unwrap();
+    }
+}
+
+/// Calls for the same file that overlap: what one goes by ends with it, and the others go on.
+#[test]
+fn a_raw_without_its_name_in_two_calls_at_a_time() {
+    let d = Folder::new("nameless-twice");
+    let file = d.file("in", &raws::dng(300, 200, 6, false));
+    let ask = small("width=99&format=png");
+    let look = || look(&file, &ask, &ANY, Budget { ram: GB, workers: 2 }).unwrap_or_else(|f| panic!("{}", f.message));
+    let made = |looked| {
+        let out = d.0.join("out");
+        make(looked, &out, grant(), &GO).unwrap_or_else(|f| panic!("{}", f.message));
+        std::fs::read(&out).unwrap()
+    };
+    let want = made(look());
+    let (one, other) = (look(), look());
+    drop(one);
+    assert!(dfv_engine::identify(&file).unwrap() != Some(Kind::Tiff), "the other still goes by it");
+    assert!(made(other) == want);
+    assert_eq!(dfv_engine::sniff::extension(&file), "");
+}
+
+/// A camera's file that is said to be something else is what it is, whoever says so.
+#[test]
+fn a_raw_under_another_name() {
+    let d = Folder::new("misnamed");
+    // (Too short to be read; what it is taken for is in the words.)
+    let fuji = [&b"FUJIFILMCCD-RAW 0201"[..], &[0; 400]].concat();
+    let said = |file: &Path, ext: Option<&str>| info(file, ext).unwrap_err().message;
+    let want = said(&d.file("a.raf", &fuji), None);
+    for (file, ext) in [("in", None), ("in", Some("raf")), ("in", Some("jpg")), ("a.jpg", None), ("a.jpg", Some("png"))] {
+        assert_eq!(said(&d.file(file, &fuji), ext), want, "{file} {ext:?}");
+    }
+}
+
+/// What can't be told from another kind is refused in words that ask for the name; what is no
+/// RAW isn't taken for one.
+#[test]
+fn a_name_is_asked_for_where_it_is_missed() {
+    let d = Folder::new("asked");
+    let photo = d.photo("a.ppm", 60, 40);
+    let refused = |file: &Path, ext: Option<&str>| {
+        let ask = Ask { ext: ext.map(String::from), ..small("width=20") };
+        let fault = run(file, &ask, &d.0.join("out")).expect_err("it is made");
+        assert_eq!(info(file, ext).unwrap_err().message, fault.message);
+        (fault.code, fault.message)
+    };
+    let text = b"Dear diary, this is no picture at all, but a few words in a file.";
+    let words = "if this is one, give its name as well (name=...).";
+    let (code, said) = refused(&d.file("in", text), None);
+    assert!(code == Code::Unsupported && said.starts_with("This file isn't a picture") && said.ends_with(words), "{said}");
+    // With a name, by the file's own or beside it, nothing is asked for.
+    for (file, ext) in [(d.file("in", text), Some("jpg")), (d.file("a.jpg", text), None)] {
+        let (_, said) = refused(&file, ext);
+        assert!(!said.contains("name="), "{said}");
+    }
+    // A TIFF that can't be read might be a camera's that doesn't say so.
+    let tiff = std::fs::read(d.made(&photo, "a.tif", "format=tiff")).unwrap();
+    let mut odd = tiff.clone();
+    let at = u32::from_le_bytes(odd[4..8].try_into().unwrap()) as usize;
+    let tag = (0..u16::from_le_bytes([odd[at], odd[at + 1]]) as usize).map(|i| at + 2 + i * 12).find(|&e| odd[e..e + 2] == [3, 1]).unwrap();
+    odd[tag + 8..tag + 10].copy_from_slice(&65_000u16.to_le_bytes());
+    let (_, said) = refused(&d.file("in", &odd), None);
+    assert!(said.ends_with("If it is a camera RAW file, give its name as well (name=...): without one it is taken for a TIFF."), "{said}");
+    assert!(!refused(&d.file("b.tif", &odd), None).1.contains("name="));
+    // A TIFF is a TIFF, also without a name.
+    let kind = |file: &Path| info(file, None).unwrap().split("\"kind\":\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+    assert_eq!((kind(&d.file("in", &tiff)), kind(&photo)), ("tiff".into(), "pnm".into()));
+    // A kind without a mark, with the name given beside the file, and without.
+    let wbmp = d.file("in", &[0, 0, 8, 2, 0xAA, 0x55]);
+    assert!(info(&wbmp, Some("wbmp")).unwrap().contains("\"width\":8,\"height\":2"));
+    assert!(refused(&wbmp, None).1.ends_with(words));
 }
 
 /// A file that was opened for a look is as it was: nothing of it is held when it is let go.

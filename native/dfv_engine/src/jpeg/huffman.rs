@@ -649,6 +649,15 @@ pub struct Scan {
 }
 
 impl Scan {
+    pub(crate) fn start(&self) -> usize {
+        self.start
+    }
+
+    /// MCUs to a restart interval (0: none).
+    pub(crate) fn restart(&self) -> usize {
+        self.restart
+    }
+
     /// Of the blocks of component `i` of the frame only the first coefficients are wanted: the
     /// others are left as they were.
     pub(crate) fn only_firsts(&mut self, i: usize) {
@@ -748,7 +757,7 @@ pub fn decode(data: &[u8], scan: &Scan, layout: &CoeffLayout, rows: &mut dyn Coe
 }
 
 /// How far a scan is read, between two MCU rows: all that the next goes by.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Walk {
     /// (`Bits`, but for the data)
     pos: usize,
@@ -763,7 +772,12 @@ pub(crate) struct Walk {
 
 impl Walk {
     pub fn new(scan: &Scan) -> Walk {
-        Walk { pos: scan.start, hold: 0, n: 0, pad: 0, marker: None, preds: [0; 4], todo: scan.restart }
+        Walk::from(scan, scan.start)
+    }
+
+    /// At the start of a restart interval's data, which is at `pos`.
+    pub fn from(scan: &Scan, pos: usize) -> Walk {
+        Walk { pos, hold: 0, n: 0, pad: 0, marker: None, preds: [0; 4], todo: scan.restart }
     }
 
     /// The place in the file.

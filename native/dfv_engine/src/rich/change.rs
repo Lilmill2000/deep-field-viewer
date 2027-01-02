@@ -29,7 +29,7 @@ pub(crate) fn brought(from: &Picture, area: [u32; 4], alpha: bool, bits: u8, mix
     let mut to = Picture::blank(area[2], area[3], alpha, bits)?;
     let ([x, y, w, _], c, n) = (area.map(|v| v as usize), from.channels(), 3 + alpha as usize);
     let wide = from.width as usize * c;
-    by_rows(&mut to.samples, 0..area[3], w * n, threads, cancel, &|k, mut row| {
+    let done = by_rows(&mut to.samples, 0..area[3], w * n, threads, cancel, &|k, mut row| {
         let start = (y + k) * wide + x * c;
         // (Some pixels at a time, as light.)
         let (mut line, mut made) = ([0f32; 4 * SOME], [0f32; 4 * SOME]);
@@ -53,8 +53,8 @@ pub(crate) fn brought(from: &Picture, area: [u32; 4], alpha: bool, bits: u8, mix
             }
             row.put(x * n, made);
         }
-    })?;
-    Ok(to)
+    });
+    to.once(done)
 }
 
 /// In what the page and the colours of a picture are mixed where it is half seen

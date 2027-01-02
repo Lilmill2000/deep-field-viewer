@@ -8,7 +8,7 @@ use dfv_engine::fit::{Mode, Want};
 use dfv_engine::meta::Remove;
 use dfv_jobs::ask::{Colour, Subsampling};
 use dfv_jobs::json;
-use dfv_jobs::options::{Ask, Format, Route};
+use dfv_jobs::options::{ext_of, Ask, Format, Route};
 use dfv_jobs::service::{Code, Fault};
 
 use crate::http::Head;
@@ -61,7 +61,13 @@ pub fn asked(head: &Head) -> Result<(Ask, Option<&'static str>), Fault> {
     if let Some((name, _)) = given.iter().find(|(name, _)| matches!(name.as_str(), "url" | "file")) {
         return Err(left_out(&format!("\"{name}\"")));
     }
-    let accept = head.header("accept").unwrap_or_default();
+    // (Ours, which it passes over: what can't be known without is refused in words that ask for it.)
+    let ext = given.iter().find(|(name, _)| name == "name").and_then(|(_, v)| ext_of(v));
+    let (ask, note) = ours(what, given, head.header("accept").unwrap_or_default())?;
+    Ok((Ask { ext, ..ask }, note))
+}
+
+fn ours(what: &str, given: Vec<(String, String)>, accept: &str) -> Result<(Ask, Option<&'static str>), Fault> {
     if what == "pipeline" {
         // (As there: the first one counts.)
         let text = given.iter().find(|(name, _)| name == "operations").map_or("", |(_, v)| v.as_str());
@@ -643,6 +649,10 @@ mod tests {
         assert!(ask.remove.all && ask.colour == Colour::Srgb);
         let ask = good("/fit", "width=256&height=256");
         assert_eq!((ask.format, ask.quality, ask.remove.all, ask.colour), (Format::Same, Some(75), false, Colour::Auto));
+        // (Ours: a kind that only its name tells.)
+        for (path, query) in [("/fit", "width=256&height=256"), ("/info", ""), ("/pipeline", r#"operations=[{"operation":"autorotate"}]"#)] {
+            assert_eq!((good(path, query).ext, good(path, &format!("{query}&name=a.WBMP")).ext, good(path, &format!("{query}&name=b.exe")).ext), (None, Some("wbmp".into()), None), "{path}");
+        }
         for (quality, is) in [("0", 75), ("200", 75), ("", 75), ("1", 1), ("100", 100), ("79.6", 80)] {
             assert_eq!(good("/resize", &format!("width=9&quality={quality}")).quality, Some(is), "{quality}");
         }

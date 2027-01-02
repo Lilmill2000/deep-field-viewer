@@ -378,6 +378,8 @@ def install_for_everybody(setup, app, tmp, registry, before, files_before):
     keys = (KEY, RECORDS, rf"{WATCHED[3]}\{{6F1C2B9E-4D7A-4E3B-9C8F-2A5D1E7B3C40}}_is1", r"Software\Classes\CLSID\{409607BC-907D-4FB2-89CB-37ADFFFEF8F7}")
     must(not any(everybody.values(k) is not None for k in keys), "it is installed for everybody already")
     silent(setup, "/ALLUSERS", "/TASKS=openwith,thumbnails")
+    must(not app.exists(), "installed for everybody, and it lies in one user's own folder")
+    app = Path(os.environ["ProgramFiles"]) / NAME / EXE
     installed(app, filetypes.version())
     must(mode(everybody) == "missing" and mode(registry) is None, f"for everybody: {mode(everybody)}, for the user {mode(registry)}")
     leaves_others_alone(setup, app, tmp)            # (Setup knows by itself that it was for everybody.)
@@ -619,7 +621,8 @@ def main():
         old_entry = None
         if a.what == "update":
             silent(a.old, "/CURRENTUSER", "/TASKS=openwith")
-            must((app.parent / "_internal").is_dir() and check_package.version_of(app)[1] == "1.1.0", "that was not 1.1.0")
+            was = a.old.name.split("-")[1]
+            must((app.parent / "_internal").is_dir() == (was == "1.1.0") and check_package.version_of(app)[1] == was, f"that was not {was}")
             old_entry = registry.values(rf"{KEY}\shell\open\command")[""]
             old_types = set(registry.values(rf"{KEY}\SupportedTypes"))
             # What the user had: 1.1.0's settings, the native one's, a program chosen by "Always".
@@ -630,13 +633,15 @@ def main():
             ini.parent.mkdir(exist_ok=True)
             ini.write_text("a test of the update", encoding="utf-8")
             install_over_open(a.setup, old_entry, app, tmp)
-            must((registry.values(SETTINGS) or {}).get("a test of the update") == "kept", "1.1.0's settings are gone")
+            must((registry.values(SETTINGS) or {}).get("a test of the update") == "kept", f"{was}'s settings are gone")
             must(ini.read_text(encoding="utf-8") == "a test of the update", "window.ini is gone")
             ini.unlink()
             must(registry.values(rf"{KEY}\shell\open\command")[""] == old_entry, "the entry is another one")
             lost = old_types - set(registry.values(rf"{KEY}\SupportedTypes"))
             must(not lost, f"no longer offered for {sorted(lost)}")
-            print("updated from 1.1.0 while it was open: settings and entries kept")
+            # (Who had no thumbnails from us, as there were none then, gets those for what Windows has none for.)
+            must(mode(registry) == "missing", f"updated from {was}, and the thumbnails are {mode(registry)}")
+            print(f"updated from {was} while it was open: settings and entries kept")
             install_over_open(a.setup, old_entry, app, tmp)
             print("installed over itself while it was open")
         else:

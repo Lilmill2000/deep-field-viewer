@@ -62,7 +62,9 @@ fn own(query: &str, what: What) -> Result<(Mine, String), Fault> {
 }
 
 /// The stack of the work: as much as a program's first thread has. Other threads have less, web
-/// servers' 256 KB, and the readers of some kinds take more than that.
+/// servers' 256 KB, and the readers of some kinds take more than that. (Windows then ends the
+/// program with 0xC00000FD, or with 0xC0000374, "heap corruption", if it was in its own heap
+/// functions: no fault of the heap, 2027-01-02.)
 const STACK: usize = 8 << 20;
 
 /// `work` on a thread of its own, which the caller waits for.
@@ -92,7 +94,7 @@ fn done(what: What, input: Input, ask: &Ask, mine: &Mine, stop: &AtomicI32) -> R
         Input::Bytes(data) => Source::bytes(data, ask.ext.as_deref()).map_err(|e| no_place(&e))?,
     };
     if what == What::Info {
-        return Ok(Output::json(service::info(&source.path)?));
+        return Ok(Output::json(service::info(&source.path, ask.ext.as_deref())?));
     }
     made(what, &source.path, ask, mine, stop).map_err(|fault| if stop::asked(stop) { stopped() } else { fault })
 }

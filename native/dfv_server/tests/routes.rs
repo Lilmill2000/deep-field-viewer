@@ -325,6 +325,36 @@ fn on_a_socket() {
     until("it takes its socket along", || !path.exists());
 }
 
+/// Facts are what the file says, and no fault of the server. (Found with a changed fixture.)
+/// (Its one strip might hold that much, or it would be damaged.)
+#[test]
+fn facts_of_one_that_says_it_is_huge() {
+    let high = 4_000_000_000u32;
+    let entries: [(u16, u16, u32); 9] = [(256, 4, 8), (257, 4, high), (258, 3, 8), (259, 3, 50000), (262, 3, 1), (273, 4, 200), (277, 3, 1), (278, 4, high), (279, 4, 1_100_000)];
+    let mut tiff = b"II*\0\x08\0\0\0\x09\0".to_vec();
+    for (tag, kind, value) in entries {
+        tiff.extend([&tag.to_le_bytes()[..], &kind.to_le_bytes(), &1u32.to_le_bytes(), &value.to_le_bytes()].concat());
+    }
+    tiff.resize(1_100_200, 0);
+    let s = Server::start(&[]);
+    let facts = s.post("/v1/info", &tiff);
+    assert!(facts.status == 200 && facts.text().contains("\"width\":8,\"height\":4000000000,"), "{}", facts.text());
+    assert_eq!(s.post("/v1/thumbnail?width=60", &tiff).code(), "too_many_pixels");
+}
+
+/// As `nice` starts it: its workers go behind it still, and at the very end there is no more.
+#[test]
+fn started_behind_all_others() {
+    for nice in [10, 19] {
+        let answer = std::thread::spawn(move || {
+            // SAFETY: for this thread, and what it starts.
+            assert_eq!(unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) }, 0);
+            Server::start(&[]).post("/v1/thumbnail?width=20", &picture(60, 40))
+        });
+        assert_eq!(answer.join().unwrap().size(), (20, 13), "{nice}");
+    }
+}
+
 #[test]
 fn how_it_starts() {
     let (work, run) = (folder(), |args: &[&str]| command(&folder()).args(args).output().unwrap());

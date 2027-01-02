@@ -209,6 +209,9 @@ fn compare(path: &Path, want: Want, eighths: u32, least: f64, what: &str) -> f64
 /// G8: 45 dB. The least seen of each is printed.
 const NEAR: f64 = 45.0;
 
+/// The pixels that the smaller picture has for one of the result's, at least (`jpeg::scaled`).
+const SPARE: f64 = 2.52;
+
 #[test]
 fn every_subsampling_at_every_size() {
     let d = Folder::new("samplings");
@@ -221,7 +224,7 @@ fn every_subsampling_at_every_size() {
             assert!(!less.scaled() && less.header.full.is_none() && all.file == less.file, "{name}");
             continue;
         }
-        for (side, eighths) in [(20, 1), (132, 1), (136, 2), (264, 2), (268, 4), (532, 4)] {
+        for (side, eighths) in [(20, 1), (78, 1), (80, 2), (156, 2), (160, 4), (312, 4)] {
             let db = compare(&path, want(side, side, Mode::Inside), eighths, NEAR, &format!("{name} to {side}"));
             println!("{name} to {side}, {eighths}/8: {db:.1} dB");
         }
@@ -237,12 +240,12 @@ fn all_turns_with_every_fit() {
         for turn in 1..=8 {
             let path = d.put(&format!("{name}-{turn}.jpg"), &turned(&file, turn));
             let mut least = f64::INFINITY;
-            for (w, h) in [(90, 90), (67, 0), (0, 120), (200, 180), (260, 260)] {
+            for (w, h) in [(90, 90), (67, 0), (0, 120), (118, 106), (154, 154)] {
                 for mode in [Mode::Inside, Mode::Cover, Mode::Stretch] {
                     let want = want(w, h, mode);
                     let full = made(&path, want, false, ONE).unwrap().header;
                     // (A side that is pulled shrinks less than the other.)
-                    let eighths = [1, 2, 4].into_iter().find(|&n| want.shrinks((full.width, full.height)) * f64::from(n) / 8.0 >= 1.5);
+                    let eighths = [1, 2, 4].into_iter().find(|&n| want.shrinks((full.width, full.height)) * f64::from(n) / 8.0 >= SPARE);
                     let eighths = eighths.unwrap_or_else(|| panic!("{w} x {h} has nothing to spare"));
                     least = least.min(compare(&path, want, eighths, NEAR, &format!("{name}, turn {turn}, {want:?}")));
                 }
@@ -261,7 +264,7 @@ fn odd_sizes() {
             let path = d.put(&format!("{w}x{h}-{name}.jpg"), &turned(&jpeg(w, h, samp), 6));
             for n in [1, 2, 4] {
                 // As large as it may be at that size.
-                let side = (w.max(h) as f64 * f64::from(n) / 12.0).floor() as u32;
+                let side = (w.max(h) as f64 * f64::from(n) / 8.0 / SPARE).floor() as u32;
                 let want = want(side.max(1), side.max(1), Mode::Inside);
                 let less = made(&path, want, true, ONE).unwrap();
                 let all = made(&path, want, false, ONE).unwrap();
@@ -280,7 +283,8 @@ fn odd_sizes() {
     println!("{least:.1} dB at the least");
 }
 
-/// Half of it only with one thread; nothing of what is as large as half of it, or is cut out.
+/// The size that is read hangs on the result's alone, not on the threads; all is read where half of
+/// it would have nothing to spare, or a part is cut out.
 #[test]
 fn when_all_of_it_is_read() {
     let d = Folder::new("when");
@@ -293,15 +297,14 @@ fn when_all_of_it_is_read() {
         a.scaled()
     };
     let (to, how) = (|side| want(side, side, Mode::Inside), How::default());
-    for (side, one, two) in [(100, true, true), (200, true, true), (201, true, false), (400, true, false), (404, false, false), (1200, false, false), (5000, false, false)] {
-        assert_eq!(less(&path, to(side), how, ONE), one, "{side} on one thread");
-        let alone = dfv_engine::budget::usable_cpus() == Some(1);
-        assert_eq!(less(&path, to(side), how, TWO), two || one && alone, "{side} on two");
-        assert_eq!(less(&path, to(side), How { cpus: 1, ..how }, TWO), one, "{side} on a core of its own");
+    for (side, scaled) in [(40, true), (58, true), (117, true), (200, true), (236, true), (240, false), (404, false), (1200, false), (5000, false)] {
+        assert_eq!(less(&path, to(side), how, ONE), scaled, "{side} on one thread");
+        assert_eq!(less(&path, to(side), how, TWO), scaled, "{side} on two");
+        assert_eq!(less(&path, to(side), How { cpus: 1, ..how }, TWO), scaled, "{side} on a core of its own");
     }
     // Restart markers make no difference.
     let restart = d.put("restart.jpg", &jpeg_as(&scene(1200, 900), 1200, S420, &[(tj::TJPARAM_TJPARAM_RESTARTROWS, 1)]));
-    compare(&restart, to(100), 1, NEAR, "with restart markers");
+    compare(&restart, to(58), 1, NEAR, "with restart markers");
     // Kinds that are left to the other readers.
     let rgb = (tj::TJPARAM_TJPARAM_COLORSPACE, tj::TJCS_TJCS_RGB as c_int);
     for (name, more) in [("rgb", rgb), ("progressive", (tj::TJPARAM_TJPARAM_PROGRESSIVE, 1)), ("arithmetic", (tj::TJPARAM_TJPARAM_ARITHMETIC, 1)), ("lossless", (tj::TJPARAM_TJPARAM_LOSSLESS, 1))] {
@@ -325,11 +328,10 @@ fn written_as_any_format() {
             assert!(made.scaled() && made.px == less.px, "{fmt} {mode:?}");
         }
     }
-    // A picture large enough for its writer to follow the load (2 megapixels at an eighth would
-    // be 134 in the file: half of 12 is as good).
+    // A picture large enough for its writer to follow the load: half of 12 megapixels.
     let path = d.put("large.jpg", &jpeg(4001, 2999, S420));
     for mode in [Mode::Inside, Mode::Cover] {
-        let want = want(1000, 900, mode);
+        let want = want(780, 590, mode);
         let how = How { cpus: 1, enough: Some(want), ..How::default() };
         let save = |overlap: bool| {
             let store = Arc::new(Store::open_to_save(&path, TWO, how).unwrap());
@@ -402,12 +404,66 @@ fn damaged_files_as_ever() {
     assert!(unheard.is_empty(), "{unheard:?}");
 }
 
+/// What is made is the same to the byte with any number of threads, of a JPEG large enough for
+/// several: of a sound one and, whatever is then made of it, of one that isn't. With and without
+/// restart markers, where the one is read in parts and of the other the pixels are spread.
+#[test]
+fn the_same_on_any_number_of_threads() {
+    let d = Folder::new("threads");
+    let (w, h) = (2605, 1703);
+    let rows = |n| (tj::TJPARAM_TJPARAM_RESTARTROWS, n);
+    let blocks = |n| (tj::TJPARAM_TJPARAM_RESTARTBLOCKS, n);
+    let mut files = Vec::new();
+    for (name, samp) in [("420", S420), ("422", tj::TJSAMP_TJSAMP_422), ("444", tj::TJSAMP_TJSAMP_444), ("grey", tj::TJSAMP_TJSAMP_GRAY)] {
+        for (restart, more) in [("none", None), ("each row", Some(rows(1))), ("every third row", Some(rows(3))), ("every seventh MCU", Some(blocks(7)))] {
+            files.push((format!("{name}, restart {restart}"), jpeg_as(&scene(w, h), w, samp, more.as_slice())));
+        }
+    }
+    // (Hits in the scan: a wrong turn, a marker gone or in the wrong place, an end too early.)
+    let mut seed = 20_270_102u64;
+    let mut next = |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n
+    };
+    let sound = files.len();
+    for n in 0..24 {
+        let (name, mut file) = files[n % 8].clone();
+        let scan = file.windows(2).position(|m| m == [0xFF, 0xDA]).unwrap() + 14;
+        let at = scan + next(file.len() - scan - 2);
+        match n % 4 {
+            0 => file[at] = next(256) as u8,
+            1 => file.truncate(at),
+            2 => drop(file.splice(at..at, [0xFF, 0xD0 + next(8) as u8])),
+            _ => drop(file.drain(at..at + 1 + next(40).min(file.len() - at - 2))),
+        }
+        files.push((format!("{name}, hit {n}"), file));
+    }
+    let mut taken = 0;
+    for (n, (name, file)) in files.iter().enumerate() {
+        let path = d.put("a.jpg", file);
+        for side in [120, 510] {
+            let of = |workers, cpus| {
+                let (want, budget) = (want(side, side, Mode::Inside), Budget { workers, ..ONE });
+                let made = made_as(&path, want, How { enough: Some(want), cpus, ..How::default() }, budget, "bmp");
+                made.map(|made| (made.scaled(), made.file, made.warning))
+            };
+            let one = of(1, 0);
+            assert!(n >= sound || one.as_ref().is_ok_and(|one| one.0), "{name} to {side}");
+            taken += usize::from(one.as_ref().is_ok_and(|one| one.0));
+            for (workers, cpus) in [(2, 0), (3, 0), (8, 0), (8, 1), (8, 4)] {
+                assert!(of(workers, cpus) == one, "{name} to {side} on {workers} threads, {cpus} CPUs");
+            }
+        }
+    }
+    println!("{} files at 2 sizes, {taken} read at less than their size", files.len());
+}
+
 /// A look ends before the pixels are read, and says how large the picture is.
 #[test]
 fn a_look_at_it() {
     let d = Folder::new("look");
     let path = d.put("a.jpg", &turned(&jpeg(1601, 1067, S420), 6));
-    let how = How { enough: Some(want(100, 100, Mode::Inside)), ..How::default() };
+    let how = How { enough: Some(want(78, 78, Mode::Inside)), ..How::default() };
     let Ok(Look::Decodes(found)) = Store::look_how(&path, TWO, how) else { panic!("it is decoded at the open") };
     assert_eq!((found.width, found.height, found.full, found.spreads), (134, 201, Some((1067, 1601)), false));
     assert!(found.bytes < 1 << 20, "{found:?}");
@@ -486,7 +542,7 @@ fn a_raw_by_its_own_jpeg() {
     let asked = made_as(&path, to(90), How { camera_preview: true, enough: Some(to(90)), ..How::default() }, TWO, "png").unwrap();
     assert!(asked.scaled() && asked.header.full == Some((1184, 789)), "{}", asked.header.how);
     // A look at it, and the size of its picture.
-    let Ok(Look::Decodes(found)) = Store::look_how(&path, TWO, How { enough: Some(to(90)), ..How::default() }) else { panic!("it is decoded at the open") };
+    let Ok(Look::Decodes(found)) = Store::look_how(&path, TWO, How { enough: Some(to(55)), ..How::default() }) else { panic!("it is decoded at the open") };
     assert_eq!((found.width, found.height), (148, 99));
 }
 
@@ -548,12 +604,12 @@ fn a_webp_at_every_size_and_turn() {
     let size = (1601, 1201);
     for quality in [40, 75, 95] {
         let path = d.put("a.webp", &webp(&d, size.0, size.1, Some(quality), 1));
-        for (side, eighths) in [(20, 1), (132, 1), (136, 2), (264, 2), (268, 4), (532, 4)] {
+        for (side, eighths) in [(20, 1), (78, 1), (80, 2), (156, 2), (160, 4), (312, 4)] {
             let db = compare(&path, want(side, side, Mode::Inside), eighths, NEAR, &format!("quality {quality} to {side}"));
             println!("quality {quality} to {side}, {eighths}/8: {db:.1} dB");
         }
         // Nothing to spare: the same to the byte.
-        let want = want(536, 536, Mode::Inside);
+        let want = want(320, 320, Mode::Inside);
         let (all, less) = (made(&path, want, false, TWO).unwrap(), made(&path, want, true, TWO).unwrap());
         assert!(!less.scaled() && less.header.full.is_none() && all.file == less.file);
     }
@@ -562,12 +618,12 @@ fn a_webp_at_every_size_and_turn() {
     for turn in 1..=8 {
         let path = d.put("turned.webp", &webp_turned(&file, size, turn));
         let mut least = f64::INFINITY;
-        for (w, h) in [(90, 90), (67, 0), (0, 120), (200, 180), (260, 260)] {
+        for (w, h) in [(90, 90), (67, 0), (0, 120), (118, 106), (154, 154)] {
             for mode in [Mode::Inside, Mode::Cover, Mode::Stretch] {
                 let want = want(w, h, mode);
                 let full = made(&path, want, false, ONE).unwrap().header;
                 assert_eq!((full.width, full.height), if turn < 5 { (1201, 809) } else { (809, 1201) });
-                let eighths = [1, 2, 4].into_iter().find(|&n| want.shrinks((full.width, full.height)) * f64::from(n) / 8.0 >= 1.5).unwrap();
+                let eighths = [1, 2, 4].into_iter().find(|&n| want.shrinks((full.width, full.height)) * f64::from(n) / 8.0 >= SPARE).unwrap();
                 least = least.min(compare(&path, want, eighths, NEAR, &format!("turn {turn}, {want:?}")));
             }
         }
@@ -582,7 +638,7 @@ fn a_webp_of_odd_sizes_on_any_threads() {
     for (w, h) in [(800, 600), (801, 601), (807, 607), (799, 593), (1031, 77), (61, 900), (97, 97), (24, 24), (23, 31), (17, 33), (13, 12)] {
         let path = d.put("a.webp", &webp_turned(&webp(&d, w, h, Some(90), 1), (w, h), 6));
         for n in [1, 2, 4] {
-            let side = ((w.max(h) as f64 * f64::from(n) / 12.0).floor() as u32).max(1);
+            let side = ((w.max(h) as f64 * f64::from(n) / 8.0 / SPARE).floor() as u32).max(1);
             let want = want(side, side, Mode::Inside);
             let (all, less) = (made(&path, want, false, ONE).unwrap(), made(&path, want, true, ONE).unwrap());
             assert_eq!(less.size, all.size, "{w} x {h}, {n}/8");
@@ -691,7 +747,7 @@ fn damaged_webps_as_ever() {
 fn a_look_at_a_webp() {
     let d = Folder::new("webp-look");
     let path = d.put("a.webp", &webp_turned(&webp(&d, 3201, 2133, Some(80), 1), (3201, 2133), 6));
-    let how = How { enough: Some(want(200, 200, Mode::Inside)), ..How::default() };
+    let how = How { enough: Some(want(155, 155, Mode::Inside)), ..How::default() };
     let little = Budget { ram: 15 << 20, workers: 2 };
     assert!(Store::open_how(&path, little, How::default()).is_err_and(|e: Error| e.kind == ErrorKind::TooBig));
     let store = Store::open_how(&path, little, how).unwrap();

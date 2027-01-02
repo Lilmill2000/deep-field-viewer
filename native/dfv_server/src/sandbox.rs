@@ -64,9 +64,10 @@ pub fn enter(folder: &Path, bounds: &Bounds) -> Result<Held, String> {
     limit(libc::RLIMIT_FSIZE, bounds.scratch, bounds.scratch)?;
     limit(libc::RLIMIT_NOFILE, 256, 256)?;
     limit(libc::RLIMIT_DATA, LOOKING.min(bounds.memory), bounds.memory)?;
-    // (The supervisor goes before them, however many threads they have.)
+    // (The supervisor goes before them, however many threads they have, and whatever `nice`
+    // it was started with: nobody may go back to 5 from there.)
     // SAFETY: only for this process.
-    told("setpriority", unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, 5) }.into())?;
+    told("setpriority", unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, (libc::getpriority(libc::PRIO_PROCESS, 0) + 5).min(19)) }.into())?;
 
     let missing: Vec<String> = [("Landlock", landlock(folder)), ("seccomp", seccomp(bounds.strict))]
         .into_iter()

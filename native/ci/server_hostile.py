@@ -166,7 +166,8 @@ class Parts:
         """`files` as they come: what each is answered."""
         def one(f):
             name, data = f
-            route, query = ("/v1/info", {}) if zlib.crc32(name.encode()) % 4 == 0 and part == "changed" else ("/v1/thumbnail", SMALL)
+            which = zlib.crc32(name.encode()) % 4 if part == "changed" else 1
+            route, query = ("/v1/info", {}) if which == 0 else ("/v1/thumbnail", {**SMALL, "fit": "cover"} if which == 3 else SMALL)
             began = time.time()
             try:
                 r = server.ask(route, {**query, "name": name}, data)

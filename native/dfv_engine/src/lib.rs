@@ -28,6 +28,7 @@ pub mod lent;
 pub mod mapped;
 pub mod messages;
 pub mod meta;
+pub mod named;
 pub mod paths;
 pub mod pdf;
 pub mod planner;

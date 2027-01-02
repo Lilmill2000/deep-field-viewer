@@ -77,6 +77,13 @@ struct Later {
     data: OnceLock<Vec<u8>>,
 }
 
+/// Let go of a file after a cancel, which nobody waits for (`room::given_back`). On Windows
+/// it goes here: as long as a file is mapped, it can't be removed or replaced there.
+pub(crate) fn given_back(file: Arc<Mapped>) {
+    let bytes = if cfg!(windows) { 0 } else { file.len() };
+    crate::room::given_back(file, bytes);
+}
+
 enum Inner {
     /// A view of the file; unmapped with the last [`View`] of it.
     View { ptr: *const u8, len: usize },

@@ -267,7 +267,7 @@ fn lists_and_what_a_picture_is() {
     let ask = parse(Route::Info, "").unwrap();
     let (made, json) = inside(&c, &fixtures().join(SMALL), &ask, None).unwrap();
     assert_eq!(made.mime, "application/json");
-    assert_eq!(String::from_utf8(json).unwrap(), service::info(&fixtures().join(SMALL)).unwrap());
+    assert_eq!(String::from_utf8(json).unwrap(), service::info(&fixtures().join(SMALL), None).unwrap());
     clean(&c);
 }
 

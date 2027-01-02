@@ -140,7 +140,7 @@ pub(crate) fn upright(picture: Picture, turn: u8, threads: usize, cancel: &Atomi
             d.copy_from_slice(&from[at..at + c]);
         }
     }
-    by_rows(&mut to.samples, 0..h, w as usize * c, threads, cancel, &|y, to| {
+    let done = by_rows(&mut to.samples, 0..h, w as usize * c, threads, cancel, &|y, to| {
         let at = first as isize + y as isize * dy;
         match (&picture.samples, to) {
             (Samples::U8(from), Row::U8(to)) => row(from, to, c, at, dx),
@@ -148,8 +148,12 @@ pub(crate) fn upright(picture: Picture, turn: u8, threads: usize, cancel: &Atomi
             (Samples::F32(from), Row::F32(to)) => row(from, to, c, at, dx),
             _ => {}
         }
-    })?;
-    Ok(to)
+    });
+    if done.is_err() {
+        // (Only a cancel ends that.)
+        picture.give_back();
+    }
+    to.once(done)
 }
 
 #[cfg(test)]

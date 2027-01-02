@@ -684,8 +684,8 @@ fn resize_on(
     // (Before the weights: asked for a size there is no memory for, it says so at once.)
     let mut out = Picture::blank(out_w, out_h, from.alpha, from.bits())?;
     let how = Smaller::new(simd, area, part, out_w, out_h, linear, cancel)?;
-    how.run(&From::new(simd, from, area), threads, &mut out)?;
-    Ok(out)
+    let done = how.run(&From::new(simd, from, area), threads, &mut out);
+    out.once(done)
 }
 
 /// A resize, ready to be done tile by tile. (Bigger, too, when `resize` is asked.)
@@ -831,8 +831,8 @@ fn turn_on(
     stopped(cancel)?;
     let how = Turn { simd, small, call, cancel };
     let mut out = Picture::blank(call.w, call.h, from.alpha, from.bits())?;
-    how.run(&From::new(simd, from, area), threads, &mut out)?;
-    Ok(out)
+    let done = how.run(&From::new(simd, from, area), threads, &mut out);
+    out.once(done)
 }
 
 struct Turn<'a> {
@@ -972,11 +972,11 @@ fn copied(from: &Picture, area: [u32; 4], threads: usize, cancel: &AtomicI32) ->
     let mut out = Picture::blank(area[2], area[3], from.alpha, from.bits())?;
     let ([x, y, w, _], px) = (area.map(|v| v as usize), from.channels() * from.bits() as usize / 8);
     let (all, wide) = (from.samples.bytes(), from.width as usize * px);
-    by_rows(&mut out.samples, 0..area[3], w * from.channels(), threads, cancel, &|i, row| {
+    let done = by_rows(&mut out.samples, 0..area[3], w * from.channels(), threads, cancel, &|i, row| {
         let at = (y + i) * wide + x * px;
         row.bytes().copy_from_slice(&all[at..at + w * px]);
-    })?;
-    Ok(out)
+    });
+    out.once(done)
 }
 
 #[cfg(test)]

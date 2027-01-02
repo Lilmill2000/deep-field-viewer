@@ -4,7 +4,7 @@
 ; runs on (P6-N3f): whoever downloads it needn't know which that is, and an x86-64
 ; program that an Arm PC has from before is replaced by Arm's own. X64Only leaves
 ; Arm's out, for a try.
-; Installs for the current user only: no admin. The AppId and the names are those
+; Installs for the current user, without an admin, or for everybody who asks for that. The AppId and the names are those
 ; of 1.1.0, the last version in Python, so that this one takes its place.
 
 #ifndef AppVersion
@@ -41,7 +41,8 @@ AppPublisher=Lilmill2000
 AppPublisherURL=https://github.com/Lilmill2000/deep-field-viewer
 AppSupportURL=https://github.com/Lilmill2000/deep-field-viewer/issues
 AppUpdatesURL=https://github.com/Lilmill2000/deep-field-viewer/releases
-DefaultDirName={localappdata}\Programs\{#AppName}
+; (For one user {localappdata}\Programs, as ever; for everybody Program Files.)
+DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
 DisableDirPage=auto

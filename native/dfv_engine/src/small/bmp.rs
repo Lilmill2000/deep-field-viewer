@@ -25,7 +25,8 @@
 
 use super::{check_room, fits_room, said, Decoded, Read, Refused, Samples};
 use crate::budget::Budget;
-use crate::room;
+use crate::error::Error;
+use crate::{messages, room};
 
 const RGB: u32 = 0;
 pub(crate) const RLE8: u32 = 1;
@@ -563,6 +564,17 @@ pub fn read(data: &[u8], budget: Budget) -> Read {
     decoded(data, &info, budget)
 }
 
+/// Whether one packed run by run is said to have gigapixels that its bytes can't make: `big`
+/// asks the same of one that doesn't fit into the memory. (Where there is room, a file of
+/// 1 KB took 24 GB and a minute.)
+fn claims_too_much(len: usize, info: &Info) -> bool {
+    let (packed, pixels) = (len.saturating_sub(info.offbits as usize), info.width as u128 * info.height as u128);
+    // (255 pixels in two bytes, and rows without a colour take one code each: but a picture
+    // of which all the bytes don't make one row has no such rows either.)
+    let (short, no_row) = (packed / 2 < info.height, info.width as u128 * 2 > len as u128 * 255);
+    matches!(info.compression, RLE8 | RLE4) && pixels > 1 << 30 && (short || no_row) && pixels * 2 > len as u128 * 255
+}
+
 /// `bmp_info` and imagecodecs' room check: what every BMP goes through
 /// before its pixels are read.
 pub fn checked(data: &[u8], budget: Budget) -> Result<Info, Refused> {
@@ -572,6 +584,9 @@ pub fn checked(data: &[u8], budget: Budget) -> Result<Info, Refused> {
         check_room(info.width, info.height, native, budget, "BMP")?;
     } else if !crate::how::asked().held {
         fits_room(info.width, info.height, native, budget, "BMP")?;
+    }
+    if claims_too_much(data.len(), &info) {
+        return Err(Error::damaged(messages::png_size_claim(info.width as u64, info.height as u64)).into());
     }
     Ok(info)
 }
@@ -701,6 +716,30 @@ mod tests {
         // Every byte of the rows (padding too) differs.
         f.extend((0..size - off as usize).map(|i| (i * 131 % 251) as u8));
         f
+    }
+
+    /// However much memory there is.
+    #[test]
+    fn a_packed_one_that_says_it_has_gigapixels() {
+        use crate::error::ErrorKind;
+        let packed = |height: u32, len: usize| {
+            let mut f = bmp_file(61, 1, 24, None);
+            f.resize(len, 0);
+            f[22..26].copy_from_slice(&height.to_le_bytes());
+            (f[28], f[30]) = (8, RLE8 as u8);
+            f[34..38].copy_from_slice(&(len as u32 - 1100).to_le_bytes());
+            f[10..14].copy_from_slice(&1100u32.to_le_bytes());
+            f
+        };
+        let much = Budget { ram: 1 << 40, workers: 1 };
+        let e = checked(&packed(1 << 27, 2000), much).err();
+        assert!(matches!(&e, Some(Refused::Error(e)) if e.kind == ErrorKind::Damaged && e.reason == messages::png_size_claim(61, 1 << 27)), "{e:?}");
+        // One that may be: each row without a colour. And one that would be small.
+        assert!(checked(&packed(18_000_000, 36_001_100), much).is_ok());
+        assert!(checked(&packed(1 << 20, 2000), much).is_ok());
+        let mut wide = packed(40, 2000);
+        wide[18..22].copy_from_slice(&(1u32 << 27).to_le_bytes());
+        assert!(matches!(checked(&wide, much), Err(Refused::Error(e)) if e.kind == ErrorKind::Damaged));
     }
 
     #[test]

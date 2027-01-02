@@ -228,7 +228,8 @@ impl Worker {
     /// What it says it has made, of a type that is `wanted`, and the file, when it is gone.
     fn made(&mut self, said: &Said, wanted: impl Fn(&str) -> bool) -> Result<(Made, File), Fault> {
         self.process.end();
-        let side = |key| said.number(key, 1 << 30).map_err(|_| garbled());
+        // (The facts of a picture are what its file says: a TIFF may say that it is 2^32 - 1 high.)
+        let side = |key| said.number(key, u32::MAX.into()).map_err(|_| garbled());
         let mime = said.get("mime").and_then(mime).filter(|mime| wanted(mime)).ok_or_else(garbled)?;
         let note = said.get("note").map(wire::words).filter(|note| !note.is_empty());
         let made = Made { width: side("width")? as u32, height: side("height")? as u32, mime, pages: side("pages")? as u32, note };

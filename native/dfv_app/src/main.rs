@@ -128,7 +128,14 @@ fn main() {
     console::attach();
     console::catch_ctrl_c();
     console::follow_helper();
-    leave(run(&mut trace, args))
+    #[cfg(windows)]
+    let switches = matches!(args::parse(args.clone()), Ok(Command::Thumbnails(_)));
+    let code = run(&mut trace, args);
+    #[cfg(windows)]
+    if switches {
+        cmd_thumbnails::leave(code);
+    }
+    leave(code)
 }
 
 /// The program ends with `code`. Where a thread is still at work it stops where it is: on Linux

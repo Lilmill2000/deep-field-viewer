@@ -400,7 +400,7 @@ pub fn decode_into_ended(
 }
 
 /// Touch every page of `data`.
-fn touch(data: &[u8]) {
+pub(super) fn touch(data: &[u8]) {
     let mut sum = 0u8;
     for page in data.chunks(4096) {
         // SAFETY: a valid byte of the slice.

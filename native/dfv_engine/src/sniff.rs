@@ -458,7 +458,13 @@ pub fn sniff(head: &[u8], ext: &str) -> Option<Kind> {
 /// separators `\` and `/`): the text from the last dot of the last name on,
 /// unless that dot only follows leading dots (".bashrc" and "..x" have none;
 /// "a." has "."). Not `Path::extension`, which differs on both.
+/// (Of a file that came without its name: what its contents said, `named`.)
 pub fn extension(file: &Path) -> String {
+    crate::named::of(file).map_or_else(|| own_extension(file), str::to_string)
+}
+
+/// `extension` by the file's own name, whatever it goes by now.
+pub fn own_extension(file: &Path) -> String {
     let s = file.to_string_lossy();
     let chars: Vec<char> = s.chars().collect();
     let sep = chars.iter().rposition(|&c| c == '\\' || c == '/');

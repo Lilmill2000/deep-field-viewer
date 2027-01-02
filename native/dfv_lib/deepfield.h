@@ -52,8 +52,9 @@ int dfe_version(void);
  *   memory_mb=N   at most about so much memory for it. What needs more goes through the
  *                 disk, or loses its transparency or the bits beyond 8 (dfe_message says
  *                 so), or gives 507
- * With `data`, "name=photo.cr3" tells the kinds that are known by their name alone: TGA
- * and most camera RAW files, which are refused as damaged without it.
+ * With `data`, or a path that doesn't end in the kind, a file is known by its contents, camera
+ * RAW files too. A few kinds have nothing to be known by (WBMP, IM, old PICT files, a rare RAW
+ * file): "name=photo.wbmp" tells them, and dfe_message asks for it where it is missed.
  *
  * stop: NULL, or what another thread can stop the call with. */
 

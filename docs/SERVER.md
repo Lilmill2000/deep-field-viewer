@@ -82,7 +82,7 @@ They stand in the address: `?width=800&format=webp`. An option that doesn't exis
 | `format` | yes | needed | `thumbnail`: `auto` (PNG if there is transparency, else JPEG), `jpeg`, `png`, `webp`, `avif`. `convert`: the key of a format that `/v1/formats` says can be written |
 | `quality` | yes | yes | 1 to 100, on Deep Field Viewer's scale: the same number looks alike in each format. `thumbnail`: 80, and passed over where a format has none. `convert`: the format's own default, and an error where it has none |
 | `page` | yes | yes | from 1. Without it `convert` keeps all pages or frames that the format can hold. It picks pages, not the frames of an animation (`"moves":true` in `info`) |
-| `name` | yes | yes | the file's name, or only `a.cr3`: for the kinds that are known only by their extension. These are TGA and most camera RAW files (CR3, RAF, ORF, RW2, PEF, ARW and newer NEF; not DNG and CR2). **Send it whenever you have it**: without it such a file gets 422, `damaged`, though nothing is wrong with it. Nothing else of it is used. `info` takes it, too |
+| `name` | yes | yes | the file's name, or only `a.cr3`. You rarely need it: a file is known by its contents, camera RAW files too (CR3, CR2, NEF, ARW, RAF, ORF, RW2, PEF, DNG and others). A few kinds have nothing in them to be known by: WBMP, IM, old PICT files, DICOM without its header, and a RAW file that is a TIFF and doesn't say that it holds a sensor's data. Where that may be why a file is refused, the message asks for the name. A name that is given counts before the contents. Only its extension is used. `info` takes it, too |
 | `crop` | | yes | `left,top,width,height` in pixels of the upright picture. One that reaches beyond it is an error |
 | `angle` | | yes | with `crop`: turns that box by so many degrees clockwise about its middle, so what comes out is turned the other way: 90 gives the picture a quarter turn counter-clockwise. Corners outside the picture are filled up |
 | `raw` | | yes | camera RAW: `sensor` (default), or `preview`, the JPEG that the camera put in |
@@ -130,6 +130,7 @@ It also answers at some of the addresses of [Imaginary](https://github.com/h2non
 - `crop` with `force` and one side never makes the picture larger.
 - With `ignore_failure` a failure is still told as an error, not as an empty 200.
 - Transparency is white in a JPEG (and other formats without it). Imaginary's is black.
+- `name`, which Imaginary passes over, is taken as in `/v1`: for the few kinds that only it tells.
 - `/info` tells of a CMYK picture what comes out of it (`srgb`, 3 channels), and calls grey with 16 bits `b-w`. Imaginary says `cmyk` with 4, and `grey16`.
 - The colour profile is left out also without `stripmeta`, as the colours are brought to sRGB.
 - It reads more kinds of picture, and larger ones than 222 megapixels, and refuses some requests that make no sense.

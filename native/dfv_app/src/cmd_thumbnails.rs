@@ -53,10 +53,8 @@ pub fn run(word: &str, all_users: bool, test_hive: Option<&std::ffi::OsStr>) -> 
         return crate::EXIT_FAILED;
     }
     #[cfg(windows)]
-    let limit = here::Limit::of(here::LONGEST);
+    let _limit = here::Limit::of(here::LONGEST);
     let switched = switch(word, all_users);
-    #[cfg(windows)]
-    drop(limit);
     match switched {
         Ok(Switched { taken, left, stuck }) => {
             crate::say(&crate::words::thumbnails_now(&taken, &stuck));
@@ -74,6 +72,16 @@ pub fn run(word: &str, all_users: bool, test_hive: Option<&std::ffi::OsStr>) -> 
             crate::EXIT_FAILED
         }
     }
+}
+
+/// The command ends with `code`, and asks nobody: an ordinary exit first tells every DLL, and
+/// one that others made may hang there, where no limit is left (the exit has ended its thread).
+#[cfg(windows)]
+pub fn leave(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    here::end(code)
 }
 
 #[cfg(not(windows))]
@@ -138,11 +146,17 @@ mod here {
                 while !told.is_finished() && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                // SAFETY: this process itself. (An ordinary exit waits for DLLs, and one may be what hangs.)
-                let _ = unsafe { TerminateProcess(GetCurrentProcess(), crate::EXIT_FAILED as u32) };
+                end(crate::EXIT_FAILED);
             });
             Limit(limit)
         }
+    }
+
+    /// This process ends here and now.
+    pub fn end(code: i32) -> ! {
+        // SAFETY: this process itself. (An ordinary exit waits for DLLs, and one may be what hangs.)
+        let _ = unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+        std::process::exit(code)
     }
 
     /// A process that hangs as no exit gets out of: a thread holds the lock on the DLLs for good.

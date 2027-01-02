@@ -13,7 +13,7 @@ use dfv_core::api::{self, CoreError, PngInto, PngMore};
 use super::{apng, chunks_before_idat, exif_facts, find_slabs, png_decode_threads, SlabInfo};
 use crate::budget::Budget;
 use crate::error::{Error, ErrorKind};
-use crate::mapped::Mapped;
+use crate::mapped::{self, Mapped};
 use crate::messages;
 use crate::rich::read::{blank, places};
 use crate::rich::{More, Picture, Samples};
@@ -35,9 +35,18 @@ pub(super) fn more(data: &[u8]) -> Option<More> {
 pub(crate) fn read(path: &Path, kind: Kind, budget: Budget, cancel: &AtomicI32) -> Result<Option<Picture>, Error> {
     let file = Header::new(path, kind).file;
     let mut data = Mapped::open_all(&file, budget.ram, "PNG")?;
+    let read = read_of(&file, &mut data, kind, budget, cancel);
+    if matches!(&read, Err(e) if e.kind == ErrorKind::Cancelled) {
+        mapped::given_back(data.into());
+    }
+    read
+}
+
+/// `read`, of the file's bytes.
+fn read_of(file: &Path, data: &mut Mapped, kind: Kind, budget: Budget, cancel: &AtomicI32) -> Result<Option<Picture>, Error> {
     let mut turns = true;
     if kind == Kind::Apng {
-        let drop = match apng::reader(&data) {
+        let drop = match apng::reader(data) {
             apng::Reader::Imagecodecs { drop } => {
                 turns = false;
                 drop
@@ -46,40 +55,42 @@ pub(crate) fn read(path: &Path, kind: Kind, budget: Budget, cancel: &AtomicI32) 
             apng::Reader::Libvips { .. } => None,
         };
         if let Some(drop) = drop {
-            data = Mapped::from_vec(apng::without(&data, &drop)?);
+            *data = Mapped::from_vec(apng::without(data, &drop)?);
         }
     }
-    let Some(more) = api::png_more(&data).map_err(said)? else { return Ok(None) };
-    let head = api::png_probe(&data).map_err(said)?;
+    let data = &*data;
+    let Some(more) = api::png_more(data).map_err(said)? else { return Ok(None) };
+    let head = api::png_probe(data).map_err(said)?;
     let (w, h) = (head.width, head.height);
     // Rows that the file can't hold: no memory for them.
     if w as u128 * h as u128 * head.bit_depth as u128 / 8 > data.len() as u128 * api::PNG_MOST_INFLATION as u128 {
         return Ok(None);
     }
-    let turn = if turns { exif_facts(chunks_before_idat(&data).exif.as_deref()).0 } else { 1 };
+    let turn = if turns { exif_facts(chunks_before_idat(data).exif.as_deref()).0 } else { 1 };
     let mut picture = blank(kind, turn, (w, h), more.alpha, if more.sixteen { 16 } else { 8 }, 0, budget)?;
     let bytes = w as u64 * h as u64 * more.size() as u64;
 
     // This app's own file, if it stores the samples as they are to be.
     let own = (if more.sixteen { 16 } else { 8 }, if more.alpha { 6 } else { 2 });
-    if let (1, Ok(Some(slabs))) = (turn, find_slabs(&data, own)) {
+    if let (1, Ok(Some(slabs))) = (turn, find_slabs(data, own)) {
         let workers = workers_for_in(bytes as usize, WORKER_BYTES, budget.workers);
-        match from_slabs(&data, &slabs, more, &mut picture, workers, cancel) {
-            Ok(()) => return Ok(Some(picture)),
+        match from_slabs(data, &slabs, more, &mut picture, workers, cancel) {
             Err(e) if e.kind == ErrorKind::Damaged => {} // (Or another program wrote it anew: read as any other.)
-            Err(e) => return Err(e),
+            done => return picture.once(done).map(Some),
         }
     }
     let room = (budget.ram as f64 - bytes as f64) * WORK_SHARE;
     let threads = png_threads(bytes, png_decode_threads(room, budget.workers)) as i32;
     // (By name when all of the file is mapped, as the plain road.)
-    let by_name = data.is_mapped().then_some(&*file);
+    let by_name = data.is_mapped().then_some(file);
     let all = match &mut picture.samples {
         Samples::U8(s) => PngInto::U8(s),
         Samples::U16(s) => PngInto::U16(s),
         Samples::F32(_) => return Err(Error::internal("a PNG of floats")),
     };
-    let sound = api::png_decode_rich(by_name, &data, all, places(turn, w, h), w, h, more, threads, cancel).map_err(said)?;
+    let mut sound = false;
+    let done = api::png_decode_rich(by_name, data, all, places(turn, w, h), w, h, more, threads, cancel).map(|s| sound = s).map_err(said);
+    let picture = picture.once(done)?;
     Ok(sound.then_some(picture))
 }
 

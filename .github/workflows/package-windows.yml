@@ -240,13 +240,17 @@ jobs:
           python packaging\windows\test_setup.py portable (Get-Item package\$zip).FullName
           if ($LASTEXITCODE -ne 0) { throw 'The zip failed its test' }
       # (A program for x86-64: on Arm what follows is also the way from there to Arm's own.)
-      - name: The published 1.1.0
+      - name: The published 1.1.0 and 2.0.0
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download v1.1.0 --repo $env:GITHUB_REPOSITORY --pattern DeepFieldViewer-1.1.0-Setup.exe --dir old
-          if ($LASTEXITCODE -ne 0) { throw '1.1.0 was not to be had' }
-      - name: Update from 1.1.0 while it is open, open by its entry, uninstall
+          foreach ($old in '1.1.0', '2.0.0') {
+            gh release download "v$old" --repo $env:GITHUB_REPOSITORY --pattern "DeepFieldViewer-$old-Setup.exe" --dir old
+            if ($LASTEXITCODE -ne 0) { throw "$old was not to be had" }
+          }
+      - name: Update from each of them while it is open, open by its entry, uninstall
         run: |
-          python packaging\windows\test_setup.py update (Get-Item package\*-Setup.exe).FullName --old (Get-Item old\*-Setup.exe).FullName
-          if ($LASTEXITCODE -ne 0) { throw 'The update failed its test' }
+          foreach ($old in Get-Item old\*-Setup.exe) {
+            python packaging\windows\test_setup.py update (Get-Item package\*-Setup.exe).FullName --old $old.FullName
+            if ($LASTEXITCODE -ne 0) { throw "The update from $($old.Name) failed its test" }
+          }

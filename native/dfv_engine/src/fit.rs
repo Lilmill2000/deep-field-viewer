@@ -83,6 +83,8 @@ impl Want {
     /// picture) and size: no box for all of it, and no size where the pixels held are
     /// the result's.
     pub fn request(&self, full: (u32, u32), held: (u32, u32)) -> (Option<[f64; 4]>, Option<(u32, u32)>) {
+        // (A damaged file may say 0. That it has no pixels is for its reader to say.)
+        let full = (full.0.max(1), full.1.max(1));
         let size = self.size(full);
         let part = match (self.mode, self.width, self.height) {
             (Mode::Cover | Mode::Fill, Some(_), Some(_)) => middle(size, full),
@@ -214,6 +216,9 @@ mod tests {
             assert_eq!(want(9000, 9000, mode, false).request(full, full), (None, None), "{mode:?}");
         }
         // The middle: all of the height, and as much of the width.
+        for (mode, full) in [Mode::Inside, Mode::Cover, Mode::Stretch].iter().flat_map(|&m| [(0, 0), (32, 0), (0, 32)].map(|full| (m, full))) {
+            let _ = (want(200, 200, mode, true).request(full, full), want(20, 20, mode, false).request(full, full));
+        }
         let cover = want(200, 200, Mode::Cover, false);
         assert_eq!(cover.request(full, full), (Some([3000.0, 2000.0, 4000.0, 4000.0]), Some((200, 200))));
         assert_eq!(cover.request((4000, 6000), (4000, 6000)), (Some([2000.0, 3000.0, 4000.0, 4000.0]), Some((200, 200))));

@@ -647,7 +647,7 @@ pub(crate) fn plan_webp(path: &Path, budget: Budget) -> Result<Option<(Header, P
 /// them is found as ever.)
 fn make_smaller(header: &mut Header, budget: Budget) -> usize {
     let own = (header.width, header.height);
-    let Some(eighths) = Smaller::of(&how::asked(), None, budget).and_then(|s| s.eighths(own, &[1, 2, 4])) else { return 1 };
+    let Some(eighths) = Smaller::of(&how::asked(), None, budget).and_then(|s| s.eighths(own)) else { return 1 };
     header.read_at(eighths);
     header.how = format!("{HOW}, 1/{} of its size", 8 / eighths);
     8 / eighths as usize

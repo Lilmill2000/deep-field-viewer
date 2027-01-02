@@ -39,9 +39,9 @@ use super::strips::{self, Codec};
 use super::tone::{self, Measured, Stretch};
 use super::{cannot_hold, contiguous, data_end, facts, jpeg, lzw, piece_road_of, predictor, read_page, sample_step, spec_for, Page, PageError, PieceData, PieceRoad, Pieces, Reads, Told};
 use crate::budget::Budget;
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::first_look::{open_failed, read_failed};
-use crate::mapped::Mapped;
+use crate::mapped::{self, Mapped};
 use crate::messages;
 use crate::rich::read::{blank, places};
 use crate::rich::{More, Picture, Samples};
@@ -217,13 +217,18 @@ pub(crate) fn read(path: &Path, page: u32, floats: bool, budget: Budget, cancel:
     let (picture, to) = early.map_or_else(|| make(&page, bits), Ok)?;
     let workers = page.workers(page.task_bytes(planes, page.direct), made(bits), budget);
     let rooms = Mutex::new(Vec::new());
-    run_tasks(page.per_plane, workers, cancel, |j| {
+    let done = run_tasks(page.per_plane, workers, cancel, |j| {
         let mut room: Room = rooms.lock().unwrap_or_else(|p| p.into_inner()).pop().unwrap_or_default();
         page.piece(j, &conv, &mut room, &to, ready.binary_search(&j).is_ok())?;
         rooms.lock().unwrap_or_else(|p| p.into_inner()).push(room);
         Ok(())
-    })?;
-    Ok(Some(picture))
+    });
+    if let (Err(e), PieceData::Mapped(file) | PieceData::Released(file)) = (&done, page.pieces.data) {
+        if e.kind == ErrorKind::Cancelled {
+            mapped::given_back(file);
+        }
+    }
+    picture.once(done).map(Some)
 }
 
 // -- What the samples become ---------------------------------------------------------------

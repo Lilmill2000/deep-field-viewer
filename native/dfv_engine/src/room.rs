@@ -365,6 +365,19 @@ impl Seek for Written {
     }
 }
 
+/// What takes the system long to take back.
+const LONG: usize = 16 << 20;
+
+/// Give back `what`, of `bytes` bytes, where somebody waits for the end of a work that was
+/// cancelled: on a thread of its own, if it takes long. The system takes 100 MB back in
+/// 10 ms, and in 50 where all its CPUs have other work.
+pub(crate) fn given_back<T: Send + 'static>(what: T, bytes: usize) {
+    if bytes >= LONG && dfv_core::api::room_for_a_helper().is_ok() {
+        // (No thread to be had: it goes here, with the closure.)
+        let _ = std::thread::Builder::new().name("dfv-free".into()).spawn(move || drop(what));
+    }
+}
+
 /// `io::BufWriter`, whose buffer may be refused in words: that one's is a plain request,
 /// and one of 1 MB ends the program when what is held back (`sys::spare`) is used up
 /// (P6-L10). What is still in it is written by `flush` or `done`, not by a drop.
@@ -554,6 +567,24 @@ mod tests {
         ENDED.notify_all();
         waits.join().unwrap();
         assert!(got.is_ok(), "it waits for ever");
+    }
+
+    /// What takes the system long goes on another thread, the rest at once.
+    #[test]
+    fn who_cancels_does_not_wait_for_memory_to_go() {
+        struct Tells(std::sync::mpsc::Sender<std::thread::ThreadId>);
+        impl Drop for Tells {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let goes_here = |bytes| {
+            let (tell, told) = std::sync::mpsc::channel();
+            given_back(Tells(tell), bytes);
+            told.recv_timeout(Duration::from_secs(60)).expect("it never went") == std::thread::current().id()
+        };
+        assert!(goes_here(LONG - 1));
+        assert!(!goes_here(LONG));
     }
 
     #[test]

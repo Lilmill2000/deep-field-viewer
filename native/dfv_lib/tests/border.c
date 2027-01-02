@@ -130,7 +130,27 @@ static int said(int status, dfe_output **out) {
     return status;
 }
 
-/* What is missing of a damaged picture is said of its pixels, too. */
+/* How many components a JPEG's header names: 1, 3 or 4 (CMYK); 0: it has none. */
+static int components(const unsigned char *data, size_t size) {
+    size_t at = 2;
+    while (at + 10 <= size && data[at] == 0xFF) {
+        int marker = data[at + 1];
+        if (marker == 0xFF) {
+            at++; /* (a fill byte) */
+            continue;
+        }
+        if (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 && marker != 0xC8 && marker != 0xCC) return data[at + 9];
+        at += 2 + ((size_t)data[at + 2] << 8 | data[at + 3]);
+    }
+    return 0;
+}
+
+/* What is missing of a damaged picture is said of its pixels, too.
+ *
+ * Of grey and colour JPEGs that are cut in half the upper part is there. Half of a CMYK one may be
+ * refused as damaged (so it is for the command line): of a small one it can be all profile and no
+ * picture, and not each of their readers gives a part. What has to hold is that both calls say so
+ * alike. (Not for arithmetic coding, whose reader gives all or nothing, nor for a few pixels.) */
 static void half_a_jpeg(void) {
     int i;
     for (i = 0; i < count; i++) {
@@ -140,7 +160,11 @@ static void half_a_jpeg(void) {
         if (end == NULL || strcmp(end, ".jpg") != 0) continue;
         half.data = pictures[i].data;
         half.size = pictures[i].size / 2;
-        expect(dfe_thumbnail(&half, "width=100", NULL, &file) == 0 && dfe_pixels(&half, "width=100", NULL, &pixels) == 0, "half a JPEG");
+        {
+            int one = dfe_thumbnail(&half, "width=100", NULL, &file), other = dfe_pixels(&half, "width=100", NULL, &pixels);
+            int cmyk = components(pictures[i].data, pictures[i].size) == 4;
+            expect(one == other && (one == 0 || (cmyk && one == 422)), cmyk ? "half a CMYK JPEG" : "half a JPEG");
+        }
         expect(dfe_message(file)[0] != 0 && strcmp(dfe_message(file), dfe_message(pixels)) == 0, "words about half a JPEG");
         dfe_free(file);
         dfe_free(pixels);

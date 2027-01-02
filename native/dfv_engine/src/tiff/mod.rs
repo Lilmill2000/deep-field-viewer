@@ -589,6 +589,9 @@ pub(crate) fn plan_tiff(path: &Path, kind: Kind, budget: Budget) -> Result<Optio
     if header.width as u64 != p.width || header.height as u64 != p.height {
         return Err(later(kind, "it is wider or taller than 4,294,967,295 pixels"));
     }
+    if let Some((listed, needed)) = hardly_listed(&p, size) {
+        return Err(Error::damaged(messages::tiff_too_few_pieces(w, h, listed, needed)));
+    }
     if cannot_hold(&p, size) {
         return Err(Error::damaged(messages::INCOMPLETE));
     }
@@ -660,11 +663,31 @@ fn far_beyond(p: &Page) -> bool {
     p.tiled() && piece_bytes(p).1 > SMALL && all > 16 * seen
 }
 
+/// How many strips or tiles the file lists, and how many a picture of its size has, if it
+/// lists next to none of them: a changed byte in the size can ask for 240 GB of scratch file,
+/// and for an hour, for the sake of 12 tiles. (What is left out on purpose is listed, with no
+/// bytes. Rows as they are may all be there, in strips that say less.)
+fn hardly_listed(p: &Page, size: u64) -> Option<(u64, u64)> {
+    let (rows, cols) = if p.tiled() { (p.tilelength, p.tilewidth) } else { (p.rowsperstrip.min(p.height), p.width) };
+    let planes = if p.planar == 2 { p.spp } else { 1 };
+    let needed = (p.height.div_ceil(rows.max(1)) as u128 * p.width.div_ceil(cols.max(1)) as u128).saturating_mul(planes as u128);
+    let listed = p.offsets.len().max(p.counts.len()) as u128;
+    let (stored, samples) = piece_bytes(p);
+    let there = !p.tiled() && p.compression == 1 && needed.saturating_mul(stored) <= size as u128;
+    let hardly = needed > 16 * listed.max(1) && needed.saturating_mul(samples) > 16 * SMALL && !there;
+    hardly.then(|| (listed as u64, needed.min(u64::MAX as u128) as u64))
+}
+
 /// Whether a strip or tile, or all of them, is said to be larger than any of
 /// the file's `size` bytes can unpack to: a changed byte in a header can ask
 /// for more memory than there is, and for minutes. Small ones are read, for
 /// what they hold.
 fn cannot_hold(p: &Page, size: u64) -> bool {
+    // (A JPEG has 65,535 rows at most, as long. Past that there is nothing but what it costs.)
+    let (rows, cols) = if p.tiled() { (p.tilelength, p.tilewidth) } else { (p.rowsperstrip.min(p.height), p.width) };
+    if matches!(p.compression, 6 | 7) && rows.max(cols) > 0xFFFF && piece_bytes(p).1 > 4 * SMALL {
+        return true;
+    }
     // Of a byte at most, by compression.
     let most = match p.compression {
         1 => 1,
@@ -2195,6 +2218,18 @@ mod tests {
         assert!(cannot_hold(&all(vec![25_000; 10]), 200 * MB) && !cannot_hold(&all(vec![30_000; 10]), 200 * MB));
         assert!(!cannot_hold(&all([vec![30_000; 5], vec![0; 5]].concat()), 200 * MB));
         assert!(cannot_hold(&Page { compression: 1, offsets: vec![8; 10], ..all(vec![100; 10]) }, 4 * MB));
+        // A JPEG of more rows than one can have, as far as that is a small picture.
+        let jpeg = |height| Page { compression: 7, width: 61, height, rowsperstrip: height, ..page() };
+        assert!(cannot_hold(&Page { width: 1 << 27, ..jpeg(16) }, MB));
+        assert!(cannot_hold(&jpeg(1 << 27), MB) && !cannot_hold(&jpeg(1 << 20), MB) && !cannot_hold(&Page { width: 60_000, ..jpeg(65_535) }, MB));
+        // Next to none of the tiles are listed. Those left out are, and a small picture is read.
+        let few = |width, listed| Page { width, height: 75, tilewidth: 32, tilelength: 16, compression: 1, offsets: vec![222; listed], counts: vec![270; listed], ..page() };
+        assert_eq!(hardly_listed(&few(1_073_741_881, 12), 24_880), Some((12, 167_772_170)));
+        assert_eq!(hardly_listed(&few(1_000_000, 12), 24_880), None);
+        assert!(hardly_listed(&few(40_000_000, 390_000), MB).is_some() && hardly_listed(&few(40_000_000, 391_000), MB).is_none());
+        // All the rows, one after the other, and only the first strip listed.
+        let rows = Page { width: 100_000, height: 20_000, rowsperstrip: 1, compression: 1, offsets: vec![8], counts: vec![300_000], ..page() };
+        assert!(hardly_listed(&rows, 6000 * MB).is_none() && hardly_listed(&rows, 5000 * MB).is_some());
         // Tiles as large as the picture and larger, up to where it is absurd.
         let tiles = |width, tilewidth| Page { width, height: 9000, tilewidth, tilelength: 16_384, ..page() };
         assert!(!far_beyond(&tiles(9000, 16_384)) && !far_beyond(&tiles(10, 512)) && far_beyond(&tiles(1000, 16_384)));

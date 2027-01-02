@@ -486,6 +486,9 @@ pub(super) fn save(
         got = store.rich(false, budget, cancel);
     }
     if cancelled(cancel) {
+        if let Ok(Some(got)) = got {
+            got.picture.give_back();
+        }
         return Some(Err(Refusal::Cancelled));
     }
     // (A reader says TooBig where it sees that before.)
@@ -683,9 +686,18 @@ pub(super) fn failed(e: Error) -> Refusal {
 
 impl<'a> Job<'a> {
     /// The pixels made of the picture `got`, and written.
-    fn from_rich(&mut self, got: Got, how: &How, floats: &Floats, s: &Steps<'a>, all: Stage, look: Option<&mut Look>) -> Result<(), Refusal> {
+    fn from_rich(&mut self, mut got: Got, how: &How, floats: &Floats, s: &Steps<'a>, all: Stage, look: Option<&mut Look>) -> Result<(), Refusal> {
+        let done = self.from_got(&mut got, how, floats, s, all, look);
+        if matches!(done, Err(Refusal::Cancelled)) {
+            got.picture.give_back();
+        }
+        done
+    }
+
+    /// `from_rich`, whose picture becomes what is written.
+    fn from_got(&mut self, got: &mut Got, how: &How, floats: &Floats, s: &Steps<'a>, all: Stage, look: Option<&mut Look>) -> Result<(), Refusal> {
         let (req, cancel, workers) = (self.req, self.cancel, self.req.threads.max(1));
-        let Got { mut picture, light: got_light, mixes_light } = got;
+        let (got_light, mixes_light, picture) = (got.light, got.mixes_light, &mut got.picture);
         let (size, full) = ((picture.width, picture.height), (s.out_w, s.out_h));
         // (Nothing but the pixels that are looked at is made; what is lost is the whole
         // export's all the same.)
@@ -696,7 +708,7 @@ impl<'a> Job<'a> {
         };
         let mut in_all = None;
         if piece.is_some() && picture.alpha {
-            let (some, between) = seen_through(&mut picture, how.crop, workers, cancel).map_err(failed)?;
+            let (some, between) = seen_through(picture, how.crop, workers, cancel).map_err(failed)?;
             in_all = Some(if how.own { between } else { some || how.corners });
         }
 
@@ -717,14 +729,14 @@ impl<'a> Job<'a> {
         let (mut through, mut half) = (true, true);
         if (alpha, bits) != (picture.alpha, picture.bits()) {
             if picture.alpha && !alpha {
-                (through, _) = seen_through(&mut picture, how.crop, workers, cancel).map_err(failed)?;
+                (through, _) = seen_through(picture, how.crop, workers, cancel).map_err(failed)?;
             }
             let mix = match (light, mixes_light) {
                 (false, true) => Mix::AsLight,
                 (true, false) => Mix::AsShown,
                 _ => Mix::AsItIs,
             };
-            picture = brought(&picture, area, alpha, bits, mix, workers, cancel).map_err(failed)?;
+            *picture = brought(picture, area, alpha, bits, mix, workers, cancel).map_err(failed)?;
             area = picture.whole();
         }
 
@@ -735,8 +747,8 @@ impl<'a> Job<'a> {
             let work = 2.0 * area[2] as f64 * area[3] as f64 + 10.0 * self.out_w as f64 * self.out_h as f64;
             let (w, h, linear) = (self.out_w, self.out_h, req.linear && !light);
             let mut made = guessed(all.upto(work / (work + writing)), work, || match (piece, how.level) {
-                (None, true) => resized(&picture, area, w, h, linear, workers, cancel),
-                (None, false) => turned(&picture, s.b, s.angle, w, h, linear, workers, cancel),
+                (None, true) => resized(picture, area, w, h, linear, workers, cancel),
+                (None, false) => turned(picture, s.b, s.angle, w, h, linear, workers, cancel),
                 (Some(piece), level) => {
                     let [x, y, wide, high] = area;
                     let calls = match level {
@@ -745,7 +757,7 @@ impl<'a> Job<'a> {
                     };
                     let Calls { area: (x, y, w, h), resize, affine } = calls.cut(piece);
                     let area = resize.map_or([x, y, w, h], |call| call.region);
-                    called(&picture, area, resize.as_ref(), affine.as_ref(), workers, cancel)
+                    called(picture, area, resize.as_ref(), affine.as_ref(), workers, cancel)
                 }
             })
             .map_err(failed)?;
@@ -753,13 +765,13 @@ impl<'a> Job<'a> {
                 let at = piece.map_or((0, 0), |(x, y, ..)| (x, y));
                 cut_corners(&mut made, at, full, s.b, s.angle, size, workers, cancel).map_err(failed)?;
             }
-            (picture, area) = (made, [0, 0, w, h]);
+            (*picture, area) = (made, [0, 0, w, h]);
             self.phases.resample_ms = Some(ms_since(t));
         }
 
         // 3. Its colours.
         let t = Instant::now();
-        let made = self.colours(&mut picture, area, s, light, floats)?;
+        let made = self.colours(picture, area, s, light, floats)?;
         if made {
             self.phases.colour_ms = Some(ms_since(t));
         }
@@ -769,7 +781,7 @@ impl<'a> Job<'a> {
         if lost.contains(&Lost::Half) {
             half = match in_all {
                 Some(half) => half,
-                None => seen_through(&mut picture, area, workers, cancel).map_err(failed)?.1,
+                None => seen_through(picture, area, workers, cancel).map_err(failed)?.1,
             };
         }
         lost.retain(|l| (through || *l != Lost::Transparency) && (half || *l != Lost::Half));
@@ -785,9 +797,9 @@ impl<'a> Job<'a> {
         if let Some(look) = look {
             look.measured = floats.measured && picture.bits() == 32;
             let scale = floats.scale.filter(|_| look.measured);
-            look.pixels = as_shown(&mut picture, area, light, scale, workers, cancel).map_err(failed)?;
+            look.pixels = as_shown(picture, area, light, scale, workers, cancel).map_err(failed)?;
         }
-        self.write_rich(&mut picture, area, all.upto(1.0))
+        self.write_rich(picture, area, all.upto(1.0))
     }
 
     /// The part `area` of `picture` brought to sRGB where the plain road would

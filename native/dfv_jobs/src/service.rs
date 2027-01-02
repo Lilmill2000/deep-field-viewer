@@ -15,8 +15,10 @@ use dfv_engine::export::formats::{check_size, save, SaveFormat};
 use dfv_engine::export::target::part_path;
 use dfv_engine::export::{self, NotYet, Refusal};
 use dfv_engine::kinds::{self, KINDS};
+use dfv_engine::named::{self, Named};
 use dfv_engine::paths::long_path;
 use dfv_engine::rich::More;
+use dfv_engine::sniff::{extension, own_extension, RAW_EXTS};
 use dfv_engine::work::stopping;
 use dfv_engine::{identify, messages, plain_words, zeros, Budget, Doing, Error, ErrorKind, Header, How, Kind, Look, Store};
 
@@ -161,6 +163,8 @@ pub struct Looked {
     full: Option<(u32, u32)>,
     /// The picture, and what it was opened for; None: it has to be decoded to be opened.
     opened: Option<(Store, Budget)>,
+    /// What it goes by in place of a name that says nothing.
+    _named: Option<Named>,
 }
 
 /// What was made.
@@ -204,6 +208,7 @@ fn seen(bytes: u64) -> u64 {
 /// and the threads that there may be for it once it is made, not what looking takes.
 pub fn look(input: &Path, ask: &Ask, limits: &Limits, budget: Budget) -> Result<Looked, Fault> {
     caught(|| {
+        let named = named(input, ask.ext.as_deref());
         let how = match ask.route {
             Route::Info => How { held: true, facts: true, ..How::default() },
             _ => opening(ask, input),
@@ -212,13 +217,16 @@ pub fn look(input: &Path, ask: &Ask, limits: &Limits, budget: Budget) -> Result<
         let (facts, full, opened) = match found {
             Look::Opened(store) => (Facts::of(&store), None, Some((*store, budget))),
             Look::Decodes(d) => {
-                // (Nobody knows whether it can be seen through: then there is to be memory for that.)
+                // (Nobody knows whether it can be seen through: then there is to be memory for that.
+                // No JPEG can.)
                 let mut facts = Facts::before(&d);
-                facts.more.get_or_insert(More { alpha: true, bits: 8, brightened: false, measured: Some(false) });
+                if !matches!(identify(&long_path(input)), Ok(Some(Kind::Jpeg))) {
+                    facts.more.get_or_insert(More { alpha: true, bits: 8, brightened: false, measured: Some(false) });
+                }
                 (facts, d.full, None)
             }
         };
-        let mut looked = Looked { input: input.into(), ask: ask.clone(), limits: *limits, about: ask.convert(input, jpeg()), facts, full, opened };
+        let mut looked = Looked { input: input.into(), ask: ask.clone(), limits: *limits, about: ask.convert(input, jpeg()), facts, full, opened, _named: named };
         if ask.route == Route::Info {
             return Ok(looked);
         }
@@ -243,6 +251,27 @@ pub fn look(input: &Path, ask: &Ask, limits: &Limits, budget: Budget) -> Result<
         looked.about = c;
         Ok(looked)
     })
+}
+
+/// Whether a file's name says what it is.
+fn says(ext: &str) -> bool {
+    KINDS.iter().any(|k| k.exts.contains(&ext))
+}
+
+/// What the file `input` is to go by, if its own name doesn't say what it is: `ext`, the ending
+/// that was given for it (without its dot); or what its contents say, of a camera RAW.
+/// (A camera's file under another picture's name is what it is, too, unless it is a TIFF
+/// underneath: as a TIFF that opens in its own way.)
+/// (By the file's own name: what it goes by for another call now ends with that one.)
+fn named(input: &Path, ext: Option<&str>) -> Option<Named> {
+    let own = own_extension(input);
+    let given = ext.filter(|_| !says(&own)).and_then(|ext| KINDS.iter().flat_map(|k| k.exts).find(|e| e[1..] == *ext)).copied();
+    if RAW_EXTS.contains(&given.unwrap_or(&own)) {
+        return given.map(|ext| named::name(input, ext));
+    }
+    let file = long_path(input);
+    let found = if given.is_some() || says(&own) { named::by_mark(&file) } else { named::by_content(&file) };
+    found.or(given).map(|ext| named::name(input, ext))
 }
 
 /// How the picture `input` is opened for `ask`. Of a RAW a thumbnail is made of the
@@ -469,9 +498,12 @@ fn of_pam(mut file: Vec<u8>, w: u32, h: u32) -> Result<Vec<u8>, Fault> {
     }
 }
 
-/// `info`'s JSON of the file `input`, without its path.
-pub fn info(input: &Path) -> Result<String, Fault> {
-    caught(|| told(input).map(|(json, _)| json))
+/// `info`'s JSON of the file `input`, without its path. `ext`: as `Ask` has it.
+pub fn info(input: &Path, ext: Option<&str>) -> Result<String, Fault> {
+    caught(|| {
+        let _named = named(input, ext);
+        told(input).map(|(json, _)| json)
+    })
 }
 
 fn told(input: &Path) -> Result<(String, Header), Fault> {
@@ -510,7 +542,21 @@ fn one_line(words: &str) -> String {
 
 /// What the engine's error comes to for the picture `input`.
 fn fault(e: &Error, doing: Doing, input: &Path) -> Fault {
-    Fault::new(code(e, doing, input), for_programs(&plain_words(e, doing)))
+    if too_long(&e.reason) {
+        return Fault::new(Code::TooManyPixels, TOO_LONG);
+    }
+    let code = code(e, doing, input);
+    let mut words = for_programs(&plain_words(e, doing));
+    if matches!(code, Code::Unsupported | Code::Damaged) && !says(&extension(input)) {
+        // (What only a name tells: the kinds without a mark, and a camera's TIFF that doesn't say
+        // that it is one.)
+        match identify(&long_path(input)) {
+            Ok(None) => words += " A few kinds are told by their name alone (WBMP, IM and old PICT files, some camera RAW files): if this is one, give its name as well (name=...).",
+            Ok(Some(Kind::Tiff)) => words += " If it is a camera RAW file, give its name as well (name=...): without one it is taken for a TIFF.",
+            _ => {}
+        }
+    }
+    Fault::new(code, words)
 }
 
 /// The engine's words are for who has the viewer in front of them. Here there is none, and the
@@ -523,6 +569,17 @@ fn for_programs(words: &str) -> String {
     one_line(&words.replace("this viewer", "this engine").replace("Deep Field Viewer", "the Deep Field engine"))
 }
 
+const TOO_LONG: &str = "This picture is too wide or too high: no side may have more than 2,147,483,647 pixels here.";
+
+/// Whether `dfv_core` was given a side that it can't count: "PNG: 2147483768 is too big".
+fn too_long(words: &str) -> bool {
+    let number = words.strip_suffix(" is too big").and_then(|words| words.rsplit(": ").next());
+    number.and_then(|n| n.parse::<u64>().ok()).is_some_and(|n| n > i32::MAX as u64)
+}
+
+/// How the words of the PNG writer begin (`dfv_core`) for a picture that is too large for one.
+const PNG_LIMITS: [&str; 2] = ["This picture is too wide to be saved as a PNG", "A PNG must be between 1 and "];
+
 fn code(e: &Error, doing: Doing, input: &Path) -> Code {
     let says = |words: &str| e.reason.starts_with(words);
     // (HTTP's 507 is a full disk, too.)
@@ -531,10 +588,13 @@ fn code(e: &Error, doing: Doing, input: &Path) -> Code {
         // (They are more than any machine is given for.)
         (ErrorKind::TooBig, _) if says("This SVG drawing") || says(messages::PDF_TOO_MUCH) => Code::Unsupported,
         (ErrorKind::Memory | ErrorKind::TooBig, _) => Code::NoMemory,
+        // (A small file may say that it is huge.)
+        _ if says(messages::NO_ROOM_TO_UNPACK) => Code::NoMemory,
         (ErrorKind::Cancelled, _) => Code::Timeout,
         (ErrorKind::Value, Doing::Save) if says(messages::NOTHING_TO_SAVE) || says(OUTSIDE) => Code::BadRequest,
         // (The format's own limits, and `Limits`.)
         (ErrorKind::Value, Doing::Save) if e.reason.contains(" can't hold more than ") || e.reason.ends_with(TOO_MANY) => Code::TooManyPixels,
+        (ErrorKind::Value, Doing::Save) if PNG_LIMITS.iter().any(|words| says(words)) => Code::TooManyPixels,
         (_, Doing::Save) => if full() { Code::NoMemory } else { Code::Crashed },
         (ErrorKind::FileNotFound | ErrorKind::Permission, _) => Code::BadRequest,
         (ErrorKind::Value, _) if says(messages::FOLDER) => Code::BadRequest,
@@ -592,6 +652,22 @@ mod tests {
         let avif = save("avif").unwrap();
         let little = for_programs(&memory_error(avif, 6960, 4640, false, 9.75e8, 14 << 26).reason);
         assert!(little.contains(" MB may be used for it") && !little.contains("right now"), "{little}");
+    }
+
+    /// (Found with a changed fax file, 2027-01-02: it was "crashed".)
+    #[test]
+    fn what_a_file_says_of_its_size_is_no_fault_of_ours() {
+        let full = Error { kind: ErrorKind::Os, ..Error::value(messages::no_room_to_unpack(10 << 40)) };
+        for doing in [Doing::Read, Doing::Save] {
+            assert_eq!(code(&full, doing, Path::new("a.tif")), Code::NoMemory);
+        }
+        for (words, long) in [("PNG: 2147483768 is too big", true), ("resize: source: 4294967295 is too big", true), ("PNG: 7 is too big", false), ("PNG slab: the slab is too big", false)] {
+            let fault = fault(&Error::value(words), Doing::Save, Path::new("a.tif"));
+            assert_eq!(fault.code, if long { Code::TooManyPixels } else { Code::Crashed }, "{words}");
+        }
+        // (That there is no folder for it is for who runs this.)
+        let nowhere = Error { kind: ErrorKind::Os, ..Error::value(messages::NO_PLACE_TO_UNPACK) };
+        assert_eq!(code(&nowhere, Doing::Read, Path::new("a.tif")), Code::Crashed);
     }
 
     #[test]

@@ -138,10 +138,13 @@ pub fn too_big_to_hold(w: u64, h: u64, need: f64, spare: f64) -> String {
 /// the memory (`reduced::spill_frame`).
 pub fn no_room_to_unpack(bytes: u64) -> String {
     format!(
-        "This picture is too big for the free memory, so it is unpacked to the disk first, and there is no room for that: it takes about {}. Free some disk space, or close other programs to free memory, and try again.",
+        "{NO_ROOM_TO_UNPACK}: it takes about {}. Free some disk space, or close other programs to free memory, and try again.",
         size_words(bytes as f64)
     )
 }
+
+/// How `no_room_to_unpack` begins.
+pub const NO_ROOM_TO_UNPACK: &str = "This picture is too big for the free memory, so it is unpacked to the disk first, and there is no room for that";
 
 /// The scratch file of such a picture can't be made, though there may be room.
 pub const NO_PLACE_TO_UNPACK: &str = "This picture is too big for the free memory, so it is unpacked to the disk first, and that failed: the folder for temporary files is missing or can't be written to. Mend that, or close other programs to free memory, and try again.";

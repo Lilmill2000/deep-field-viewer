@@ -3,8 +3,8 @@
 
 use std::alloc::{alloc_zeroed, Layout};
 
-use crate::error::Error;
-use crate::messages;
+use crate::error::{Error, ErrorKind};
+use crate::{messages, room};
 
 /// The samples, `Picture::channels` of them a pixel, rows packed.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +80,26 @@ impl Picture {
             _ => return Err(Error::internal(format!("there are no samples of {bits} bits"))),
         };
         Ok(Picture { width, height, alpha, samples })
+    }
+
+    /// This picture if what was to be done to it is. After a cancel nobody waits for its
+    /// memory to go.
+    pub(crate) fn once(self, done: Result<(), Error>) -> Result<Picture, Error> {
+        match done {
+            Ok(()) => Ok(self),
+            Err(e) => {
+                if e.kind == ErrorKind::Cancelled {
+                    self.give_back();
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Its memory goes, which nobody waits for (`room::given_back`).
+    pub(crate) fn give_back(self) {
+        let bytes = self.samples.bytes().len();
+        room::given_back(self, bytes);
     }
 
     /// Samples a pixel: 3 or 4.

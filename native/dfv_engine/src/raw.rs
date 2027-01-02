@@ -45,7 +45,7 @@ use flashraw::{
 
 use crate::budget::{available_ram, Budget};
 use crate::error::{Error, ErrorKind};
-use crate::jpeg::scaled::{Smaller, SPARE};
+use crate::jpeg::scaled::Smaller;
 use crate::jpeg::segments::read_header;
 use crate::mapped::Mapped;
 use crate::messages;
@@ -867,6 +867,10 @@ fn smaller(path: &Path, kind: Kind, file: &Path, budget: Budget, why: Error) -> 
 /// no more than this. (What a camera cuts off at the edges is less.)
 const SAME_SHAPE: f64 = 0.02;
 
+/// A camera's own JPEG takes the sensor data's place if it has so many pixels for one of the
+/// result's, each way. (It is read whole then, if it isn't `jpeg::scaled`'s to read it smaller.)
+const ENOUGH: f64 = 1.5;
+
 /// For a smaller picture (`How::enough`): the camera's own JPEG, read now, in place of the
 /// sensor data. None: there is none that is large enough, or anything is wrong.
 pub(crate) fn plan_smaller(path: &Path, kind: Kind, budget: Budget) -> Result<Option<Planned>, Error> {
@@ -888,7 +892,7 @@ pub(crate) fn plan_smaller(path: &Path, kind: Kind, budget: Budget) -> Result<Op
     let Some(smaller) = Smaller::of(&how, Some(full), budget) else { return Ok(None) };
     let own = upright_size(p.turn(facts.turn_given.then_some(facts.turn)), p.width, p.height);
     let shape = |(w, h): (u32, u32)| f64::from(w) / f64::from(h);
-    if (shape(own) / shape(full) - 1.0).abs() > SAME_SHAPE || smaller.shrinks(own) < SPARE {
+    if (shape(own) / shape(full) - 1.0).abs() > SAME_SHAPE || smaller.shrinks(own) < ENOUGH {
         return Ok(None);
     }
     // (A flaw in it is found now, when there is still the sensor data.)

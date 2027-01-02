@@ -490,13 +490,20 @@ pub(crate) struct Pixels {
 }
 
 impl Whole for Pixels {
-    fn decode(&self, out: &mut [u8], _cancel: &AtomicI32, _workers: usize) -> Result<Option<String>, Error> {
+    fn decode(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize) -> Result<Option<String>, Error> {
+        /// (A page that is written to for the first time takes longer than what is written.)
+        const PIECE: usize = 1 << 20;
         let pixels = self.pixels.lock().unwrap_or_else(|p| p.into_inner()).take();
         let Some(pixels) = pixels else { return Err(Error::internal("the pixels were handed over already")) };
         if out.len() != pixels.len() {
             return Err(Error::internal("the pixels and the frame differ in size"));
         }
-        out.copy_from_slice(&pixels);
+        let pieces: Vec<Mutex<(&mut [u8], &[u8])>> = out.chunks_mut(PIECE).zip(pixels.chunks(PIECE)).map(Mutex::new).collect();
+        crate::work::run_tasks(pieces.len(), workers.min(4), cancel, |i| {
+            let (to, from) = &mut *pieces[i].lock().unwrap_or_else(|p| p.into_inner());
+            to.copy_from_slice(from);
+            Ok(())
+        })?;
         Ok(self.warning.clone())
     }
 }
