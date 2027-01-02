@@ -14,7 +14,8 @@
 //!   toolbar's height. Its items are where the toolbar has them (the same
 //!   layout rule, §6.5); the exit button ends `BUTTON_X0` logical px from
 //!   the right edge, as the first item starts from the left (the Python
-//!   bar's own margin: not measured, the toolbar's).
+//!   bar's own margin: not measured, the toolbar's). While the picture is
+//!   enlarged the switch for smoothing is behind `Crop / export`.
 //! - It is not a window and not part of the back buffer: it is drawn over
 //!   the canvas at paint time, as the arrows are (`overlay`), from a small
 //!   buffer of its own, at `y` (from `-h`, hidden, to 0, down).
@@ -30,7 +31,7 @@ use super::render::{scaled, BackBuffer, Rect, TOOLBAR_H, WINDOW};
 use super::text::{Align, Font};
 use super::ui::strip::{Painter, Strip};
 use super::ui::style;
-use super::words::{self, Act, TOOLBAR};
+use super::words::{self, Act, SMOOTHING_AT, TOOLBAR};
 #[cfg(windows)]
 pub use window::{cover, enter, keep, leave, monitor, Saved};
 
@@ -86,7 +87,7 @@ pub fn entry_act(i: usize) -> Option<Act> {
 
 /// Whether entry `i` does anything: not an arrow at the first or the last page.
 fn leads(turns: [bool; 2], i: usize) -> bool {
-    i < TOOLBAR.len() || turns[i - TOOLBAR.len()]
+    i.checked_sub(TOOLBAR.len()).and_then(|i| turns.get(i).copied()).unwrap_or(true)
 }
 
 /// The bar's entry rectangles for a bar `w` wide at `dpi` (bar px: the
@@ -195,7 +196,7 @@ struct Slide {
     at: Instant,
 }
 
-type Key = (i32, u32, Option<usize>, Option<usize>, bool, u32);
+type Key = (i32, u32, [Option<usize>; 2], bool, Option<bool>, u32);
 
 /// The slide-down bar.
 pub struct Bar {
@@ -214,13 +215,15 @@ pub struct Bar {
     pub down: Option<usize>,
     /// The checkable entry's state (Crop / export), as the toolbar's.
     pub checked: bool,
+    /// As `Texts::smooth`: the switch's entry is the last one, there while it is Some.
+    smooth: Option<bool>,
     /// "Page 2 of 5" and its arrows, as in the status bar, which full screen hides:
     /// left of the exit button if there is room (their entries follow that one).
     pages: String,
     turns: [bool; 2],
     pages_at: Option<Rect>,
-    /// They are others than the bar was laid out for.
-    other_pages: bool,
+    /// They are others than the bar was laid out for, or the switch has come or gone.
+    others: bool,
     slide: Option<Slide>,
     buf: Option<BackBuffer>,
     drawn: Option<Key>,
@@ -242,10 +245,11 @@ impl Bar {
             hot: None,
             down: None,
             checked: false,
+            smooth: None,
             pages: String::new(),
             turns: [false; 2],
             pages_at: None,
-            other_pages: false,
+            others: false,
             slide: None,
             buf: None,
             drawn: None,
@@ -260,28 +264,45 @@ impl Bar {
         if self.pages == pages && self.turns == turns {
             return false;
         }
-        (self.pages, self.turns, self.other_pages) = (pages.into(), turns, true);
+        (self.pages, self.turns, self.others) = (pages.into(), turns, true);
         true
     }
 
-    /// The place of the pages in a bar with the items `items`.
-    fn place_pages(&self, dpi: u32, font: &Font) -> Option<Rect> {
+    /// What the toolbar has of smoothing. True: it is another than before (`fit`).
+    pub fn say_smooth(&mut self, smooth: Option<bool>) -> bool {
+        let was = std::mem::replace(&mut self.smooth, smooth);
+        self.others |= was.is_some() != smooth.is_some();
+        was != smooth
+    }
+
+    /// The place of the pages in a bar with the items `items`, the last before them
+    /// ending at `before`.
+    fn place_pages(&self, before: i32, dpi: u32, font: &Font) -> Option<Rect> {
         let px = |n: f64| scaled(n, dpi);
-        let (exit, before) = (self.items[EXIT], self.items[EXIT - 1]);
+        let exit = self.items[EXIT];
         let w = font.width(&self.pages) + 2 * px(chrome::PAGE_TURN_W) + px(chrome::BUTTON_PAD);
         let x = exit.x - px(chrome::STATUS_GAP) - w;
-        (!self.pages.is_empty() && x > before.x + before.w).then_some(Rect { x, w, ..exit })
+        (!self.pages.is_empty() && x > before).then_some(Rect { x, w, ..exit })
     }
 
     /// Lay the bar out for a window `w` wide at `dpi` (made the first time),
     /// and draw it when anything it shows changed. A hidden bar stays at `-h`.
     pub fn fit(&mut self, w: i32, dpi: u32, font: &Font) {
         let h = scaled(TOOLBAR_H, dpi);
-        if !self.built || w != self.w || dpi != self.dpi || h != self.h || std::mem::take(&mut self.other_pages) {
+        if !self.built || w != self.w || dpi != self.dpi || h != self.h || std::mem::take(&mut self.others) {
             let adv = |t: &str| font.width(t);
             self.items = bar_rects(w, dpi, &adv);
-            self.pages_at = self.place_pages(dpi, font);
+            let mut beside = self.items.clone();
+            let exit = beside.split_off(EXIT)[0];
+            let switch = chrome::switch_rect(&mut beside, exit.x, dpi, &adv);
+            // (Where they are also while there is no switch: they don't move for it.)
+            self.pages_at = self.place_pages(switch.x + switch.w, dpi, font);
             self.items.extend(self.pages_at.into_iter().flat_map(|r| chrome::page_turns(r, dpi)));
+            if self.smooth.is_some() {
+                self.items[..EXIT].copy_from_slice(&beside);
+                self.items.resize(SMOOTHING_AT, Rect::default());
+                self.items.push(switch);
+            }
             if !self.visible {
                 self.y = -h;
             } else if let Some(s) = self.slide.as_mut() {
@@ -300,32 +321,43 @@ impl Bar {
         self.draw(font);
     }
 
+    /// The words entry `i` shows now.
+    pub fn shown(&self, i: usize) -> Option<&'static str> {
+        match i {
+            SMOOTHING_AT => self.smooth.map(words::smoothing),
+            _ => entry_shown(i),
+        }
+    }
+
     /// Draw the bar into its buffer when what it shows changed.
     pub fn draw(&mut self, font: &Font) {
-        let key: Key = (self.w, self.dpi, self.hot, self.down, self.checked, style::wanted().0);
+        let key: Key = (self.w, self.dpi, [self.hot, self.down], self.checked, self.smooth, style::wanted().0);
         if self.drawn == Some(key) {
             return;
         }
-        let turns = self.turns;
+        let all: Vec<(Option<&str>, bool)> = (0..self.items.len()).map(|i| (self.shown(i), leads(self.turns, i))).collect();
         let Some(buf) = self.buf.as_mut() else { return };
         let buf = &mut Strip(buf);
         let strip = Rect { x: 0, y: 0, w: self.w, h: self.h };
         buf.fill(strip, WINDOW);
         for (i, r) in self.items.iter().enumerate() {
-            if entry_text(i).is_none() {
+            if entry_text(i).is_none() || r.w <= 0 {
                 continue;
             }
-            let checkable = i != EXIT && words::tool(i).is_some_and(|t| t.checkable);
-            if self.down == Some(i) || (checkable && self.checked) {
+            let on = match i {
+                SMOOTHING_AT => self.smooth == Some(true),
+                _ => self.checked && i != EXIT && words::tool(i).is_some_and(|t| t.checkable),
+            };
+            if on || self.down == Some(i) {
                 buf.fill(chrome::clip(*r, strip), pressed());
             } else if self.hot == Some(i) {
                 buf.fill(chrome::clip(*r, strip), BUTTON);
             }
         }
         if let Some(mut p) = Painter::new(buf, font) {
-            for (i, r) in self.items.iter().enumerate() {
-                if let Some(text) = entry_shown(i) {
-                    let colour = if leads(turns, i) { TEXT } else { chrome::EMPTY_TEXT };
+            for ((text, leads), r) in all.into_iter().zip(&self.items) {
+                if let Some(text) = text.filter(|_| r.w > 0) {
+                    let colour = if leads { TEXT } else { chrome::EMPTY_TEXT };
                     p.text(chrome::clip(*r, strip), text, colour, Align::Centre);
                 }
             }
@@ -514,6 +546,42 @@ mod tests {
         // Too narrow: the exit button after Crop / export, not over it.
         let r = bar_rects(200, 96, &adv);
         assert!(r[EXIT].x > r[EXIT - 1].x + r[EXIT - 1].w);
+    }
+
+    /// The switch is between the others and the exit button, and moves none of them; its
+    /// entry is the last one, and its words are drawn.
+    #[test]
+    fn the_switch_in_the_bar() {
+        for (w, dpi, pages) in [(1920, 96, ""), (1920, 96, "Page 2 of 5"), (1366, 120, "Page 2 of 5"), (620, 96, ""), (1000, 192, ""), (3840, 192, "Page 2 of 5")] {
+            let font = Font::new(dpi).expect("a font");
+            let mut b = Bar::new();
+            b.say_pages(pages, [true, false]);
+            b.fit(w, dpi, &font);
+            let (without, pages_at) = (b.items.clone(), b.pages_at);
+            let whole = |b: &Bar| b.buf.as_ref().unwrap().copy_rect(Rect { x: 0, y: 0, w, h: b.h });
+            let first = whole(&b);
+            assert!(b.say_smooth(Some(true)) && !b.say_smooth(Some(true)));
+            b.fit(w, dpi, &font);
+            let on = whole(&b);
+            let at = b.items[SMOOTHING_AT];
+            assert_eq!((b.items.len(), b.pages_at), (SMOOTHING_AT + 1, pages_at), "{w} at {dpi}");
+            assert_eq!(pages_at.is_some(), !pages.is_empty(), "{w} at {dpi}");
+            let gone = (0..without.len()).filter(|&i| b.items[i] != without[i]).map(|i| assert_eq!(b.items[i].w, 0)).count();
+            // (How wide the words are is the system's font's.)
+            let more = without[EXIT].x - without[EXIT - 1].x - without[EXIT - 1].w - at.w - scaled(2.0, dpi);
+            assert!((gone == 0) == (more >= 0) && (gone == 0 || w <= 1000), "{w} at {dpi}: {gone} gone, {more}");
+            assert!(b.items[..SMOOTHING_AT].iter().all(|r| r.w == 0 || r.x + r.w <= at.x || at.x + at.w <= r.x), "{at:?} {:?}", b.items);
+            assert!(at.x + at.w < b.items[EXIT].x && b.items[EXIT] == without[EXIT]);
+            assert!(b.say_smooth(Some(false)));
+            b.fit(w, dpi, &font);
+            let off = whole(&b);
+            assert!(b.items[SMOOTHING_AT] == at && on != off && on != first && off != first);
+            (b.visible, b.y) = (true, 0);
+            assert_eq!((b.at(at.x + 1, at.y + 1), entry_act(SMOOTHING_AT)), (Some(SMOOTHING_AT), Some(Act::Smoothing)));
+            assert!(b.say_smooth(None));
+            b.fit(w, dpi, &font);
+            assert!(whole(&b) == first && b.items == without);
+        }
     }
 
     fn bar() -> Bar {

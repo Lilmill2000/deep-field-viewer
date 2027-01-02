@@ -197,6 +197,7 @@ impl App {
                 true
             }
             words::Act::SaveAs | words::Act::Crop => self.tools_act(act),
+            words::Act::Smoothing => self.switch_smoothing(),
         }
     }
 
@@ -332,7 +333,8 @@ impl App {
     }
 
     /// The toolbar's keys, as characters (§6.2): F and 0 fit, 1 100%, -
-    /// zoom out, + and = zoom in. None when the character is not one of them.
+    /// zoom out, + and = zoom in; C the crop tool, and S smoothing while the picture
+    /// is enlarged. None when the character is not one of them.
     pub(super) fn on_char(&mut self, ch: char) -> Option<bool> {
         Some(match ch {
             'f' | 'F' | '0' => self.change_view(|v, g| *v = View::fitted(g)),
@@ -340,6 +342,7 @@ impl App {
             '-' => self.change_view(|v, g| v.set_zoom(v.zoom / ZOOM_STEP, None, g)),
             '+' | '=' => self.change_view(|v, g| v.set_zoom(v.zoom * ZOOM_STEP, None, g)),
             'c' | 'C' => self.act(words::Act::Crop),
+            's' | 'S' if self.smoothable() => self.act(words::Act::Smoothing),
             _ => return None,
         })
     }

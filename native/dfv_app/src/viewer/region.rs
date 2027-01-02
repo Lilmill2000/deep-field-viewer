@@ -45,7 +45,7 @@ impl Span {
 }
 
 /// What a view of a `w` x `h` picture held at level `top` needs of level 0
-/// on `canvas` (`need`: what it shows, with a pixel round it for the
+/// on `canvas` (`need`: what it shows, with three pixels round it for the
 /// filters), and the region to ask for (`ask`: that with a quarter of the
 /// canvas more each way, so a short pan stays inside). Both start on a
 /// multiple of `2**top`, so a level halved from them is the stored one
@@ -60,8 +60,8 @@ pub fn wanted(v: &View, canvas: Rect, w: u32, h: u32, top: u32) -> Option<(Span,
     let g = 1u64 << top;
     let span = |m: f64| -> Option<Span> {
         let (mx, my) = (m * cw / v.zoom, m * ch / v.zoom);
-        let lo = |a: f64, mm: f64| ((a - mm - 2.0).floor().max(0.0) as u64 / g * g) as u32;
-        let hi = |b: f64, mm: f64, n: u32| ((b + mm + 2.0).ceil().max(0.0) as u64).div_ceil(g).saturating_mul(g).min(n as u64) as u32;
+        let lo = |a: f64, mm: f64| ((a - mm - 3.0).floor().max(0.0) as u64 / g * g) as u32;
+        let hi = |b: f64, mm: f64, n: u32| ((b + mm + 3.0).ceil().max(0.0) as u64).div_ceil(g).saturating_mul(g).min(n as u64) as u32;
         let s = Span { x0: lo(ax, mx), y0: lo(ay, my), x1: hi(bx, mx, w), y1: hi(by, my, h) };
         (s.x0 < s.x1 && s.y0 < s.y1).then_some(s)
     };

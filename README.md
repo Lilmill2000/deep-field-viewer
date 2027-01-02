@@ -60,6 +60,7 @@ And opened in the window, against seven other viewers on a Windows PC, in second
 
 **Viewing**
 - Scroll to zoom at the cursor, from the whole picture down to single pixels; drag to pan
+- Above 100% the picture is smoothed. S, or the button in the top bar, shows its pixels as squares instead, for this picture; the settings (Ctrl+,) say how each picture starts
 - Double-click to switch between 100% and fit; full screen (F11)
 - PgUp / PgDn steps through the other pictures in the folder
 - Animations play by themselves (GIF, WebP, animated PNG, AVIF, JPEG XL); Space pauses them
@@ -237,7 +238,7 @@ Installed it takes about 80 MB on disk, half of it for the thumbnails; unpacked 
 
 > **"Windows protected your PC"?** This version is not signed with a certificate, so Windows warns when you start it for the first time. Click **More info** > **Run anyway**. The downloads are built from this source code by [GitHub Actions](.github/workflows/package-windows.yml), not on somebody's PC.
 
-**Thumbnails in the Explorer.** Out of the box Windows keeps making those it can make itself. The setting **Use Deep Field Viewer for all picture thumbnails, and for PDF, EPS and SVG** hands them all to Deep Field Viewer, also those that another program makes: it is off until you switch it on, in the settings (**Ctrl+,** or a right click on the window's title > **Settings…**) or with `"Deep Field Viewer" thumbnails all`. Switched off again, or uninstalled, every type goes back to the program that made its thumbnails before. What Deep Field Viewer can't read, that program is still asked for. Files that are online only aren't downloaded for a thumbnail. The zip has no thumbnails: they need the installer. <!-- row: docs/EXPLORER_THUMBNAILS.md -->
+**Thumbnails in the Explorer.** Out of the box Windows keeps making those it can make itself. The setting **Use Deep Field Viewer for all picture thumbnails, and for PDF, EPS and SVG** hands them all to Deep Field Viewer, also those that another program makes: it is off until you switch it on, in the settings (**Ctrl+,** or a right click on the window's title > **Settings…**) or with `"Deep Field Viewer" thumbnails all`. Switched off again, or uninstalled, every type goes back to the program that made its thumbnails before. What Deep Field Viewer can't read, that program is still asked for. Files that are online only aren't downloaded for a thumbnail. The zip has no thumbnails: they need the installer. If you have switched User Account Control off, or use Windows' built-in Administrator account, install for all users: Windows then ignores thumbnails that are set up for one user only. <!-- row: docs/EXPLORER_THUMBNAILS.md -->
 
 **macOS** (11 or later, Intel and Apple silicon)
 - **DeepFieldViewer-…-macOS.dmg** (25 MB): open it and drag the app to Applications. It is not signed with an Apple certificate and not checked ("notarised") by Apple, so macOS refuses to open it the first time. Then open **System Settings > Privacy & Security**, scroll down and click **Open Anyway**. You do this once.
@@ -326,9 +327,10 @@ On a Mac, Command takes the place of Ctrl, and Control+Command+F is full screen 
 | F or 0 · 1 | fit · 100% | |
 | `+` · `-` | zoom in · out | |
 | C | crop tool on | crop tool off |
+| S | above 100%: smooth, or pixels as squares | the same |
 | Esc | | crop tool off |
 | Ctrl+O · Ctrl+S | open · save as another format | |
-| Ctrl+, | the settings (Windows) | |
+| Ctrl+, | the settings | |
 | PgUp / PgDn | previous / next picture | |
 | Ctrl+PgUp / PgDn | previous / next page | |
 | Ctrl+Home / End | first / last page | |

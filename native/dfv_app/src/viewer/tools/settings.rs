@@ -1,7 +1,8 @@
-//! The settings, a box over the window: whose small pictures of files the Explorer
-//! shows. Opened by Ctrl+comma and from the window's own menu, on Windows alone: there is
-//! nothing to set elsewhere. What is chosen is done by `cmd_thumbnails`, as the setup does
-//! it; window.ini knows nothing of it.
+//! The settings, a box over the window: whether enlarged pictures are smooth (`[view]
+//! smooth` in window.ini), and on Windows whose small pictures of files the Explorer
+//! shows: that is done by `cmd_thumbnails`, as the setup does it; window.ini knows nothing
+//! of it. Opened by Ctrl+comma, and from the window's own menu on Windows or the menu bar
+//! on macOS.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -24,6 +25,7 @@ pub const NOTE: Id = 2;
 pub const ROOM: Id = 3;
 pub const SAVE: Id = 4;
 pub const CANCEL: Id = 5;
+pub const SMOOTH: Id = 6;
 
 /// Switch to one of `args::THUMBNAILS`; why not, if it couldn't be done.
 type Switch = fn(&str) -> Result<(), No>;
@@ -31,29 +33,32 @@ type Switch = fn(&str) -> Result<(), No>;
 pub struct Settings {
     dialog: Rc<RefCell<Dialog>>,
     /// What it was when the box was opened.
+    smooth: bool,
     was: &'static str,
     switch: Switch,
     /// It is being switched: then the tool goes.
     leaving: bool,
 }
 
-/// What is switched on.
-fn on(now: &Result<&'static str, No>) -> &'static str {
+/// What is switched on of the thumbnails.
+fn on(now: Option<&Result<&'static str, No>>) -> &'static str {
     match now {
-        Ok(word) | Err(No::Gone(word)) => word,
-        Err(_) => "off",
+        Some(Ok(word) | Err(No::Gone(word))) => word,
+        _ => "off",
     }
 }
 
-/// The box. `now`: what is switched on, or why nothing can be.
-pub fn dialog(now: &Result<&'static str, No>, host: impl FnOnce(Tree) -> Host) -> Dialog {
+/// The box. `smooth`: enlarged pictures are; `now`: what is switched on of the thumbnails,
+/// or why nothing can be; None: this is not Windows, they are not asked about.
+pub fn dialog(smooth: bool, now: Option<&Result<&'static str, No>>, host: impl FnOnce(Tree) -> Host) -> Dialog {
     let beside = |n: Node| Node { beside: true, ..n };
     let grow = |n: Node| Node { grow: true, ..n };
-    let gone = matches!(now, Err(No::Gone(_)));
-    let (word, can) = (on(now), now.is_ok() || gone);
-    let note = now.as_ref().err().map_or(words::THUMBNAILS_NOTE.into(), no_thumbnails);
-    let tree = Tree {
+    let gone = matches!(now, Some(Err(No::Gone(_))));
+    let (word, can) = (on(now), gone || matches!(now, Some(Ok(_))));
+    let note = now.and_then(|n| n.as_ref().err()).map_or(words::THUMBNAILS_NOTE.into(), no_thumbnails);
+    let mut tree = Tree {
         nodes: vec![
+            Node::new(SMOOTH, Control::Tick { on: smooth }, words::SMOOTH_PICTURES),
             Node { enabled: can && word != "all", ..Node::new(MISSING, Control::Tick { on: word != "off" }, words::THUMBNAILS_MISSING) },
             Node { enabled: can && (!gone || word == "all"), ..Node::new(ALL, Control::Tick { on: word == "all" }, words::THUMBNAILS_ALL) },
             Node { role: Role::Dim, ..grow(Node::new(NOTE, Control::Label, &note)) },
@@ -63,8 +68,10 @@ pub fn dialog(now: &Result<&'static str, No>, host: impl FnOnce(Tree) -> Host) -
         ],
         ..Tree::default()
     };
-    let first = if !can { SAVE } else if word == "all" { ALL } else { MISSING };
-    Dialog::new(words::SETTINGS.into(), host(tree), SAVE, CANCEL, first, if gone { follow_off } else { follow })
+    if now.is_none() {
+        tree.nodes.retain(|n| ![MISSING, ALL, NOTE].contains(&n.id));
+    }
+    Dialog::new(words::SETTINGS.into(), host(tree), SAVE, CANCEL, SMOOTH, if gone { follow_off } else { follow })
 }
 
 /// Without the DLL there is only "off" to go to.
@@ -85,12 +92,15 @@ fn follow(tree: &mut Tree, change: Change) {
     }
 }
 
+fn ticked(tree: &Tree, id: Id) -> bool {
+    tree.node(id).is_some_and(|n| n.control == Control::Tick { on: true })
+}
+
 /// What the ticks say: one of `args::THUMBNAILS`.
 pub fn chosen(tree: &Tree) -> &'static str {
-    let on = |id: Id| tree.node(id).is_some_and(|n| n.control == Control::Tick { on: true });
-    if on(ALL) {
+    if ticked(tree, ALL) {
         "all"
-    } else if on(MISSING) {
+    } else if ticked(tree, MISSING) {
         "missing"
     } else {
         "off"
@@ -98,12 +108,12 @@ pub fn chosen(tree: &Tree) -> &'static str {
 }
 
 impl Settings {
-    pub fn new() -> Settings {
-        Settings::with(cmd_thumbnails::state(), |word| cmd_thumbnails::switch(word, false).map(drop), Host::new)
+    pub fn new(smooth: bool) -> Settings {
+        Settings::with(smooth, cfg!(windows).then(cmd_thumbnails::state), |word| cmd_thumbnails::switch(word, false).map(drop), Host::new)
     }
 
-    pub fn with(now: Result<&'static str, No>, switch: Switch, host: fn(Tree) -> Host) -> Settings {
-        Settings { dialog: Rc::new(RefCell::new(dialog(&now, host))), was: on(&now), switch, leaving: false }
+    pub fn with(smooth: bool, now: Option<Result<&'static str, No>>, switch: Switch, host: fn(Tree) -> Host) -> Settings {
+        Settings { dialog: Rc::new(RefCell::new(dialog(smooth, now.as_ref(), host))), smooth, was: on(now.as_ref()), switch, leaving: false }
     }
 
     #[cfg(test)]
@@ -116,7 +126,10 @@ impl Settings {
         let ended = self.dialog.borrow().ended();
         let (Some(button), false) = (ended, self.leaving) else { return };
         self.leaving = true;
-        let word = chosen(self.dialog.borrow().tree());
+        let (word, smooth) = (chosen(self.dialog.borrow().tree()), ticked(self.dialog.borrow().tree(), SMOOTH));
+        if button == Some(SAVE) && smooth != self.smooth {
+            desk.smooth_pictures(smooth);
+        }
         if button == Some(SAVE) && word != self.was {
             // (A fraction of a second; nothing is held meanwhile.)
             let (switch, word) = (self.switch, word.to_string());
@@ -163,7 +176,7 @@ impl Drop for Settings {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::viewer) mod tests {
     use std::sync::Mutex;
 
     use super::*;
@@ -181,14 +194,19 @@ mod tests {
 
     /// The box over a viewer without a picture, `clicks` in it, then `key`: what was asked for.
     fn after(now: Result<&'static str, No>, clicks: &[Id], key: Key) -> Vec<String> {
-        ASKED.lock().unwrap().clear();
         let v = Viewer::open(None, (900, 641));
+        in_box(&v, true, Some(now), clicks, key)
+    }
+
+    /// The same over `v`.
+    pub fn in_box(v: &Viewer, smooth: bool, now: Option<Result<&'static str, No>>, clicks: &[Id], key: Key) -> Vec<String> {
+        ASKED.lock().unwrap().clear();
         v.until("the steps after the first frame", |a| a.after_first_done);
         let note = |word: &str| {
             ASKED.lock().unwrap().push(word.into());
             Ok(())
         };
-        let tool = Settings::with(now, note, boxes);
+        let tool = Settings::with(smooth, now, note, boxes);
         let dialog = tool.dialog();
         v.app(|a| a.open_tool(Box::new(tool)));
         v.win.post(crate::viewer::os::Msg::Tool);
@@ -226,7 +244,7 @@ mod tests {
         }
         for no in [No::Dll, No::Everybody] {
             let words = no_thumbnails(&no);
-            let d = dialog(&Err(no.clone()), boxes);
+            let d = dialog(true, Some(&Err(no.clone())), boxes);
             assert!(d.tree().node(NOTE).unwrap().words == words && [MISSING, ALL].iter().all(|id| !d.tree().node(*id).unwrap().enabled));
             assert!(after(Err(no), &[MISSING, ALL], Key::Enter).is_empty());
         }
@@ -246,7 +264,7 @@ mod tests {
         ] {
             let now = || Err(No::Gone(was));
             assert_eq!(after(now(), clicks, Key::Enter), asked.into_iter().map(String::from).collect::<Vec<_>>(), "{was} {clicks:?}");
-            let d = dialog(&now(), boxes);
+            let d = dialog(true, Some(&now()), boxes);
             let note = &d.tree().node(NOTE).unwrap().words;
             assert!(chosen(d.tree()) == was && note.contains("run the setup again") && !note.contains("zip"), "{note}");
         }
@@ -255,7 +273,7 @@ mod tests {
     /// It takes no key and no click from the viewer under it.
     #[test]
     fn it_stands_aside() {
-        let (mut s, shown) = (Settings::with(Ok("off"), |_| Ok(()), boxes), Shown::default());
+        let (mut s, shown) = (Settings::with(true, Some(Ok("off")), |_| Ok(()), boxes), Shown::default());
         let desk = &mut Desk::of_test(shown);
         assert!(!s.draws() && !s.busy() && s.panel().is_none() && s.key(Key::Enter, Mods::default(), false, desk) == Took::No);
     }

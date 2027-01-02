@@ -351,7 +351,12 @@ fn any_order() {
         std::fs::write(dir.join(name), tiff(w, h, 8, (name == "3.tif").then_some(&profile[..]), photo)).unwrap();
     }
     let mut count = Count::default();
-    for _ in 0..windows {
+    let counts = windows == 10 && std::env::var_os("DFV_SEED").is_none();
+    let mut n = 0;
+    // (Whether a save is still going when a window is closed is up to the machine: in ten windows it was so in none on
+    // an Intel Mac, 2027-01-02. It has to be seen, so then there are more windows.)
+    while n < windows || counts && count.closed_while_saving == 0 && n < 4 * windows {
+        n += 1;
         let rig = Rig::of(dir, "1.tif", (1200, 900), 96);
         let mut walk = Walk { rig, d, going: None, given_up: false, saved: vec![], count };
         for _ in 0..STEPS {
@@ -362,6 +367,8 @@ fn any_order() {
         }
         (d, count, dir) = walk.close();
         count.opened += 1;
+        let enough = [count.saves > 60, count.same > 40, count.given_up > 2, count.previews > 10];
+        assert!(!counts || n != windows || enough == [true; 4], "{count:?}");
         let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         assert_eq!(names, ["1.tif", "2.tif", "3.tif", "4.tif"]);
@@ -373,7 +380,6 @@ fn any_order() {
         }
     }
     println!("{count:?}");
-    let enough = [count.saves > 60, count.same > 40, count.given_up > 2, count.previews > 10, count.closed_while_saving > 0];
-    assert!(windows != 10 || std::env::var_os("DFV_SEED").is_some() || enough == [true; 5], "{count:?}");
+    assert!(!counts || count.closed_while_saving > 0, "{count:?}");
     std::fs::remove_dir_all(&dir).unwrap();
 }

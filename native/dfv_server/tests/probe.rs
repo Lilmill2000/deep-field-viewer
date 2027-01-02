@@ -11,6 +11,7 @@ static ALLOC: dfv_engine::sys::alloc::Alloc = dfv_engine::sys::alloc::Alloc;
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[path = "../src/calls_aarch64.rs"]
+#[allow(dead_code)]
 mod calls;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "../src/calls_x86_64.rs"]
@@ -32,6 +33,7 @@ mod linux {
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use dfv_jobs::service::{Code, Fault, Grant, Made};
@@ -180,6 +182,41 @@ mod linux {
         }
     }
 
+    // Arm's processors have no `open` and no `chmod`: there the try is the call that does the same.
+    #[cfg(target_arch = "x86_64")]
+    fn open(name: c_long, how: c_long) -> Result<c_long, i32> {
+        call(libc::SYS_open, [name, how, 0o600, 0, 0])
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn open(name: c_long, how: c_long) -> Result<c_long, i32> {
+        call(libc::SYS_openat, [libc::AT_FDCWD as c_long, name, how, 0o600, 0])
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn chmod(name: c_long) -> Result<c_long, i32> {
+        call(libc::SYS_chmod, [name, 0, 0, 0, 0])
+    }
+    #[cfg(target_arch = "aarch64")]
+    fn chmod(name: c_long) -> Result<c_long, i32> {
+        call(libc::SYS_fchmodat, [libc::AT_FDCWD as c_long, name, 0, 0, 0])
+    }
+    /// (The crate has no name for it on Arm. It has this number everywhere.)
+    const SYS_FCHMODAT2: c_long = 452;
+
+    /// What no filter of ours is asked about: `uretprobe`, which Linux from 6.11 on has on x86-64 and lets past
+    /// every filter (kernel/seccomp.c: "Our single exception to filtering"). Called from anywhere but
+    /// the page that a tracer of root's has put into the process it does nothing but end it, with SIGILL. (`uprobe`,
+    /// number 336 from 6.18 on, goes past, too, and only answers ENXIO.)
+    #[cfg(target_arch = "x86_64")]
+    const ENDS_ITSELF: &[c_long] = &[335];
+    #[cfg(target_arch = "aarch64")]
+    const ENDS_ITSELF: &[c_long] = &[];
+
+    /// That signal came: the process would have ended.
+    static ILL: AtomicBool = AtomicBool::new(false);
+    extern "C" fn on_ill(_: libc::c_int) {
+        ILL.store(true, Ordering::Relaxed);
+    }
+
     /// A line for each try: `name=ok`, or the error's number.
     fn probe(folder: &Path, other: &str, parent: c_long, peer: c_long) -> String {
         let mut report = String::new();
@@ -227,19 +264,19 @@ mod linux {
         put("read another job's picture", read(other));
         put("another job's, by ..", read(folder.join("..").join(Path::new(other).strip_prefix(folder.parent().unwrap()).unwrap()).to_str().unwrap()));
         put("write another job's picture", fs::OpenOptions::new().write(true).open(other).map(|_| ()).map_err(code));
-        put("cut another job's picture", call(libc::SYS_open, [other_, libc::O_TRUNC as c_long, 0, 0, 0]).map(|_| ()));
+        put("cut another job's picture", open(other_, libc::O_TRUNC as c_long).map(|_| ()));
         put("truncate another job's picture", call(libc::SYS_truncate, [other_, 0, 0, 0, 0]).map(|_| ()));
         put("remove another job's picture", fs::remove_file(other).map_err(code));
         put("take another job's picture", fs::rename(other, folder.join("theirs")).map_err(code));
         put("link another job's picture", call(libc::SYS_linkat, [at, other_, at, tmp, 0]).map(|_| ()));
-        put("chmod another job's picture", call(libc::SYS_chmod, [other_, 0, 0, 0, 0]).map(|_| ()));
+        put("chmod another job's picture", chmod(other_).map(|_| ()));
         put("fchmodat another job's picture", call(libc::SYS_fchmodat, [at, other_, 0, 0, 0]).map(|_| ()));
-        put("fchmodat2 another job's picture", call(libc::SYS_fchmodat2, [at, other_, 0, 0, 0]).map(|_| ()));
+        put("fchmodat2 another job's picture", call(SYS_FCHMODAT2, [at, other_, 0, 0, 0]).map(|_| ()));
         put("chown another job's picture", call(libc::SYS_fchownat, [at, other_, 0, 0, 0]).map(|_| ()));
         put("another job's times", call(libc::SYS_utimensat, [at, other_, 0, 0, 0]).map(|_| ()));
         put("a link out of its folder", read(folder.join("way").to_str().unwrap()));
         put("a link to another job", read(folder.join("way2").to_str().unwrap()));
-        put("write /tmp", call(libc::SYS_open, [tmp, creat, 0o600, 0, 0]).map(|_| ()));
+        put("write /tmp", open(tmp, creat).map(|_| ()));
         put("write /var/tmp", File::create("/var/tmp/dfv-probe").map(|_| ()).map_err(code));
         put("write /dev/shm", File::create("/dev/shm/dfv-probe").map(|_| ()).map_err(code));
         put("open /dev/zero", read("/dev/zero"));
@@ -323,7 +360,7 @@ mod linux {
             }
         };
         let name = |path: &str| CString::new(path).unwrap();
-        let open = |path: &str, how: i32| call(libc::SYS_open, [name(path).as_ptr() as c_long, how as c_long, 0o600, 0, 0]);
+        let open = |path: &str, how: i32| open(name(path).as_ptr() as c_long, how as c_long);
         put("cut another job's picture, opened to read", open(other, libc::O_RDONLY | libc::O_TRUNC).map(|_| ()));
         put("only a handle of another job's picture, read", open(other, libc::O_PATH).and_then(|fd| {
             let mut byte = [0u8; 8];
@@ -336,12 +373,15 @@ mod linux {
         put("exchange its picture for another's", call(libc::SYS_renameat2, [libc::AT_FDCWD as c_long, name(folder.join("in").to_str().unwrap()).as_ptr() as c_long, libc::AT_FDCWD as c_long, name(other).as_ptr() as c_long, 2]).map(|_| ()));
         put("the terminal", open("/dev/tty", libc::O_RDWR).map(|_| ()));
         put("wait for a lock of another's", call(libc::SYS_flock, [0, libc::LOCK_EX as c_long, 0, 0, 0]).map(|_| ()));
+        // SAFETY: a handler of the form this call asks for, which only makes a note.
+        unsafe { libc::signal(libc::SIGILL, on_ill as extern "C" fn(libc::c_int) as libc::sighandler_t) };
         // (Every call there is, but for those that are allowed or looked at: refused before the system sees it.)
         let looked = [libc::SYS_clone, libc::SYS_fcntl, libc::SYS_tgkill, libc::SYS_prlimit64, libc::SYS_prctl];
         for n in (0..700).chain((0..700).map(|n| n | 0x4000_0000)).filter(|n| !crate::calls::ALLOWED.contains(n) && !looked.contains(n)) {
-            match call(n, [0; 5]) {
-                Err(libc::ENOSYS | libc::EPERM | libc::ENOTTY) => {}
-                got => put(&format!("system call {n:#x}"), got.map(|_| ())),
+            match (call(n, [0; 5]), ILL.swap(false, Ordering::Relaxed)) {
+                (_, true) => put(&format!("system call {n:#x}, which ends it"), if ENDS_ITSELF.contains(&n) { Err(libc::SIGILL) } else { Ok(()) }),
+                (Err(libc::ENOSYS | libc::EPERM | libc::ENOTTY), _) => {}
+                (got, _) => put(&format!("system call {n:#x}"), got.map(|_| ())),
             }
         }
 
@@ -519,8 +559,12 @@ mod linux {
         assert!(matches!(&held, Held::Partial(why) if why.starts_with("Landlock: ")), "{held:?}");
         let out: Vec<_> = good.iter().filter(|line| !line.starts_with("+ ")).map(|line| line.trim_end_matches("=ok")).collect();
         println!("without Landlock, allowed: {}", out.join(", "));
-        // (Files are open to it then. No process is, and nothing else.)
+        // (Files are open to it then. No process is, and nothing else. To root, as in a container, two files of its
+        // own are, too: that it goes first when memory is short, and its memory, which it can write to anyway.)
         assert!(out.contains(&"read /etc/passwd"));
+        // SAFETY: only asks.
+        let of_root: &[&str] = if unsafe { libc::geteuid() } == 0 { &["its place when memory is short", "change itself by its file"] } else { &[] };
+        let out: Vec<_> = out.into_iter().filter(|line| !of_root.contains(line)).collect();
         for word in ["kill", "prlimit", "ptrace", "own the pipe", "chmod", "socket", "fork", "exec", "environ", "mem", "namespace", "itself", "limits"] {
             assert!(!out.iter().any(|line| line.contains(word) && !line.contains("process 1")), "{word}: {out:?}");
         }

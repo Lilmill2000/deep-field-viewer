@@ -3,7 +3,8 @@
     python3 packaging/unix.py names                                   the version, and the packages' names
     python3 packaging/unix.py linux PROGRAM ARCH BUILD RELEASE        BUILD/AppDir, and the .tar.gz in RELEASE
     python3 packaging/unix.py macos PROGRAM BUILD                     BUILD/dmg: the .app and what lies beside it
-    python3 packaging/unix.py rust x64|arm64|macos                    the version of Rust whose licences are shipped
+    python3 packaging/unix.py rust x64|arm64|macos|windows|windows-arm64
+                                                                         the version of Rust whose licences are shipped
 
 ARCH is x64 or arm64. Files, modes and links stand in one table for each, {path: (mode, bytes) or a link's target}, so
 no umask, owner or line end of the system that packs gets into a package. The icons come from icon.ico: Linux' are the PNGs in it
@@ -173,7 +174,7 @@ def main():
     ap = argparse.ArgumentParser(description="What lies where in the Linux and macOS packages.")
     what = ap.add_subparsers(dest="what", required=True)
     what.add_parser("names")
-    what.add_parser("rust").add_argument("arch", choices=("x64", "arm64", "macos"))
+    what.add_parser("rust").add_argument("arch", choices=("x64", "arm64", "macos", "windows", "windows-arm64"))
     p = what.add_parser("linux")
     p.add_argument("program", type=Path)
     p.add_argument("arch", choices=("x64", "arm64"))
@@ -187,7 +188,7 @@ def main():
     if a.what == "names":
         print(f"version={version}", *(f"{k.replace('-', '_')}={v}" for k, v in names(version).items()), sep="\n")
     elif a.what == "rust":
-        print(rust(a.arch if a.arch == "macos" else f"linux-{a.arch}"))
+        print(rust(f"linux-{a.arch}" if a.arch in ("x64", "arm64") else a.arch))
     elif a.what == "linux":
         program = a.program.read_bytes()
         write_folder(appdir_tree(program, a.arch), a.build / "AppDir")

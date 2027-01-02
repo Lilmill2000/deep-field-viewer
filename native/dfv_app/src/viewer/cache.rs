@@ -428,7 +428,7 @@ pub fn make_view(
             let status = store.status();
             let on = OnFrame::new(h, &view, (g.cw, g.ch));
             let workers = dfv_engine::work::draw_workers_in(ch, cw, on.zoom, workers);
-            render::draw_from_level0(frame, status, on.halved, &on.view, &mut px, cw * 4, rect, (0, cw), &todo, &drawn, workers, colour);
+            render::draw_from_level0(frame, status, on.halved, false, &on.view, &mut px, cw * 4, rect, (0, cw), &todo, &drawn, workers, colour);
         }
     }
     drawn.iter().all(|d| d.load(Ordering::Relaxed)).then_some(Premade { canvas, view, px })

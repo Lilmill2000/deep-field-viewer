@@ -69,6 +69,7 @@ fn words_at(a: &App) -> (Vec<Rect>, Vec<[u8; 3]>) {
     for (r, tool) in a.chrome.buttons.iter().zip(&words::TOOLBAR) {
         add(*r, words::shown(tool.text.unwrap_or("")), true, TEXT);
     }
+    add(a.chrome.switch, a.chrome.texts.smooth.map_or("", words::smoothing), true, TEXT);
     let (r, t) = (&a.chrome.status, &a.chrome.texts);
     add(r.warn.unwrap_or_default(), &a.chrome.warn_shown, false, WARNING);
     add(r.msg, &a.chrome.msg_shown, false, TEXT);
@@ -76,7 +77,7 @@ fn words_at(a: &App) -> (Vec<Rect>, Vec<[u8; 3]>) {
     add(r.zoom, &t.zoom, false, TEXT);
     if a.bar.visible {
         for (i, r) in a.bar.items.iter().enumerate() {
-            add(Rect { y: r.y + a.bar.y, ..*r }, fullscreen::entry_shown(i).unwrap_or(""), true, TEXT);
+            add(Rect { y: r.y + a.bar.y, ..*r }, a.bar.shown(i).unwrap_or(""), true, TEXT);
         }
     }
     out.into_iter().unzip()
@@ -266,10 +267,12 @@ fn every_state(client: (i32, i32), screen: (i32, i32), dpi: u32) {
     let whole = |a: &mut App| a.complete && !a.fallback.iter().any(|f| *f);
     v.until("the levels drawn from", whole);
     shots.take(&v, "pan");
-    // Eight notches into the middle: hard pixels.
+    // Eight notches into the middle: smooth, and with hard pixels.
     wheel(win, x + 9, y - 5, 8 * 120, NONE);
     v.until("the levels drawn from", whole);
     shots.take(&v, "zoom");
+    assert!(key(win, Key::Char('s'), NONE, false));
+    shots.take(&v, "squares");
     left();
 
     assert!(key(win, Key::PageDown, NONE, false));
@@ -313,6 +316,12 @@ fn every_state(client: (i32, i32), screen: (i32, i32), dpi: u32) {
     let (bx, by) = v.app(|a| middle(a.bar.items[fullscreen::EXIT]));
     moved(win, bx, by, false, NONE);
     shots.take(&v, "bar");
+    for c in ['1', '+', '+'] {
+        assert!(key(win, Key::Char(c), NONE, false));
+    }
+    v.until("the levels drawn from", whole);
+    shots.take(&v, "bar_zoom");
+    assert!(key(win, Key::Char('f'), NONE, false));
     assert!(key(win, Key::Escape, NONE, false));
     left();
     v.until("the levels drawn from", whole);

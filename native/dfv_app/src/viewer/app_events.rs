@@ -456,6 +456,8 @@ pub(super) fn key(win: Win, key: Key, mods: Mods, repeat: bool) -> bool {
         Key::Escape => tools(win, &mut |a| repeat || a.tools_escape()),
         Key::Tab => tools(win, &mut |a| a.tools_tab(mods.shift)),
         Key::Left | Key::Right | Key::Up | Key::Down => handled(win, with_app(|a| a.on_arrow(key, mods.shift))),
+        // (A switch: once for each press.)
+        Key::Char('s' | 'S') if !ctrl && repeat => with_app(|a| a.smoothable()) == Some(true),
         Key::Char(ch) if !ctrl => handled(win, with_app(|a| a.on_char(ch))),
         _ => false,
     }

@@ -24,9 +24,10 @@ pub enum Heard {
     /// Files opened from Finder, dropped on the Dock's icon or given to `open -a`;
     /// also those the program was started with that way, before there is a window.
     Files(Vec<PathBuf>),
-    /// The menu's "Open…" and "Save as…".
+    /// The menu's "Open…", "Save as…" and "Settings…".
     Open,
     SaveAs,
+    Settings,
     /// "Quit", from the menu, from the Dock, or as the Mac is shut down: whether
     /// the program may end now.
     Quit,
@@ -113,6 +114,10 @@ extern "C" fn save_as(_: Id, _: Id, _item: Id) {
     hear(Heard::SaveAs);
 }
 
+extern "C" fn settings(_: Id, _: Id, _item: Id) {
+    hear(Heard::Settings);
+}
+
 extern "C" fn should_end(_: Id, _: Id, _app: Id) -> usize {
     // NSTerminateNow or NSTerminateCancel.
     hear(Heard::Quit) as usize
@@ -156,6 +161,7 @@ fn ours() -> Option<Id> {
             add(c"application:openURLs:", open_urls as *const (), c"v@:@@");
             add(c"dfvOpen:", open as *const (), c"v@:@");
             add(c"dfvSaveAs:", save_as as *const (), c"v@:@");
+            add(c"dfvSettings:", settings as *const (), c"v@:@");
             add(c"dfvFull:", full as *const (), c"v@:@");
             add(c"dfvAway:", away as *const (), c"v@:@");
             add(c"applicationShouldTerminate:", should_end as *const (), c"Q@:@");
@@ -183,6 +189,8 @@ const MENUS: [(&str, &[Entry]); 4] = [
         "",
         &[
             Entry("About {}", c"orderFrontStandardAboutPanel:", "", 0),
+            LINE,
+            Entry("Settings\u{2026}", c"dfvSettings:", ",", 0),
             LINE,
             Entry("Hide {}", c"hide:", "h", 0),
             Entry("Hide Others", c"hideOtherApplications:", "h", OPTION),

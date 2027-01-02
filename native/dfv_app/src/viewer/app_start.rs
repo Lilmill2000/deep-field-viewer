@@ -92,6 +92,8 @@ pub(super) struct Start {
     pub(super) saved: Option<placement::Saved>,
     /// Windows' fade-in is turned off.
     pub(super) fade_off: bool,
+    /// Enlarged pictures are smooth.
+    smooth: bool,
     /// The file that came later, and when (`name`).
     #[cfg(any(test, target_os = "macos"))]
     named: std::cell::OnceCell<(PathBuf, Request, Instant)>,
@@ -188,6 +190,7 @@ impl Start {
             test_size,
             saved: if test_size.is_some() { None } else { settings.saved },
             fade_off,
+            smooth: !settings.smooth_off,
             #[cfg(any(test, target_os = "macos"))]
             named: Default::default(),
         }
@@ -359,6 +362,8 @@ impl App {
         let path = path.map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()));
         App {
             win: Win::default(),
+            smooth: start.smooth,
+            smooth_here: None,
             clock: start.clock,
             startup: Startup { process_created: start.process_created, main_entered: start.main_entered, ..Default::default() },
             fade_off: start.fade_off,
@@ -503,6 +508,8 @@ impl Start {
             test_size: None,
             saved: None,
             fade_off: true,
+            // (Where a test says where the settings are: `FOLDER`.)
+            smooth: !placement::read().smooth_off,
             named: Default::default(),
         }
     }

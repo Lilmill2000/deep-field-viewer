@@ -96,6 +96,8 @@ pub struct Window {
     /// Beside each other; and if not: the original is shown.
     pub side: bool,
     pub(super) original: bool,
+    /// Enlarged, both are squares, as the viewer's picture was when this was made.
+    pub sharp: bool,
     choice: Choice,
     /// A preview is being made: Esc gives that up, not the window.
     busy: bool,
@@ -164,6 +166,7 @@ impl Window {
         ];
         nodes.iter_mut().for_each(|n| n.beside = true);
         let mut w = Window {
+            sharp: false,
             look: *look,
             side,
             original: false,
@@ -510,7 +513,7 @@ impl Window {
         let (w, h) = (w >> k, h >> k);
         let row = w as usize * 3;
         let rows = |y0: u32, y1: u32| level.get(y0 as usize * row..y1 as usize * row);
-        let (src, view) = (Source::new(w, h, row, &rows), self.view.at_level(k));
+        let (src, view) = (Source::new(w, h, row, &rows).sharp(self.sharp), self.view.at_level(k));
         let todo: Vec<AtomicBool> = (c.y..c.y + c.h).map(|y| AtomicBool::new(y >= r.y && y < r.y + r.h)).collect();
         let drawn: Vec<AtomicBool> = todo.iter().map(|_| AtomicBool::new(false)).collect();
         let cols = ((r.x - c.x) as usize, (r.x + r.w - c.x) as usize);

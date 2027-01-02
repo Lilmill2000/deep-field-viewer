@@ -7,8 +7,9 @@
 //! - The canvas is filled from one zoom level `k` (`level_for`, §4.2; the
 //!   caller picks it and gives the level's rows) by scale `t = zoom * 2**k`:
 //!   an area average (box filter, with whole and partial source pixels)
-//!   below 1, nearest at exactly 1 (whole pixels, no blur), bilinear from 1
-//!   up to 3, nearest (hard pixels) from 3 (deep_field_viewer.py:628).
+//!   below 1, nearest at exactly 1 (whole pixels, no blur), and above it
+//!   smooth (Lanczos' filter), or nearest again (hard pixels) where the user
+//!   has switched that off (`Source::sharp`).
 //! - Device rows whose source rows are not loaded yet are left alone (the
 //!   caller keeps them canvas colour), so the first frame can show the bands
 //!   that are in (§3.3).
@@ -513,19 +514,26 @@ pub struct Source<'a> {
     ahead: u32,
     /// Level 0's row stride (for a halved source).
     base_stride: usize,
+    /// Above 100%, hard pixels instead of a smooth picture (`sharp`).
+    sharp: bool,
 }
 
 impl<'a> Source<'a> {
     /// The rows as `rows` gives them.
     pub fn new(w: u32, h: u32, stride: usize, rows: &'a (dyn Fn(u32, u32) -> Option<&'a [u8]> + Sync)) -> Source<'a> {
-        Source { w, h, stride, rows, halve: 0, ahead: AHEAD, base_stride: stride }
+        Source { w, h, stride, rows, halve: 0, ahead: AHEAD, base_stride: stride, sharp: false }
     }
 
     /// Level `k` of a `w` x `h` level 0 whose rows (`stride` apart) `rows`
     /// gives: `w >> k` x `h >> k`, made on the fly.
     pub fn halved(w: u32, h: u32, stride: usize, rows: &'a (dyn Fn(u32, u32) -> Option<&'a [u8]> + Sync), k: u32) -> Source<'a> {
         let (lw, lh) = (w >> k, h >> k);
-        Source { w: lw, h: lh, stride: lw as usize * 3, rows, halve: k, ahead: AHEAD, base_stride: stride }
+        Source { w: lw, h: lh, stride: lw as usize * 3, rows, halve: k, ahead: AHEAD, base_stride: stride, sharp: false }
+    }
+
+    /// The same, above 100% with its pixels as squares if `sharp`; else it is smooth.
+    pub fn sharp(self, sharp: bool) -> Source<'a> {
+        Source { sharp, ..self }
     }
 }
 
@@ -537,7 +545,7 @@ pub const LEAN_BYTES: usize = 64 << 20;
 /// Draw `todo`'s canvas rows of level `k` made from level 0 as it is drawn
 /// (`Source::halved`; `v` is the view at level `k`), from `frame`, whose
 /// rows `status` says are in: what `draw_canvas_with` does with such a
-/// source.
+/// source, `sharp` as it is there.
 ///
 /// For a frame that is a view of a file, a drawing that reads more than
 /// `LEAN_BYTES` of level 0 lets go of the rows it has gone past as it goes
@@ -554,6 +562,7 @@ pub fn draw_from_level0(
     frame: &dfv_engine::Frame,
     status: &dfv_engine::Status,
     k: u32,
+    sharp: bool,
     v: &View,
     out: &mut [u8],
     out_stride: usize,
@@ -570,7 +579,7 @@ pub fn draw_from_level0(
     let ch = canvas.h.max(0) as usize;
     if !frame.is_view() || ch == 0 {
         let rows = |y0: u32, y1: u32| frame.ready_rows(status, y0, y1);
-        let src = Source::halved(w, h, stride, &rows, k);
+        let src = Source::halved(w, h, stride, &rows, k).sharp(sharp);
         draw_canvas_with(&src, v, out, out_stride, canvas, cols, todo, drawn, workers, colour);
         return;
     }
@@ -590,7 +599,7 @@ pub fn draw_from_level0(
             }
             r
         };
-        let src = Source::halved(w, h, stride, &rows, k);
+        let src = Source::halved(w, h, stride, &rows, k).sharp(sharp);
         draw_canvas_with(&src, v, out, out_stride, canvas, cols, todo, drawn, workers, colour);
         let (a, b) = (lo.load(Ordering::Relaxed), hi.load(Ordering::Relaxed));
         if a < b {
@@ -620,8 +629,7 @@ pub fn draw_from_level0(
         }
         r
     };
-    let mut src = Source::halved(w, h, stride, &rows, k);
-    src.ahead = 0;
+    let src = Source { sharp, ahead: 0, ..Source::halved(w, h, stride, &rows, k) };
     draw_canvas_tasks(&src, v, out, out_stride, canvas, cols, todo, drawn, workers, colour, 1);
     let (a, b) = (lo.load(Ordering::Relaxed), hi.load(Ordering::Relaxed));
     if a < b {
@@ -731,17 +739,18 @@ fn span(i: i64, o: f64, t: f64, n: u32) -> Option<Span> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
     Box,
-    Bilinear,
+    /// Lanczos with three lobes (`weights`).
+    Smooth,
     Nearest,
 }
 
-pub fn filter_for(t: f64) -> Filter {
+pub fn filter_for(t: f64, sharp: bool) -> Filter {
     if t < 1.0 {
         Filter::Box
-    } else if t == 1.0 || t >= 3.0 {
+    } else if sharp || !super::view::enlarged(t) {
         Filter::Nearest
     } else {
-        Filter::Bilinear
+        Filter::Smooth
     }
 }
 
@@ -770,7 +779,8 @@ pub fn draw_canvas(
 /// `draw_canvas`, each drawn row's picture pixels then converted by
 /// `colour` (screen colour, §11) on the same worker: after scaling, in
 /// place, so no pixel moves; the canvas colour around the picture is left
-/// as it is.
+/// as it is. (Above 100% a smooth picture's own pixels are converted before:
+/// they are fewer.)
 #[allow(clippy::too_many_arguments)]
 pub fn draw_canvas_with(
     src: &Source<'_>,
@@ -784,10 +794,13 @@ pub fn draw_canvas_with(
     workers: usize,
     colour: Option<&Screen>,
 ) {
-    draw_canvas_tasks(src, v, out, out_stride, canvas, cols, todo, drawn, workers, colour, 8);
+    // (More of a smooth one: where one task ends and another begins, both make the
+    // same source rows wide.)
+    let rows = if filter_for(v.zoom, src.sharp) == Filter::Smooth { 64 } else { 8 };
+    draw_canvas_tasks(src, v, out, out_stride, canvas, cols, todo, drawn, workers, colour, rows);
 }
 
-/// `draw_canvas_with`, with `rows_per_task` canvas rows a task (8 there).
+/// `draw_canvas_with`, with `rows_per_task` canvas rows a task.
 #[allow(clippy::too_many_arguments)]
 fn draw_canvas_tasks(
     src: &Source<'_>,
@@ -810,10 +823,13 @@ fn draw_canvas_tasks(
     // The image coordinate of the canvas's left / top edge.
     let (ox, oy) = v.to_image(0.0, 0.0, cw as f64, ch as f64);
     let n = x1 - x0;
-    let cols = Columns::new(filter_for(t), ox, t, x0, x1, src.w);
+    let filter = filter_for(t, src.sharp);
+    // Hard pixels: a row is often the one above again.
+    let hard = filter == Filter::Nearest && t > 1.0;
+    let cols = Columns::new(filter, ox, t, x0, x1, src.w);
     // The source row below the last one that is read.
     let wanted = (0..ch).rev().filter(|&y| todo[y].load(Ordering::Relaxed));
-    let below = wanted.filter_map(|y| made_of(filter_for(t), y as i64, oy, t, src.h)).map(|m| m.last + 1).next().unwrap_or(0);
+    let below = wanted.filter_map(|y| made_of(filter, y as i64, oy, t, src.h)).map(|m| m.last + 1).next().unwrap_or(0);
     let base = out.as_mut_ptr() as usize;
     let len = out.len();
     let next = AtomicUsize::new(0);
@@ -835,14 +851,14 @@ fn draw_canvas_tasks(
             // SAFETY: each device row is written by one task only (chunks are
             // handed out once), inside the buffer (checked just above).
             let row = unsafe { std::slice::from_raw_parts_mut((base + start) as *mut u8, n * 4) };
-            match draw_row(src, &cols, below, oy, t, y, row, &mut kept) {
+            match draw_row(src, filter, &cols, below, oy, t, y, colour, row, &mut kept) {
                 Row::Missing => continue,
                 Row::Blank => {}
                 Row::Picture => {
-                    if let Some(c) = colour {
+                    if let Some(c) = colour.filter(|_| filter != Filter::Smooth) {
                         c.bgrx(&mut row[cols.a * 4..cols.b * 4]);
                     }
-                    if t >= 3.0 {
+                    if hard {
                         kept.above = Some((nearest(y as i64, oy, t, src.h), start));
                     }
                 }
@@ -878,7 +894,8 @@ fn draw_canvas_tasks(
 /// The part of a `cw` x `ch` canvas whose pixels are made of those in `part`,
 /// which is in level-0 pixels; `v` is the view at level `k`.
 pub fn shows(v: &View, part: Rect, k: u32, (cw, ch): (i32, i32)) -> Rect {
-    let reach = (filter_for(v.zoom) == Filter::Bilinear) as i64;
+    // (With smoothing on.)
+    let reach = if filter_for(v.zoom, false) == Filter::Smooth { 3 } else { 0 };
     // (One device pixel more, for the rounding.)
     let along = |at: i32, len: i32, c: f64, n: i32| {
         let to_device = |p: i64| (p as f64 - c) * v.zoom + n as f64 / 2.0;
@@ -908,7 +925,11 @@ struct Made {
 fn made_of(filter: Filter, i: i64, o: f64, t: f64, n: u32) -> Option<Made> {
     match filter {
         Filter::Nearest => nearest(i, o, t, n).map(|x| Made { x, last: x, w: [1.0, 0.0, 0.0], inv: 1.0 }),
-        Filter::Bilinear => linear(i, o, t, n).map(|(x, last, f)| Made { x, last, w: [1.0 - f, f, 0.0], inv: 1.0 }),
+        // (Its weights are `taps`'.)
+        Filter::Smooth => between(i, o, t, n).map(|(x, _)| {
+            let held = |x: i64| x.clamp(0, n as i64 - 1) as u32;
+            Made { x: held(x - 2), last: held(x + 3), w: [0.0; 3], inv: 1.0 }
+        }),
         Filter::Box => span(i, o, t, n).map(|s| {
             let w = match s.last - s.first {
                 0 => [s.w_first, 0.0, 0.0],
@@ -932,15 +953,14 @@ struct Columns {
     from: u32,
     to: u32,
     at: At,
-    /// What the sum of `Two` and `Three` is multiplied by.
+    /// What the sum of `Three` is multiplied by.
     inv: Vec<f32>,
 }
 
 enum At {
-    /// Bilinear.
-    Two(Vec<Few<2>>),
+    Smooth(Vec<Taps>),
     /// The box filter at more than half the level's size.
-    Three(Vec<Few<3>>),
+    Three(Vec<Few>),
     /// The box filter out of any number.
     Many(Vec<Made>),
     Nearest(Vec<u32>),
@@ -950,9 +970,9 @@ enum At {
 
 /// Pixels side by side from `x` on, and how much of each. (Beyond the
 /// picture's edge the last one again.)
-struct Few<const N: usize> {
+struct Few {
     x: u32,
-    w: [f32; N],
+    w: [f32; 3],
 }
 
 impl Columns {
@@ -974,7 +994,7 @@ impl Columns {
         let at = match filter {
             Filter::Box if t <= MANY => At::Many(all),
             Filter::Box => At::Three(all.iter().map(|m| Few { x: m.x, w: m.w }).collect()),
-            Filter::Bilinear => At::Two(all.iter().map(|m| Few { x: m.x, w: [m.w[0], m.w[1]] }).collect()),
+            Filter::Smooth => At::Smooth((a..b).filter_map(|i| taps((x0 + i) as i64, ox, t, n, from)).collect()),
             Filter::Nearest if all.iter().zip(0..).all(|(m, i)| m.x == i) => At::Each,
             Filter::Nearest => At::Nearest(all.iter().map(|m| m.x).collect()),
         };
@@ -1144,15 +1164,69 @@ pub fn fill_rows(
     copied
 }
 
-fn linear(i: i64, o: f64, t: f64, n: u32) -> Option<(u32, u32, f32)> {
+/// The source pixel whose centre is before device pixel `i`'s (-1: none is), and how
+/// far that is on the way to the next one's.
+fn between(i: i64, o: f64, t: f64, n: u32) -> Option<(i64, f64)> {
     let centre = o + (i as f64 + 0.5) / t;
     if !(centre >= 0.0 && centre < n as f64) {
         return None;
     }
-    let u = (centre - 0.5).max(0.0);
-    let a = (u.floor() as u32).min(n - 1);
-    let b = (a + 1).min(n - 1);
-    Some((a, b, (u - a as f64) as f32))
+    let before = (centre - 0.5).floor();
+    Some((before as i64, centre - 0.5 - before))
+}
+
+/// Source pixels side by side that a smooth picture's device pixel is made of, along
+/// one axis.
+const TAPS: usize = 6;
+
+/// How much of each, of `ONE`. (16 bytes, which the processor takes at once.)
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct Taps {
+    w: [i16; TAPS],
+    /// The first one's place in a row that begins with `PAD` pixels before the source
+    /// pixel `from`.
+    x: u32,
+}
+
+/// Beyond its edge the picture's last pixel goes on, this far.
+const PAD: usize = 3;
+const ONE: i16 = 1 << 14;
+
+fn taps(i: i64, o: f64, t: f64, n: u32, from: u32) -> Option<Taps> {
+    between(i, o, t, n).map(|(x, f)| Taps { x: (x - 2 - from as i64 + PAD as i64) as u32, w: weights(f) })
+}
+
+/// How much of six pixels side by side is in a place `f` (0 to 1) after the third:
+/// Lanczos' filter with three lobes, sinc(x) * sinc(x / 3) of the distance x, divided
+/// by what the six are together. The user's choice of six filters, by looking at a
+/// picture of their own (2027-01-02): it has the clearest edges. Beside a hard one it is
+/// up to 12% of the step too light or too dark.
+fn weights(f: f64) -> [i16; TAPS] {
+    // (On a pixel, all but its own are 0.)
+    if !(1e-7..=1.0 - 1e-7).contains(&f) {
+        return if f < 0.5 { [0, 0, ONE, 0, 0, 0] } else { [0, 0, 0, ONE, 0, 0] };
+    }
+    // That is 3 / pi^2 * sin(pi x) * sin(pi x / 3) / x^2, and the distances are a whole
+    // pixel apart: the first sine is the same for all six but for its sign, and goes
+    // with the division. The second is that of six angles 60 degrees apart, so of the
+    // sine and the cosine of one; from their series, to 1e-10. (The C library's take five
+    // times as long, a fifth of a whole drawing's time, and differ from system to system.)
+    let a = (f - 0.5) * std::f64::consts::FRAC_PI_3;
+    let q = a * a;
+    let sin = a * (1.0 + q * (-1.0 / 6.0 + q * (1.0 / 120.0 + q * (-1.0 / 5040.0 + q / 362_880.0))));
+    let cos = 1.0 + q * (-0.5 + q * (1.0 / 24.0 + q * (-1.0 / 720.0 + q * (1.0 / 40_320.0 - q / 3_628_800.0))));
+    let sin = sin * 1.732_050_807_568_877_2;
+    let sines = [cos - sin, -2.0 * cos, cos + sin];
+    let share: [f64; TAPS] = std::array::from_fn(|k| {
+        let x = f + 2.0 - k as f64;
+        sines[k % 3] / (x * x)
+    });
+    let one = ONE as f64 / share.iter().sum::<f64>();
+    let mut w = share.map(|w| (w * one + 0.5f64.copysign(w)) as i32 as i16);
+    // (Exactly `ONE` in all: one colour stays that colour.)
+    w[if f < 0.5 { 2 } else { 3 }] += ONE - w.iter().sum::<i16>();
+    w
 }
 
 /// Nudge for a device pixel's centre that falls exactly on an image pixel's
@@ -1195,6 +1269,10 @@ struct Kept {
     lines: [(Option<u32>, Vec<F4>); 3],
     /// A source row's pixels, before that; or (`At::Many`) the sums of the columns.
     row: Vec<F4>,
+    /// The same of a smooth picture: source row `y` at `y % TAPS`.
+    wide: [(Option<u32>, Vec<Px>); TAPS],
+    near: Vec<Px>,
+    bytes: Vec<[u8; 4]>,
     /// What the row drawn last shows (hard pixels), and where it is in the buffer.
     above: Option<(Option<u32>, usize)>,
 }
@@ -1214,19 +1292,299 @@ impl Kept {
             across(&self.row, line);
         }
     }
+
+    /// Have source row `y` in `wide`, its pixels (`row`: from the first that is read)
+    /// converted by `colour`.
+    fn smooth_line(&mut self, y: u32, row: &[[u8; 3]], xs: &[Taps], colour: Option<&Screen>) {
+        let (have, line) = &mut self.wide[y as usize % TAPS];
+        if *have == Some(y) {
+            return;
+        }
+        *have = Some(y);
+        let n = row.len();
+        self.bytes.resize(n, [0; 4]);
+        swapped(row, &mut self.bytes);
+        if let Some(c) = colour {
+            c.bgrx(self.bytes.as_flattened_mut());
+        }
+        self.near.resize(n + 2 * PAD, [0; 4]);
+        raise(&self.bytes, &mut self.near[PAD..]);
+        let (first, last) = (self.near[PAD], self.near[PAD + n - 1]);
+        self.near[..PAD].fill(first);
+        self.near[PAD + n..].fill(last);
+        line.resize(xs.len(), [0; 4]);
+        smooth::across(&self.near, xs, line);
+    }
+}
+
+/// A pixel of a smooth picture on its way: blue, green, red and nothing, as whole
+/// numbers with a part behind the point, 128 less than they are (so that they fit,
+/// `part`).
+type Px = [i16; 4];
+
+/// A smooth picture's two steps, across a source row and down six of them. Each
+/// product is `part`, which AVX2, SSSE3 and NEON have an instruction for: all ways
+/// give the same to the last bit.
+///
+/// What is the most: a weight is 1 at most, and six of them without their signs are
+/// 1.55 together (`weights`). So of 128 * 256 at first no more than 25 400 is left
+/// across, and 19 700 down: neither a sum nor a part of one leaves 16 bits.
+mod smooth {
+    use super::{Px, Taps, TAPS};
+
+    #[inline(always)]
+    pub fn part(a: i16, w: i16) -> i16 {
+        (((a as i32 * w as i32 >> 14) + 1) >> 1) as i16
+    }
+
+    /// Source pixels (times 256, `row`) brought to the columns `xs` (times 128).
+    pub fn across(row: &[Px], xs: &[Taps], to: &mut [Px]) {
+        #[cfg(target_arch = "aarch64")]
+        let done = neon::across(row, xs, to);
+        #[cfg(not(target_arch = "aarch64"))]
+        let mut done = 0;
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor has it.
+            done = unsafe { avx2::across(row, xs, to) };
+        } else if is_x86_feature_detected!("ssse3") {
+            // SAFETY: the processor has it.
+            done = unsafe { ssse3::across(row, xs, to) };
+        }
+        plain_across(row, &xs[done..], &mut to[done..]);
+    }
+
+    /// Six such rows, each with its weight, as a device row.
+    pub fn down(lines: [&[Px]; TAPS], w: [i16; TAPS], out: &mut [[u8; 4]]) {
+        #[cfg(target_arch = "aarch64")]
+        let done = neon::down(lines, w, out);
+        #[cfg(not(target_arch = "aarch64"))]
+        let mut done = 0;
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") {
+            // SAFETY: the processor has it.
+            done = unsafe { avx2::down(lines, w, out) };
+        } else if is_x86_feature_detected!("ssse3") {
+            // SAFETY: the processor has it.
+            done = unsafe { ssse3::down(lines, w, out) };
+        }
+        plain_down(lines.map(|l| &l[done..]), w, &mut out[done..]);
+    }
+
+    pub fn plain_across(row: &[Px], xs: &[Taps], to: &mut [Px]) {
+        for (to, c) in to.iter_mut().zip(xs) {
+            let at: &[Px; TAPS] = row[c.x as usize..].first_chunk().unwrap();
+            *to = std::array::from_fn(|i| (0..TAPS).map(|k| part(at[k][i], c.w[k])).sum());
+        }
+    }
+
+    pub fn plain_down(lines: [&[Px]; TAPS], w: [i16; TAPS], out: &mut [[u8; 4]]) {
+        let n = out.len();
+        let lines = lines.map(|l| &l[..n]);
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = std::array::from_fn(|c| {
+                let sum: i16 = (0..TAPS).map(|k| part(lines[k][i][c], w[k])).sum();
+                (((sum + 32) >> 6) + 128).clamp(0, 255) as u8
+            });
+        }
+    }
+
+    /// Where in `Taps` the weights of its pixels are, two pixels after the other, each
+    /// for a pixel's four numbers.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    const EACH: [[u8; 16]; 3] = {
+        let (mut all, mut i) = ([[0; 16]; 3], 0);
+        while i < 48 {
+            all[i / 16][i % 16] = (i / 8 * 2 + i % 2) as u8;
+            i += 1;
+        }
+        all
+    };
+
+    /// Each gives how many pixels it has done.
+    #[cfg(target_arch = "x86_64")]
+    mod avx2 {
+        use std::arch::x86_64::*;
+
+        use super::{Px, Taps, EACH, TAPS};
+
+        #[target_feature(enable = "avx2")]
+        pub fn across(row: &[Px], xs: &[Taps], to: &mut [Px]) -> usize {
+            // SAFETY: 32 and 16 of the 48 bytes.
+            let (four, two) = unsafe { (_mm256_loadu_si256(EACH.as_ptr().cast()), _mm256_broadcastsi128_si256(_mm_loadu_si128(EACH[2].as_ptr().cast()))) };
+            let (twos, two_xs) = (to.as_chunks_mut::<2>().0, xs.as_chunks::<2>().0);
+            for (to, [a, b]) in twos.iter_mut().zip(two_xs) {
+                let of = |c: &Taps| -> &[Px; TAPS] { row[c.x as usize..].first_chunk().unwrap() };
+                let (pa, pb) = (of(a), of(b));
+                // SAFETY: a `Taps` is 16 bytes, six pixels of four numbers are 48.
+                let (wa, wb, a4, b4, a2, b2) = unsafe {
+                    (
+                        _mm_loadu_si128(std::ptr::from_ref(a).cast()),
+                        _mm_loadu_si128(std::ptr::from_ref(b).cast()),
+                        _mm256_loadu_si256(pa.as_ptr().cast()),
+                        _mm256_loadu_si256(pb.as_ptr().cast()),
+                        _mm_loadu_si128(pa[4..].as_ptr().cast()),
+                        _mm_loadu_si128(pb[4..].as_ptr().cast()),
+                    )
+                };
+                // The first four of each, then the last two of both.
+                let a4 = _mm256_mulhrs_epi16(a4, _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(wa), four));
+                let b4 = _mm256_mulhrs_epi16(b4, _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(wb), four));
+                let both = |a, b| _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), b);
+                let last = _mm256_mulhrs_epi16(both(a2, b2), _mm256_shuffle_epi8(both(wa, wb), two));
+                let sum = _mm256_add_epi16(_mm256_unpacklo_epi64(a4, b4), _mm256_unpackhi_epi64(a4, b4));
+                let sum = _mm256_add_epi16(sum, _mm256_permute4x64_epi64::<0b11_01_10_00>(last));
+                let sum = _mm_add_epi16(_mm256_castsi256_si128(sum), _mm256_extracti128_si256::<1>(sum));
+                // SAFETY: two pixels of four numbers.
+                unsafe { _mm_storeu_si128(to.as_mut_ptr().cast(), sum) };
+            }
+            to.len().min(xs.len()) / 2 * 2
+        }
+
+        #[target_feature(enable = "avx2")]
+        pub fn down(lines: [&[Px]; TAPS], w: [i16; TAPS], out: &mut [[u8; 4]]) -> usize {
+            let n = lines.iter().fold(out.len(), |n, l| n.min(l.len())) / 8 * 8;
+            let w = w.map(|w| _mm256_set1_epi16(w));
+            let (half, middle) = (_mm256_set1_epi16(32), _mm256_set1_epi8(-128));
+            for (i, o) in out.as_chunks_mut::<8>().0[..n / 8].iter_mut().enumerate() {
+                let four = |at: usize| {
+                    // SAFETY: four pixels of four numbers; `at + 4` is `n` at most, and
+                    // each line has as many.
+                    let of = |k: usize| _mm256_mulhrs_epi16(unsafe { _mm256_loadu_si256(lines[k].as_ptr().add(at).cast()) }, w[k]);
+                    let (a, b, c) = (_mm256_add_epi16(of(0), of(1)), _mm256_add_epi16(of(2), of(3)), _mm256_add_epi16(of(4), of(5)));
+                    _mm256_srai_epi16::<6>(_mm256_add_epi16(_mm256_add_epi16(a, b), _mm256_add_epi16(c, half)))
+                };
+                let v = _mm256_packs_epi16(four(i * 8), four(i * 8 + 4));
+                let v = _mm256_xor_si256(_mm256_permute4x64_epi64::<0b11_01_10_00>(v), middle);
+                // SAFETY: eight pixels of four bytes.
+                unsafe { _mm256_storeu_si256(o.as_mut_ptr().cast(), v) };
+            }
+            n
+        }
+    }
+
+    /// The small processors without AVX2.
+    #[cfg(target_arch = "x86_64")]
+    mod ssse3 {
+        use std::arch::x86_64::*;
+
+        use super::{Px, Taps, EACH, TAPS};
+
+        #[target_feature(enable = "ssse3")]
+        pub fn across(row: &[Px], xs: &[Taps], to: &mut [Px]) -> usize {
+            // SAFETY: 16 bytes each.
+            let each = EACH.map(|e| unsafe { _mm_loadu_si128(e.as_ptr().cast()) });
+            for (to, c) in to.iter_mut().zip(xs) {
+                let at: &[Px; TAPS] = row[c.x as usize..].first_chunk().unwrap();
+                // SAFETY: a `Taps` is 16 bytes.
+                let w = unsafe { _mm_loadu_si128(std::ptr::from_ref(c).cast()) };
+                // SAFETY: two of the six pixels.
+                let two = |k: usize| _mm_mulhrs_epi16(unsafe { _mm_loadu_si128(at[k * 2..k * 2 + 2].as_ptr().cast()) }, _mm_shuffle_epi8(w, each[k]));
+                let sum = _mm_add_epi16(_mm_add_epi16(two(0), two(1)), two(2));
+                // SAFETY: a pixel of four numbers.
+                unsafe { _mm_storel_epi64(to.as_mut_ptr().cast(), _mm_add_epi16(sum, _mm_srli_si128::<8>(sum))) };
+            }
+            to.len().min(xs.len())
+        }
+
+        #[target_feature(enable = "ssse3")]
+        pub fn down(lines: [&[Px]; TAPS], w: [i16; TAPS], out: &mut [[u8; 4]]) -> usize {
+            let n = lines.iter().fold(out.len(), |n, l| n.min(l.len())) / 4 * 4;
+            let w = w.map(|w| _mm_set1_epi16(w));
+            let (half, middle) = (_mm_set1_epi16(32), _mm_set1_epi8(-128));
+            for (i, o) in out.as_chunks_mut::<4>().0[..n / 4].iter_mut().enumerate() {
+                let two = |at: usize| {
+                    // SAFETY: two pixels of four numbers; `at + 2` is `n` at most, and each
+                    // line has as many.
+                    let of = |k: usize| _mm_mulhrs_epi16(unsafe { _mm_loadu_si128(lines[k].as_ptr().add(at).cast()) }, w[k]);
+                    let (a, b, c) = (_mm_add_epi16(of(0), of(1)), _mm_add_epi16(of(2), of(3)), _mm_add_epi16(of(4), of(5)));
+                    _mm_srai_epi16::<6>(_mm_add_epi16(_mm_add_epi16(a, b), _mm_add_epi16(c, half)))
+                };
+                let v = _mm_xor_si128(_mm_packs_epi16(two(i * 4), two(i * 4 + 2)), middle);
+                // SAFETY: four pixels of four bytes.
+                unsafe { _mm_storeu_si128(o.as_mut_ptr().cast(), v) };
+            }
+            n
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    mod neon {
+        use std::arch::aarch64::*;
+
+        use super::{Px, Taps, EACH, TAPS};
+
+        // (Every 64-bit Arm has NEON.)
+        pub fn across(row: &[Px], xs: &[Taps], to: &mut [Px]) -> usize {
+            // SAFETY: 16 bytes each.
+            let each = EACH.map(|e| unsafe { vld1q_u8(e.as_ptr()) });
+            for (to, c) in to.iter_mut().zip(xs) {
+                let at: &[Px; TAPS] = row[c.x as usize..].first_chunk().unwrap();
+                // SAFETY: a `Taps` is 16 bytes; two of the six pixels at a time, and a pixel
+                // of four numbers.
+                unsafe {
+                    let w = vld1q_u8(std::ptr::from_ref(c).cast());
+                    let two = |k: usize| vqrdmulhq_s16(vld1q_s16(at[k * 2..k * 2 + 2].as_ptr().cast()), vreinterpretq_s16_u8(vqtbl1q_u8(w, each[k])));
+                    let sum = vaddq_s16(vaddq_s16(two(0), two(1)), two(2));
+                    vst1_s16(to.as_mut_ptr(), vadd_s16(vget_low_s16(sum), vget_high_s16(sum)));
+                }
+            }
+            to.len().min(xs.len())
+        }
+
+        pub fn down(lines: [&[Px]; TAPS], w: [i16; TAPS], out: &mut [[u8; 4]]) -> usize {
+            let n = lines.iter().fold(out.len(), |n, l| n.min(l.len())) / 4 * 4;
+            for (i, o) in out.as_chunks_mut::<4>().0[..n / 4].iter_mut().enumerate() {
+                // SAFETY: two pixels of four numbers at a time; `at + 2` is `n` at most, and
+                // each line has as many. And four pixels of four bytes.
+                unsafe {
+                    let two = |at: usize| {
+                        let of = |k: usize| vqrdmulhq_n_s16(vld1q_s16(lines[k].as_ptr().add(at).cast()), w[k]);
+                        let (a, b, c) = (vaddq_s16(of(0), of(1)), vaddq_s16(of(2), of(3)), vaddq_s16(of(4), of(5)));
+                        vqrshrn_n_s16::<6>(vaddq_s16(vaddq_s16(a, b), c))
+                    };
+                    let v = vreinterpretq_u8_s8(vcombine_s8(two(i * 4), two(i * 4 + 2)));
+                    vst1q_u8(o.as_mut_ptr().cast(), veorq_u8(v, vdupq_n_u8(128)));
+                }
+            }
+            n
+        }
+    }
+
+    #[cfg(test)]
+    pub fn ways() -> Vec<(&'static str, Across, Down)> {
+        let mut all: Vec<(&'static str, Across, Down)> = Vec::new();
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: the processor has it.
+            if is_x86_feature_detected!("avx2") {
+                all.push(("AVX2", |r, x, t| unsafe { avx2::across(r, x, t) }, |l, w, o| unsafe { avx2::down(l, w, o) }));
+            }
+            if is_x86_feature_detected!("ssse3") {
+                all.push(("SSSE3", |r, x, t| unsafe { ssse3::across(r, x, t) }, |l, w, o| unsafe { ssse3::down(l, w, o) }));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        all.push(("NEON", neon::across, neon::down));
+        all
+    }
+    #[cfg(test)]
+    type Across = fn(&[Px], &[Taps], &mut [Px]) -> usize;
+    #[cfg(test)]
+    type Down = fn([&[Px]; TAPS], [i16; TAPS], &mut [[u8; 4]]) -> usize;
 }
 
 /// These loops are compiled twice, the second time for AVX2: the compiler makes
 /// the plain ones five times faster with it, the others by a tenth.
 macro_rules! with_avx2 {
-    ($($(#[$about:meta])* $vis:vis fn $name:ident$(<const $n:ident: usize>)?($($arg:ident: $t:ty),*) $body:block)*) => {$(
+    ($($(#[$about:meta])* $vis:vis fn $name:ident($($arg:ident: $t:ty),*) $body:block)*) => {$(
         $(#[$about])*
-        $vis fn $name$(<const $n: usize>)?($($arg: $t),*) {
+        $vis fn $name($($arg: $t),*) {
             #[inline(always)]
-            fn plain$(<const $n: usize>)?($($arg: $t),*) $body
+            fn plain($($arg: $t),*) $body
             #[cfg(target_arch = "x86_64")]
             #[target_feature(enable = "avx2")]
-            fn avx2$(<const $n: usize>)?($($arg: $t),*) {
+            fn avx2($($arg: $t),*) {
                 plain($($arg),*)
             }
             #[cfg(target_arch = "x86_64")]
@@ -1250,14 +1608,24 @@ with_avx2! {
         to.iter_mut().zip(from).for_each(|(t, p)| *t = bgrx(*p));
     }
 
+    /// A smooth picture's source pixels as `Px`, times 256.
+    fn raise(from: &[[u8; 4]], to: &mut [Px]) {
+        to.as_flattened_mut().iter_mut().zip(from.as_flattened()).for_each(|(t, v)| *t = raised(*v));
+    }
+
     /// Each column's share of a row.
-    fn across<const N: usize>(row: &[F4], xs: &[Few<N>], to: &mut [F4]) {
+    fn across(row: &[F4], xs: &[Few], to: &mut [F4]) {
         for (t, c) in to.iter_mut().zip(xs) {
-            let at: &[F4; N] = row[c.x as usize..].first_chunk().unwrap();
+            let at: &[F4; 3] = row[c.x as usize..].first_chunk().unwrap();
             let px = |i: usize| at[i].times(F4::all(c.w[i]));
-            *t = if N == 2 { px(0).plus(px(1)) } else { px(0).plus(px(1).plus(px(2))) };
+            *t = px(0).plus(px(1).plus(px(2)));
         }
     }
+}
+
+#[inline(always)]
+fn raised(v: u8) -> i16 {
+    (v as i16 - 128) << 8
 }
 
 /// RGB as numbers.
@@ -1442,14 +1810,14 @@ fn bgrx(p: [u8; 3]) -> [u8; 4] {
     [p[2], p[1], p[0], 0]
 }
 
-/// One device row. (Its colours are the picture's own.)
+/// One device row. (Its colours are the picture's own, a smooth one's `colour`'s.)
 #[allow(clippy::too_many_arguments)]
-fn draw_row(src: &Source<'_>, cols: &Columns, below: u32, oy: f64, t: f64, y: usize, row: &mut [u8], kept: &mut Kept) -> Row {
-    let Some(of) = made_of(filter_for(t), y as i64, oy, t, src.h).filter(|_| cols.a < cols.b) else {
+fn draw_row(src: &Source<'_>, filter: Filter, cols: &Columns, below: u32, oy: f64, t: f64, y: usize, colour: Option<&Screen>, row: &mut [u8], kept: &mut Kept) -> Row {
+    let Some(of) = made_of(filter, y as i64, oy, t, src.h).filter(|_| cols.a < cols.b) else {
         blank(row);
         return Row::Blank;
     };
-    if t >= 3.0 && kept.above.is_some_and(|a| a.0 == Some(of.x)) {
+    if filter == Filter::Nearest && kept.above.is_some_and(|a| a.0 == Some(of.x)) {
         return Row::AsAbove;
     }
     // (`halved` apart from the rest, which is written while its rows are read.)
@@ -1458,7 +1826,18 @@ fn draw_row(src: &Source<'_>, cols: &Columns, below: u32, oy: f64, t: f64, y: us
         Some((rows, stride)) => {
             blank(&mut row[..cols.a * 4]);
             blank(&mut row[cols.b * 4..]);
-            draw_pixels(cols, of, src.h, (rows, stride), &mut row[cols.a * 4..cols.b * 4], kept);
+            let out = &mut row[cols.a * 4..cols.b * 4];
+            match (&cols.at, between(y as i64, oy, t, src.h)) {
+                (At::Smooth(xs), Some((before, f))) => {
+                    let n = (cols.to - cols.from) as usize;
+                    let ys = [-2, -1, 0, 1, 2, 3].map(|i| (before + i).clamp(0, src.h as i64 - 1) as u32);
+                    for y in ys {
+                        kept.smooth_line(y, rows[(y - of.x) as usize * stride..][..n * 3].as_chunks::<3>().0, xs, colour);
+                    }
+                    smooth::down(ys.map(|y| &kept.wide[y as usize % TAPS].1[..]), weights(f), out.as_chunks_mut::<4>().0);
+                }
+                _ => draw_pixels(cols, of, src.h, (rows, stride), out, kept),
+            }
             Row::Picture
         }
         None => Row::Missing,
@@ -1478,14 +1857,10 @@ fn draw_pixels(cols: &Columns, of: Made, h: u32, (rows, stride): (&[u8], usize),
     let n = (cols.to - cols.from) as usize;
     let out = out.as_chunks_mut::<4>().0;
     match &cols.at {
-        At::Two(_) | At::Three(_) => {
+        At::Three(xs) => {
             let ys = [0, 1, 2].map(|i| if of.w[i as usize] > 0.0 { (of.x + i).min(h - 1) } else { of.x });
             for y in ys {
-                kept.line(y, &rows[(y - of.x) as usize * stride..], n, out.len(), &|row, to| match &cols.at {
-                    At::Two(xs) => across(row, xs, to),
-                    At::Three(xs) => across(row, xs, to),
-                    _ => {}
-                });
+                kept.line(y, &rows[(y - of.x) as usize * stride..], n, out.len(), &|row, to| across(row, xs, to));
             }
             mix(ys.map(|y| &kept.lines[y as usize % 3].1[..]), of.w, &cols.inv, of.inv, out);
         }
@@ -1514,6 +1889,8 @@ fn draw_pixels(cols: &Columns, of: Made, h: u32, (rows, stride): (&[u8], usize),
             }
         }
         At::Each => swapped(rows[..n * 3].as_chunks::<3>().0, out),
+        // (`draw_row`.)
+        At::Smooth(_) => {}
     }
 }
 
@@ -1661,10 +2038,15 @@ mod tests {
     }
 
     fn draw(img: &[u8], w: u32, h: u32, v: &View, cw: i32, ch: i32, ready: &(dyn Fn(u32, u32) -> bool + Sync), workers: usize) -> (Vec<u8>, Vec<bool>) {
+        draw_as(false, img, w, h, v, cw, ch, ready, workers)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_as(sharp: bool, img: &[u8], w: u32, h: u32, v: &View, cw: i32, ch: i32, ready: &(dyn Fn(u32, u32) -> bool + Sync), workers: usize) -> (Vec<u8>, Vec<bool>) {
         let rows = move |y0: u32, y1: u32| -> Option<&[u8]> {
             ready(y0, y1).then(|| &img[(y0 * w * 3) as usize..(y1 * w * 3) as usize])
         };
-        let src = Source::new(w, h, w as usize * 3, &rows);
+        let src = Source::new(w, h, w as usize * 3, &rows).sharp(sharp);
         let mut out = vec![7u8; (cw * (ch + 5) * 4) as usize];
         let canvas = Rect { x: 0, y: 2, w: cw, h: ch };
         let todo: Vec<AtomicBool> = (0..ch).map(|_| AtomicBool::new(true)).collect();
@@ -1674,18 +2056,24 @@ mod tests {
     }
 
     /// Device pixel (x, y) as the first scaler made it, a pixel at a time, in
-    /// f32: what `draw_row` does with whole rows is that to the last bit.
-    fn plain(img: &[u8], w: u32, h: u32, v: &View, cw: usize, ch: usize, x: usize, y: usize) -> [u8; 4] {
+    /// f32 (a smooth one in whole numbers): what `draw_row` does with whole rows is that
+    /// to the last bit.
+    #[allow(clippy::too_many_arguments)]
+    fn plain(img: &[u8], w: u32, h: u32, sharp: bool, v: &View, cw: usize, ch: usize, x: usize, y: usize) -> [u8; 4] {
         let t = v.zoom;
         let (ox, oy) = v.to_image(0.0, 0.0, cw as f64, ch as f64);
         let (i, j) = (x as i64, y as i64);
         let at = |x: u32, y: u32, c: usize| img[(y * w + x) as usize * 3 + c];
-        let rgb = match filter_for(t) {
+        let rgb = match filter_for(t, sharp) {
             Filter::Nearest => nearest(i, ox, t, w).zip(nearest(j, oy, t, h)).map(|(x, y)| [0, 1, 2].map(|c| at(x, y, c))),
-            Filter::Bilinear => linear(i, ox, t, w).zip(linear(j, oy, t, h)).map(|((a, b, fx), (y0, y1, fy))| {
+            Filter::Smooth => between(i, ox, t, w).zip(between(j, oy, t, h)).map(|((a, fx), (b, fy))| {
+                let (wx, wy) = (weights(fx), weights(fy));
+                let held = |x: i64, n: u32| x.clamp(0, n as i64 - 1) as u32;
                 [0, 1, 2].map(|c| {
-                    let across = |y: u32| at(a, y, c) as f32 * (1.0 - fx) + at(b, y, c) as f32 * fx;
-                    (across(y0) * (1.0 - fy) + across(y1) * fy + 0.5).min(255.0) as u8
+                    let px = |x: i64, y: i64| raised(at(held(x, w), held(y, h), c));
+                    let across = |y: i64| (0..6).map(|k| smooth::part(px(a - 2 + k, y), wx[k as usize])).sum::<i16>();
+                    let sum: i16 = (0..6).map(|k| smooth::part(across(b - 2 + k), wy[k as usize])).sum();
+                    (((sum + 32) >> 6) + 128).clamp(0, 255) as u8
                 })
             }),
             Filter::Box => span(i, ox, t, w).zip(span(j, oy, t, h)).map(|(sx, sy)| {
@@ -1715,7 +2103,7 @@ mod tests {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             (seed >> 8) % n
         };
-        for (w, h, k) in [(131u32, 97u32, 0u32), (3, 200, 0), (200, 1, 0), (2, 64, 0), (263, 195, 1), (526, 391, 2)] {
+        for (w, h, k) in [(131u32, 97u32, 0u32), (3, 200, 0), (200, 1, 0), (1, 90, 0), (1, 1, 0), (2, 2, 0), (2, 64, 0), (5, 5, 0), (263, 195, 1), (526, 391, 2)] {
             // (`halved` makes the level on the way: from the file's picture.)
             let (file, base_w) = (picture(w, h), w);
             let (mut img, mut w, mut h) = (file.clone(), w, h);
@@ -1723,11 +2111,11 @@ mod tests {
                 (img, w, h) = half(&img, w, h);
             }
             let (cw, ch) = (113usize, 71usize);
-            for t in [0.02, 0.21, 0.49, 0.5, 0.51, 0.77, 0.999, 1.0, 1.01, 1.5, 2.0, 2.99, 3.0, 3.375, 8.0, 64.0] {
+            for (t, sharp) in [0.02, 0.21, 0.49, 0.5, 0.51, 0.77, 0.999, 1.0, 1.01, 1.5, 2.0, 2.99, 3.0, 3.375, 8.0, 64.0].into_iter().flat_map(|t| [(t, false), (t, true)]) {
                 for i in 0..3 {
                     let v = View { zoom: t, cx: w as f64 / 2.0 + i as f64 * 7.37, cy: h as f64 / 2.0 - i as f64 * 3.1, fitted: false };
                     let rows = |y0: u32, y1: u32| file.get((y0 * base_w * 3) as usize..(y1 * base_w * 3) as usize);
-                    let src = Source::halved(base_w, file.len() as u32 / base_w / 3, base_w as usize * 3, &rows, k);
+                    let src = Source::halved(base_w, file.len() as u32 / base_w / 3, base_w as usize * 3, &rows, k).sharp(sharp);
                     let canvas = Rect { x: 2, y: 1, w: cw as i32, h: ch as i32 };
                     let stride = (cw + 3) * 4;
                     let mut all = vec![7u8; stride * (ch + 2)];
@@ -1738,7 +2126,7 @@ mod tests {
                         assert!(done[y].load(Ordering::Relaxed));
                         for x in 0..cw {
                             let at = (y + 1) * stride + (x + 2) * 4;
-                            assert_eq!(all[at..at + 4], plain(&img, w, h, &v, cw, ch, x, y), "{w} x {h} at {t}, pixel ({x}, {y})");
+                            assert_eq!(all[at..at + 4], plain(&img, w, h, sharp, &v, cw, ch, x, y), "{w} x {h} at {t}, sharp {sharp}, pixel ({x}, {y})");
                         }
                     }
                     // A part, over what isn't the picture.
@@ -1875,13 +2263,19 @@ mod tests {
     }
 
     #[test]
-    fn one_to_one_is_a_copy_and_bilinear_and_nearest_by_scale() {
-        assert_eq!(filter_for(0.3), Filter::Box);
-        assert_eq!(filter_for(0.999), Filter::Box);
-        assert_eq!(filter_for(1.0), Filter::Nearest);
-        assert_eq!(filter_for(1.5), Filter::Bilinear);
-        assert_eq!(filter_for(2.999), Filter::Bilinear);
-        assert_eq!(filter_for(3.0), Filter::Nearest);
+    fn one_to_one_is_a_copy_and_above_it_smooth_or_hard() {
+        for (t, smooth, sharp) in [
+            (0.3, Filter::Box, Filter::Box),
+            (0.999, Filter::Box, Filter::Box),
+            (1.0, Filter::Nearest, Filter::Nearest),
+            (1.0 + 1e-12, Filter::Nearest, Filter::Nearest),
+            (1.01, Filter::Smooth, Filter::Nearest),
+            (2.999, Filter::Smooth, Filter::Nearest),
+            (3.0, Filter::Smooth, Filter::Nearest),
+            (64.0, Filter::Smooth, Filter::Nearest),
+        ] {
+            assert_eq!((filter_for(t, false), filter_for(t, true)), (smooth, sharp), "{t}");
+        }
         // A 41 x 23 picture in a 80 x 50 canvas at 100%: the pixels as they are.
         let (w, h) = (41u32, 23u32);
         let img = picture(w, h);
@@ -1901,24 +2295,218 @@ mod tests {
         }
         // Nearest at 4x: hard pixels, each image pixel 4 device px wide.
         let v = View { zoom: 4.0, cx: 20.5, cy: 11.5, fitted: false };
-        let (out, _) = draw(&img, w, h, &v, 80, 50, &|_, _| true, 2);
+        let (out, _) = draw_as(true, &img, w, h, &v, 80, 50, &|_, _| true, 2);
         let px = |out: &[u8], i: usize, j: usize| [out[((j + 2) * 80 + i) * 4 + 2], out[((j + 2) * 80 + i) * 4 + 1], out[((j + 2) * 80 + i) * 4]];
         let at = |x: usize, y: usize| [img[(y * 41 + x) * 3], img[(y * 41 + x) * 3 + 1], img[(y * 41 + x) * 3 + 2]];
         // Device (i, 0) shows image (floor((i + 0.5 - 40) / 4 + 20.5), 5): x 10 for i 0..=1, 11 for 2..=5.
         assert_eq!((px(&out, 0, 0), px(&out, 1, 0)), (at(10, 5), at(10, 5)));
         assert_eq!((px(&out, 2, 0), px(&out, 5, 0), px(&out, 6, 0)), (at(11, 5), at(11, 5), at(12, 5)));
-        // Bilinear at 2x: device column 41 has its centre on image x 20.75, a
-        // quarter of the way from pixel 20's centre to pixel 21's.
-        let v = View { zoom: 2.0, cx: 20.5, cy: 11.5, fitted: false };
-        let (out, _) = draw(&img, w, h, &v, 80, 50, &|_, _| true, 2);
-        let u = (41.5 - 40.0) / 2.0 + 20.5 - 0.5; // 20.75 - 0.5
-        let v_ = (24.5 - 25.0) / 2.0 + 11.5 - 0.5; // device row 24: 10.75, between rows 10 and 11
-        for c in 0..3 {
-            let p = |x: usize, y: usize| img[(y * 41 + x) * 3 + c] as f64;
-            let (fx, fy) = (u - 20.0, v_ - 10.0);
-            let want = (p(20, 10) * (1.0 - fx) + p(21, 10) * fx) * (1.0 - fy) + (p(20, 11) * (1.0 - fx) + p(21, 11) * fx) * fy;
-            let got = px(&out, 41, 24)[c] as f64;
-            assert!((got - want).abs() <= 0.51, "channel {c}: {got} vs {want}");
+    }
+
+    /// The smooth filter as its definition has it, in f64, pixel for pixel; `img` goes
+    /// on beyond its edges with its last pixels.
+    fn lanczos3(img: &[u8], w: u32, h: u32, v: &View, cw: usize, ch: usize, i: usize, j: usize) -> Option<[f64; 3]> {
+        let sinc = |x: f64| if x == 0.0 { 1.0 } else { (x * std::f64::consts::PI).sin() / (x * std::f64::consts::PI) };
+        let k = |x: f64| if x.abs() < 3.0 { sinc(x) * sinc(x / 3.0) } else { 0.0 };
+        let (x, y) = v.to_image(i as f64 + 0.5, j as f64 + 0.5, cw as f64, ch as f64);
+        if !(x >= 0.0 && x < w as f64 && y >= 0.0 && y < h as f64) {
+            return None;
+        }
+        let (mut sum, mut all) = ([0f64; 3], 0.0);
+        for yy in y.floor() as i64 - 4..=y.floor() as i64 + 4 {
+            for xx in x.floor() as i64 - 4..=x.floor() as i64 + 4 {
+                let share = k(x - xx as f64 - 0.5) * k(y - yy as f64 - 0.5);
+                let at = yy.clamp(0, h as i64 - 1) as usize * w as usize + xx.clamp(0, w as i64 - 1) as usize;
+                all += share;
+                for c in 0..3 {
+                    sum[c] += share * img[at * 3 + c] as f64;
+                }
+            }
+        }
+        Some(sum.map(|s| (s / all).clamp(0.0, 255.0)))
+    }
+
+    /// Smooth is the filter's definition to within its rounding, up to the picture's
+    /// edges, where nothing of the canvas comes in; also of pictures smaller than it, and
+    /// of the hardest there are: black and white, which it takes furthest out of range.
+    #[test]
+    fn a_smooth_picture_is_lanczos_filter() {
+        let zooms = [1.001, 1.02, 1.25, 1.5, 2.0, 2.37, 3.0, 3.375, 4.0, 5.0, 8.0, 8.59, 20.0, 64.0];
+        for (w, h) in [(57u32, 41u32), (1, 1), (1, 37), (37, 1), (2, 2), (2, 3), (3, 1), (5, 6), (7, 4)] {
+            let hard = picture(w, h).iter().map(|v| if v & 1 == 0 { 0 } else { 255 }).collect();
+            for (n, img) in [picture(w, h), hard].iter().enumerate() {
+                let (cw, ch) = (130, 90);
+                for (i, zoom) in zooms.into_iter().enumerate() {
+                    // (The middle, and a corner.)
+                    for (cx, cy) in [(w as f64 / 2.0 + 0.3, h as f64 / 2.0), (0.4, h as f64 - 0.2)] {
+                        let v = View { zoom, cx, cy, fitted: false };
+                        let (out, _) = draw(img, w, h, &v, cw, ch, &|_, _| true, 1 + i % 3);
+                        let (mut worst, mut seen) = (0f64, 0);
+                        for y in 0..ch as usize {
+                            for x in 0..cw as usize {
+                                let o = &out[((y + 2) * cw as usize + x) * 4..][..4];
+                                let Some(r) = lanczos3(img, w, h, &v, cw as usize, ch as usize, x, y) else {
+                                    assert_eq!(o, [CANVAS[2], CANVAS[1], CANVAS[0], 0], "({x}, {y}) is outside");
+                                    continue;
+                                };
+                                seen += 1;
+                                worst = (0..3).fold(worst, |m, c| m.max((o[2 - c] as f64 - r[c]).abs()));
+                            }
+                        }
+                        assert!(seen > 0 && worst <= 0.58, "{w} x {h} ({n}) at {zoom}: worst {worst}, {seen} pixels");
+                    }
+                }
+            }
+        }
+    }
+
+    /// What of a picture too big for memory is read again for a view (`region::wanted`)
+    /// is enough: drawn from that alone the view is as from the whole picture, also where
+    /// it begins or ends at the canvas's edge. A pixel less all round and it isn't.
+    #[test]
+    fn a_part_read_for_a_view_is_enough() {
+        let (w, h) = (120u32, 90u32);
+        let img = picture(w, h);
+        let (cw, ch) = (61, 47);
+        let mut less = 0;
+        for (i, zoom) in [1.01, 1.3, 2.0, 2.37, 3.1, 5.0, 8.59, 30.0].into_iter().enumerate() {
+            for n in 0..40 {
+                let v = View { zoom, cx: (i * 17 + n * 29) as f64 * 0.7137 % 120.0, cy: (i * 11 + n * 31) as f64 * 0.5219 % 90.0, fitted: false };
+                let Some((need, _)) = crate::viewer::region::wanted(&v, Rect { x: 0, y: 2, w: cw, h: ch }, w, h, 0) else { continue };
+                let (all, _) = draw(&img, w, h, &v, cw, ch, &|_, _| true, 1);
+                let of = |x0: u32, y0: u32, x1: u32, y1: u32| {
+                    let part: Vec<u8> = (y0..y1).flat_map(|y| img[((y * w + x0) * 3) as usize..((y * w + x1) * 3) as usize].iter().copied()).collect();
+                    let v = View { cx: v.cx - x0 as f64, cy: v.cy - y0 as f64, ..v };
+                    draw(&part, x1 - x0, y1 - y0, &v, cw, ch, &|_, _| true, 1).0
+                };
+                assert!(of(need.x0, need.y0, need.x1, need.y1) == all, "{zoom}, {v:?}: {need:?}");
+                let inner = need.x0 > 0 && need.y0 > 0 && need.x1 < w && need.y1 < h;
+                less += (inner && of(need.x0 + 1, need.y0 + 1, need.x1 - 1, need.y1 - 1) != all) as u32;
+            }
+        }
+        assert!(less > 20, "{less}");
+    }
+
+    /// One colour stays exactly that; beside a hard edge it is at most 12% of the step
+    /// too light or too dark (and never out of range), and that in the next three pixels
+    /// only; a picture that gets lighter from left to right does so everywhere.
+    #[test]
+    fn smooth_makes_no_colours_up() {
+        let (w, h) = (40u32, 30u32);
+        let of = |px: &dyn Fn(u32) -> [u8; 3]| -> Vec<u8> { (0..w * h).flat_map(|i| px(i % w)).collect() };
+        let row = |img: &[u8], zoom: f64| -> Vec<[u8; 3]> {
+            let v = View { zoom, cx: 20.0, cy: 15.0, fitted: false };
+            let (out, _) = draw(img, w, h, &v, 400, 50, &|_, _| true, 1);
+            let rows: Vec<Vec<[u8; 3]>> = out[2 * 1600..52 * 1600].chunks_exact(1600).map(|r| r.chunks_exact(4).map(|p| [p[2], p[1], p[0]]).collect()).collect();
+            let inside: Vec<&Vec<[u8; 3]>> = rows.iter().filter(|r| r[200] != CANVAS).collect();
+            // (But for the rounding of what lies halfway between two colours.)
+            let same = |r: &[[u8; 3]]| r.as_flattened().iter().zip(inside[0].as_flattened()).all(|(a, b)| a.abs_diff(*b) <= 1);
+            assert!(inside.len() > 29 && inside.iter().all(|r| same(r)), "no row is another");
+            inside[0].iter().copied().filter(|p| *p != CANVAS).collect()
+        };
+        for zoom in [1.1, 1.5, 2.9, 3.0, 4.7, 9.0] {
+            for c in [[0, 0, 0], [255, 255, 255], [1, 254, 127], [200, 3, 90]] {
+                assert!(row(&of(&|_| c), zoom).iter().all(|p| *p == c), "{c:?} at {zoom}");
+            }
+            let edge = row(&of(&|x| if x < 20 { [50, 0, 200] } else { [200, 255, 50] }), zoom);
+            let most = (150.0f64 * 0.12 + 1.0) as u8;
+            let (red, blue) = (edge.iter().map(|p| p[0]), edge.iter().map(|p| p[2]));
+            assert!(red.clone().min() >= Some(50 - most) && red.max() <= Some(200 + most), "{edge:?}");
+            assert!(blue.clone().min() >= Some(50 - most) && blue.max() <= Some(200 + most));
+            let far = (3.5 * zoom).ceil() as usize;
+            let middle = edge.iter().position(|p| p[0] > 125).unwrap();
+            assert!(edge[..middle - far].iter().all(|p| *p == [50, 0, 200]) && edge[middle + far..].iter().all(|p| *p == [200, 255, 50]), "{zoom}");
+            let ramp = row(&of(&|x| [x as u8 * 6, 255 - x as u8 * 6, 9]), zoom);
+            assert!(ramp.windows(2).all(|p| p[0][0] <= p[1][0] && p[0][1] >= p[1][1] && p[0][2] == 9), "{zoom}");
+        }
+        for i in 0..=1000 {
+            let w = weights(i as f64 / 1000.0);
+            // The definition's: three of `ONE` may have been moved to the nearest pixel.
+            let sinc = |x: f64| if x == 0.0 { 1.0 } else { (x * std::f64::consts::PI).sin() / (x * std::f64::consts::PI) };
+            let own: [f64; TAPS] = std::array::from_fn(|k| i as f64 / 1000.0 + 2.0 - k as f64).map(|x: f64| sinc(x) * sinc(x / 3.0));
+            let all: f64 = own.iter().sum();
+            for k in 0..TAPS {
+                let most = if k == 2 || k == 3 { 3.5 } else { 0.51 };
+                assert!((w[k] as f64 - own[k] / all * ONE as f64).abs() < most, "{i}: {w:?}");
+            }
+            assert_eq!(w.iter().map(|w| *w as i32).sum::<i32>(), ONE as i32);
+            let back = weights(1.0 - i as f64 / 1000.0);
+            assert!((0..TAPS).all(|k| w[k].abs_diff(back[TAPS - 1 - k]) <= 3), "{w:?} {back:?}");
+            // (As `smooth` says.)
+            assert!(w.iter().all(|w| *w <= ONE) && w.iter().map(|w| w.unsigned_abs() as u32).sum::<u32>() <= ONE as u32 * 155 / 100, "{w:?}");
+        }
+    }
+
+    /// Hard pixels: each device pixel has the exact colour of the file's pixel under it,
+    /// the same at every zoom above 100%.
+    #[test]
+    fn hard_pixels_are_the_files_own() {
+        let (w, h) = (57u32, 41u32);
+        let img = picture(w, h);
+        for zoom in [1.01, 1.3, 1.5, 2.0, 2.9, 3.0, 8.59, 20.0] {
+            let v = View { zoom, cx: 30.1, cy: 20.2, fitted: false };
+            let (out, _) = draw_as(true, &img, w, h, &v, 200, 120, &|_, _| true, 2);
+            for (i, o) in out[2 * 800..122 * 800].chunks_exact(4).enumerate() {
+                let (x, y) = v.to_image((i % 200) as f64 + 0.5, (i / 200) as f64 + 0.5, 200.0, 120.0);
+                let inside = x >= 0.0 && y >= 0.0 && x < w as f64 && y < h as f64;
+                let p = if inside { &img[(y as usize * w as usize + x as usize) * 3..][..3] } else { &CANVAS[..] };
+                assert_eq!([o[2], o[1], o[0]], p, "{zoom}: ({}, {})", i % 200, i / 200);
+            }
+        }
+    }
+
+    /// The processor's own ways to the last bit as the plain one.
+    #[test]
+    fn a_smooth_row_is_the_same_on_every_processor() {
+        let mut seed = 99u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            seed >> 8
+        };
+        let ways = smooth::ways();
+        assert!(ways.len() >= cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) as usize);
+        for n in [1usize, 2, 7, 8, 9, 31, 200] {
+            // (The lightest and the darkest too, side by side.)
+            let row: Vec<Px> = (0..n + 6).map(|_| [0; 4].map(|_| raised(if n % 2 == 0 { next() % 256 } else { next() % 2 * 255 } as u8))).collect();
+            let xs: Vec<Taps> = (0..n).map(|i| Taps { x: i as u32, w: weights((next() % 1000) as f64 / 1000.0) }).collect();
+            let lines: [Vec<Px>; TAPS] = [0; TAPS].map(|_| (0..n).map(|_| [0; 4].map(|_| if n % 2 == 0 { (next() % 50_800) as i32 - 25_400 } else { (next() % 2) as i32 * 50_800 - 25_400 } as i16)).collect());
+            let w = weights((next() % 1000) as f64 / 1000.0);
+            let (mut line, mut out) = (vec![[0; 4]; n], vec![[0; 4]; n]);
+            smooth::plain_across(&row, &xs, &mut line);
+            let lines = lines.each_ref().map(|l| &l[..]);
+            smooth::plain_down(lines, w, &mut out);
+            for (name, across, down) in &ways {
+                let (mut l, mut o) = (vec![[0; 4]; n], vec![[0; 4]; n]);
+                let done = across(&row, &xs, &mut l);
+                assert!(done + 2 > n && l[..done] == line[..done], "{name}, {n}");
+                let done = down(lines, w, &mut o);
+                assert!(done + 8 > n && o[..done] == out[..done], "{name}, {n}");
+            }
+        }
+    }
+
+    /// What a smooth picture is made of, as a tool asks for it, is three pixels further.
+    #[test]
+    fn what_shows_a_part() {
+        let (w, h) = (60u32, 40u32);
+        let mut img = vec![90u8; (w * h * 3) as usize];
+        let part = Rect { x: 20, y: 10, w: 5, h: 7 };
+        for zoom in [1.0, 1.5, 3.0, 7.3] {
+            let v = View { zoom, cx: 24.3, cy: 15.1, fitted: false };
+            let (before, _) = draw(&img, w, h, &v, 300, 200, &|_, _| true, 1);
+            for y in part.y..part.y + part.h {
+                img[((y * 60 + part.x) * 3) as usize..((y * 60 + part.x + part.w) * 3) as usize].fill(250);
+            }
+            let (after, _) = draw(&img, w, h, &v, 300, 200, &|_, _| true, 1);
+            img.fill(90);
+            let r = shows(&v, part, 0, (300, 200));
+            let changed = before.chunks_exact(4).zip(after.chunks_exact(4)).enumerate().filter(|(_, (a, b))| a != b).map(|(i, _)| ((i % 300) as i32, (i / 300) as i32 - 2));
+            let mut n = 0;
+            for (x, y) in changed {
+                n += 1;
+                assert!((r.x..r.x + r.w).contains(&x) && (r.y..r.y + r.h).contains(&y), "{zoom}: ({x}, {y}) is not in {r:?}");
+            }
+            assert!(n > 30 && (r.w as f64) < 12.0 * zoom + 6.0, "{zoom}: {n}, {r:?}");
         }
     }
 
@@ -1932,7 +2520,7 @@ mod tests {
         let canvas = Rect { x: 0, y: 2, w: cw, h: ch };
         let stride = cw as usize * 4;
         let flags = |on: bool| -> Vec<AtomicBool> { (0..ch).map(|_| AtomicBool::new(on)).collect() };
-        for (zoom, sx, sy) in [(0.73, 7, -5), (0.73, -13, 0), (2.0, 0, 9), (4.0, -3, -31), (1.0, 59, 1), (0.5, 0, 0), (0.6, -60, 3)] {
+        for (zoom, sx, sy) in [(0.73, 7, -5), (0.73, -13, 0), (2.0, 0, 9), (4.0, -3, -31), (8.59, 11, 5), (1.0, 59, 1), (0.5, 0, 0), (0.6, -60, 3)] {
             let v1 = View { zoom, cx: 70.3, cy: 51.9, fitted: false };
             let mut out = vec![7u8; stride * (ch as usize + 5)];
             draw_canvas(&src, &v1, &mut out, stride, canvas, (0, cw as usize), &flags(true), &flags(false), 3);
@@ -1968,7 +2556,7 @@ mod tests {
         let img = picture(w, h);
         let (cw, ch) = (180i32, 120i32);
         let rows = |y0: u32, y1: u32| -> Option<&[u8]> { Some(&img[(y0 * w * 3) as usize..(y1 * w * 3) as usize]) };
-        let src = Source::new(w, h, w as usize * 3, &rows);
+        let src = Source::new(w, h, w as usize * 3, &rows).sharp(true);
         let canvas = Rect { x: 0, y: 0, w: cw, h: ch };
         let stride = cw as usize * 4;
         let flags = |on: bool| -> Vec<AtomicBool> { (0..ch).map(|_| AtomicBool::new(on)).collect() };
@@ -2063,6 +2651,40 @@ mod tests {
         // A window too small for the strips.
         let l = Layout::new(100, 40, 96);
         assert_eq!((l.toolbar.h, l.canvas.h, l.status.h), (31, 0, 9));
+    }
+
+    /// MEASURE: a whole redraw above 100%, alone, on two threads and on all:
+    ///     cargo test -p dfv_app --release -- --ignored --nocapture measure_zoomed_in
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure_zoomed_in() {
+        use std::time::Instant;
+        let (w, h) = (4000u32, 3000u32);
+        let img = picture(w, h);
+        let rows = |y0: u32, y1: u32| img.get((y0 * w * 3) as usize..(y1 * w * 3) as usize);
+        let src = Source::new(w, h, w as usize * 3, &rows);
+        for (cw, ch) in [(1920i32, 1080i32), (3840, 2160)] {
+            let mut out = vec![0u8; (cw * ch * 4) as usize];
+            let flags = |on: bool| -> Vec<AtomicBool> { (0..ch).map(|_| AtomicBool::new(on)).collect() };
+            let (todo, drawn) = (flags(true), flags(false));
+            for zoom in [1.0, 1.5, 3.0, 8.59] {
+                let v = View { zoom, cx: 2000.3, cy: 1500.7, fitted: false };
+                // (The third: as many as the window takes for it.)
+                let of_window = dfv_engine::work::draw_workers(ch as usize, cw as usize, zoom);
+                let times = [1, 2, of_window, dfv_engine::worker_count()].map(|workers| {
+                    let mut all: Vec<f64> = (0..25)
+                        .map(|_| {
+                            let t = Instant::now();
+                            draw_canvas(&src, &v, &mut out, cw as usize * 4, Rect { x: 0, y: 0, w: cw, h: ch }, (0, cw as usize), &todo, &drawn, workers);
+                            t.elapsed().as_secs_f64() * 1e3
+                        })
+                        .collect();
+                    all.sort_by(f64::total_cmp);
+                    format!("{workers}: {:.2} (best {:.2})", all[12], all[0])
+                });
+                println!("MEASURE {cw} x {ch} at {zoom}: ms on threads {}", times.join(", "));
+            }
+        }
     }
 
     /// MEASURE (PHASE3_DESIGN §4.2): this box filter against dfv_core's

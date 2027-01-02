@@ -541,7 +541,7 @@ impl Painter {
             let on = self.on;
             let workers = dfv_engine::work::draw_workers(rows, cols, on.zoom);
             let stride = self.buf.stride();
-            render::draw_from_level0(frame, status, on.halved, &on.view, self.buf.pixels(), stride, c, (0, cols), &todo, &self.done, workers, colour);
+            render::draw_from_level0(frame, status, on.halved, false, &on.view, self.buf.pixels(), stride, c, (0, cols), &todo, &self.done, workers, colour);
         }
         // The rows not in yet: the load's coarse look underneath, once each
         // (`App::render` draws it so too).

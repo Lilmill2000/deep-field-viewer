@@ -171,7 +171,7 @@ What a picture can still do if it takes over its worker:
 - Give a wrong answer for itself, and use its time and memory up. A picture that says it needs all the memory is made alone, so the others wait for as long as `--timeout` (or `--convert-timeout`), and get 503 after `--queue-timeout`.
 - Take more than its share for a tenth of a second. Files without a name are not seen in its folder: then the newest worker is ended first.
 - Ask whether a file whose path it knows exists, and how large it is. It can't read it.
-- With `"partial"`, where Landlock is missing: **read whatever the server's user can read**, the token too, and change it where that user may. Don't use that for pictures from strangers, unless a container holds nothing else.
+- With `"partial"`, where Landlock is missing: **read whatever the server's user can read**, the token too, and change it where that user may. Started as root, that is everything on the machine or in the container. Don't use that for pictures from strangers, unless a container holds nothing else.
 
 
 - `/v1/status` says `"sandbox":"full"` when all of that is in place.

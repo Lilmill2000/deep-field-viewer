@@ -293,7 +293,10 @@ fn after_a_killed_one() {
     let left = work.join("job-left");
     std::fs::create_dir_all(&left).unwrap();
     std::fs::write(left.join("in"), "x").unwrap();
-    assert!(std::fs::read_dir(work.join("spool")).is_err());
+    // (Root, as in a container, can list what nobody may.)
+    assert_eq!(std::fs::metadata(work.join("spool")).unwrap().permissions().mode() & 0o444, 0);
+    // SAFETY: only asks.
+    assert!(std::fs::read_dir(work.join("spool")).is_err() || unsafe { libc::geteuid() } == 0);
     let next = Server::on(work.clone(), &[], TOKEN);
     assert_eq!(next.post("/v1/thumbnail?width=5", &picture(20, 20)).status, 200);
     assert!(!left.exists());

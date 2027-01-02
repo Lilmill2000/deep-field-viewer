@@ -141,6 +141,7 @@ pub enum Act {
     FullScreen,
     PageBack,
     PageOn,
+    Smoothing,
 }
 
 /// One item of the toolbar: a button or a separator.
@@ -184,9 +185,25 @@ pub const PAGE_TURNS: [Tool; 2] = [
     button("\u{25b6}", concat!("Next page of this file (", ctrl!(), "+PgDn; the last: ", ctrl!(), "+End)"), &[concat!(ctrl!(), "+PgDn"), "Shift+PgDn"], Act::PageOn),
 ];
 
-/// Item `i` of the toolbar, or after its last one those of `PAGE_TURNS`.
+/// The switch of the toolbar and of the full-screen bar, there while the picture is
+/// enlarged (new): smooth, or hard pixels. What it shows says which (`smoothing`).
+pub const SMOOTHING: Tool = Tool {
+    text: Some("Smoothing"),
+    tip: "Smooth this picture, or show its pixels as squares. The next picture starts as the settings say (S)",
+    keys: &["S"],
+    checkable: true,
+    act: Some(Act::Smoothing),
+};
+/// Its number: after those of `PAGE_TURNS`.
+pub const SMOOTHING_AT: usize = TOOLBAR.len() + PAGE_TURNS.len();
+
+pub fn smoothing(on: bool) -> &'static str {
+    if on { "Smoothing: on" } else { "Smoothing: off" }
+}
+
+/// Item `i` of the toolbar, or after its last one those of `PAGE_TURNS`, then `SMOOTHING`.
 pub fn tool(i: usize) -> Option<&'static Tool> {
-    TOOLBAR.iter().chain(&PAGE_TURNS).nth(i)
+    TOOLBAR.iter().chain(&PAGE_TURNS).chain([&SMOOTHING]).nth(i)
 }
 
 /// The text a tool button shows for an action's text: Qt's `iconText()`

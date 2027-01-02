@@ -57,7 +57,7 @@ pub(super) fn turn() -> bool {
     let opens = given && !disabled && asked::may_open(FIRST);
     let next = ASKED.with_borrow_mut(|a| {
         if disabled {
-            a.retain(|h| !matches!(h, Heard::Open | Heard::SaveAs));
+            a.retain(|h| !matches!(h, Heard::Open | Heard::SaveAs | Heard::Settings));
         }
         let at = a.iter().position(|h| match h {
             Heard::Files(_) => opens,
@@ -75,6 +75,7 @@ pub(super) fn turn() -> bool {
         // The same as by the keys on other systems: there the menu has them first.
         Some(Heard::Open) => press('o'),
         Some(Heard::SaveAs) => press('s'),
+        Some(Heard::Settings) => press(','),
         Some(Heard::Full { window, on, there }) => {
             #[cfg(not(test))]
             super::probe_mac::told(format!("{} {}", if there { "is" } else { "goes" }, if on { "in" } else { "out" }));

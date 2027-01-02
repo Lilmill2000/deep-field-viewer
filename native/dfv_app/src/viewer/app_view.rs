@@ -13,7 +13,7 @@ use super::os::{self, Msg};
 use super::render::{BackBuffer, Layout, Rect, CANVAS, WINDOW};
 use super::tools::slot::News;
 use super::ui::style;
-use super::view::{level_for, Geom, View};
+use super::view::{enlarged, level_for, Geom, View};
 use super::{
     bands, colour, first, placement, previews, region, remote, render, steps, testctl, trace, App, ACTIVATE_TIMER,
     BANDS_MS, BANDS_TIMER, BUSY_TIMER, CAP_TIMER, FADE_TIMER, FIRST_TIMER, REST_TIMER, SLIDE_TIMER, UNCLOAK_TIMER,
@@ -183,6 +183,60 @@ impl App {
         held
     }
 
+    /// Whether the picture can be smoothed or not: it is enlarged, and has pixels (a
+    /// drawing without is drawn for each zoom).
+    pub(super) fn smoothable(&self) -> bool {
+        enlarged(self.view.zoom) && self.picture.as_ref().is_some_and(|p| p.store.header().sizeless.is_none())
+    }
+
+    /// The enlarged picture is smooth: as chosen for it, else as the settings say.
+    pub(super) fn smoothing(&self) -> bool {
+        self.smooth_here.as_ref().map_or(self.smooth, |h| h.1)
+    }
+
+    /// Its pixels are drawn as squares: also those of the smaller copy that is held when it
+    /// is too big for memory and can't be read finer. (Not a preview's.)
+    fn sharp(&self) -> bool {
+        !self.smoothing() && self.smoothable()
+    }
+
+    /// The switch: for this picture alone. True when the window should be updated now.
+    pub(super) fn switch_smoothing(&mut self) -> bool {
+        if !self.smoothable() {
+            return false;
+        }
+        let on = !self.smoothing();
+        self.smooth_here = self.picture.as_ref().map(|p| (p.store.header().path.clone(), on));
+        self.draw_smoothing();
+        true
+    }
+
+    /// Another picture is there: it starts as the settings say. (A page or a frame of
+    /// the same file, or that file read again, is none.)
+    pub(super) fn forget_smoothing(&mut self) {
+        let path = self.picture.as_ref().map(|p| &p.store.header().path);
+        if self.smooth_here.as_ref().is_some_and(|h| Some(&h.0) != path) {
+            self.smooth_here = None;
+        }
+    }
+
+    /// The setting, for the picture on screen too, whatever was chosen for it; kept at once.
+    pub(super) fn set_smooth(&mut self, on: bool) {
+        (self.smooth, self.smooth_here) = (on, None);
+        if self.test_size.is_none() {
+            let line = ("smooth".to_string(), if on { "on" } else { "off" }.to_string());
+            let _ = super::placement::write(None, &[("view", vec![line])]);
+        }
+        self.draw_smoothing();
+    }
+
+    fn draw_smoothing(&mut self) {
+        self.refresh_chrome(false);
+        if self.smoothable() && self.frame_made {
+            self.redraw();
+        }
+    }
+
     /// Resample canvas rows `y` with `todo[y]`, columns `cols`, into the back
     /// buffer: from the level `level_for` gives, and (with `fallback_ok`) from
     /// level 0 where that level's rows are not built yet (§5.2); `drawn[y]`
@@ -220,7 +274,7 @@ impl App {
         // From here on, the level drawn from is one held: `top` and down
         // (the held frame is level `top`, its levels the ones below).
         let k = k.max(top);
-        let screen = self.screen();
+        let (screen, sharp) = (self.screen(), self.sharp());
         let screen = screen.as_deref();
         let (Some(p), Some(buf)) = (&self.picture, self.buf.as_mut()) else { return };
         let header = p.store.header();
@@ -266,7 +320,7 @@ impl App {
             let frame: &Frame = &p.frame;
             let on = OnFrame::new(header, &self.view, (canvas.w.max(0) as f64, canvas.h.max(0) as f64));
             let workers = dfv_engine::work::draw_workers(left, cols_c, on.zoom);
-            render::draw_from_level0(frame, status, on.halved, &on.view, buf.pixels(), stride, canvas, cols, todo_0, drawn, workers, screen);
+            render::draw_from_level0(frame, status, on.halved, sharp, &on.view, buf.pixels(), stride, canvas, cols, todo_0, drawn, workers, screen);
         }
         // Rows whose picture rows are not in yet: the preview underneath
         // (`_paint_image` 613-616), until the load ends. It holds sRGB
@@ -373,14 +427,14 @@ impl App {
     /// if one has any (`Tool::frame`): level `k` halved from them as it is drawn,
     /// by `most` workers at most.
     fn render_frame(&mut self, todo: &[AtomicBool], cols: (usize, usize), drawn: &[AtomicBool], k: u32, most: usize) -> bool {
-        let screen = self.screen();
+        let (screen, sharp) = (self.screen(), self.sharp());
         let (Some(p), Some(buf)) = (&self.picture, self.buf.as_mut()) else { return false };
         let (w, h) = (p.store.header().width, p.store.header().height);
         let Some(rgb) = self.tools.frame(w, h) else { return false };
         let t = Instant::now();
         let n = w as usize * 3;
         let rows = move |y0: u32, y1: u32| rgb.get(y0 as usize * n..y1 as usize * n);
-        let src = render::Source::halved(w, h, n, &rows, k);
+        let src = render::Source::halved(w, h, n, &rows, k).sharp(sharp);
         let v = self.view.at_level(k);
         let stride = buf.stride();
         let rows_c = todo.iter().filter(|t| t.load(Ordering::Relaxed)).count();
@@ -397,7 +451,7 @@ impl App {
     /// is in; the canvas is then drawn again) and false is given: the held
     /// level stands in meanwhile.
     fn render_region(&mut self, todo: &[AtomicBool], cols: (usize, usize), drawn: &[AtomicBool], k: u32) -> bool {
-        let screen = self.screen();
+        let (screen, sharp) = (self.screen(), self.sharp());
         let screen = screen.as_deref();
         let win = self.win;
         let (Some(p), Some(buf)) = (&self.picture, self.buf.as_mut()) else { return false };
@@ -419,7 +473,8 @@ impl App {
             render::Source::new(rw, rh, rstride, &rows)
         } else {
             render::Source::halved(rw, rh, rstride, &rows, k)
-        };
+        }
+        .sharp(sharp);
         let f = (1u64 << k) as f64;
         let v = View { zoom: self.view.zoom * f, cx: (self.view.cx - span.x0 as f64) / f, cy: (self.view.cy - span.y0 as f64) / f, fitted: false };
         let stride = buf.stride();

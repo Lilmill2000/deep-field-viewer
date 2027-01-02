@@ -328,7 +328,10 @@ impl Previewer {
                 let side = *self.side.get_or_insert_with(|| side_by_side(&desk.settings("preview")));
                 match &self.window {
                     Some(window) => {
-                        window.borrow_mut().show(look);
+                        let mut w = window.borrow_mut();
+                        w.sharp = !desk.smooth;
+                        w.show(look);
+                        drop(w);
                         let window = window.clone();
                         desk.outside(Box::new(move |_| {
                             window.borrow().front();
@@ -336,7 +339,9 @@ impl Previewer {
                         }));
                     }
                     None => {
-                        let window = Rc::new(RefCell::new(Window::new(look, side, self.host)));
+                        let mut window = Window::new(look, side, self.host);
+                        window.sharp = !desk.smooth;
+                        let window = Rc::new(RefCell::new(window));
                         // (That may wait while a box of the viewer's is up. When the tool
                         // has gone by then, nobody wants the window.)
                         let wanted = Rc::downgrade(&window);

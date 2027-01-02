@@ -1362,9 +1362,9 @@ pub(super) mod tests {
                     win.update();
                     assert!(shown == win.seen(|s| s.shown.clone()), "frame {n} at {zoom:?} around {cx}, {cy}: the screen");
                     if n % 6 == 1 {
-                        // Frame 1 is 33 x 21: with a pixel around it for the scaler, and one of the screen's.
+                        // Frame 1 is 33 x 21: with three pixels around it for the scaler, and one of the screen's.
                         let area: i32 = parts.iter().map(|r| r.map_or(i32::MAX, |r| r.w * r.h)).sum();
-                        let side = |n: f64| n * z + 2.0 * z.max(1.0) + 4.0 + 2.0;
+                        let side = |n: f64| n * z + if z > 1.0 { 6.0 } else { 2.0 } * z.max(1.0) + 4.0 + 2.0;
                         let most = (side(33.0) * side(21.0)).min((c.w * c.h) as f64);
                         assert!(area as f64 <= most, "{area} px presented, not {most}, at {zoom:?}");
                     }
@@ -1380,6 +1380,36 @@ pub(super) mod tests {
         s.v.app(|a| a.redraw());
         win.update();
         assert!(a.is_some() && a == win.seen(|s| s.shown.clone()));
+        s.end();
+    }
+
+    /// The switch for smoothing holds for all frames: with it off each frame's own colours
+    /// are there as squares, and nothing else.
+    #[test]
+    fn squares_in_every_frame() {
+        let mut s = Show::of("film_squares", (420, 330), &small(Some(0)));
+        let win = s.v.win;
+        s.v.app(|a| a.change_view(|v, _| *v = View { zoom: 6.0, cx: 25.0, cy: 20.0, fitted: false }));
+        s.at(50);
+        let squares = |s: &Show, n: usize| {
+            s.v.app(|a| {
+                let c = a.layout.canvas;
+                let (px, (x0, y0)) = (a.buf.as_ref().unwrap().copy_rect(c), (c.w / 2 - 150, c.h / 2 - 120));
+                (0..240).flat_map(|y| (0..300).map(move |x| (x, y))).all(|(x, y)| {
+                    let at = (((y0 + y) * c.w + x0 + x) * 4) as usize;
+                    let of = ((y / 6 * 50 + x / 6) * 3) as usize;
+                    px[at..at + 3].iter().rev().eq(&s.frames[n].0[of..of + 3])
+                })
+            })
+        };
+        assert!(!squares(&s, 0) && key(win, Key::Char('s'), NONE, false));
+        for n in 0..8 {
+            s.at(due(n) + 1);
+            assert!(squares(&s, n % 5), "frame {n}");
+        }
+        assert!(key(win, Key::Char('s'), NONE, false));
+        s.calm();
+        assert!((0..5).all(|n| !squares(&s, n)));
         s.end();
     }
 

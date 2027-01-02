@@ -19,6 +19,11 @@ pub const MAX_ZOOM: f64 = 64.0;
 pub const WHEEL_STEP: f64 = 1.25;
 pub const ZOOM_STEP: f64 = 1.5;
 
+/// Whether pixels are shown larger than they are (and not at 100% but for rounding).
+pub fn enlarged(zoom: f64) -> bool {
+    zoom > 1.0 + 1e-9
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
     pub zoom: f64,

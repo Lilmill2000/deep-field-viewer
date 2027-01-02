@@ -377,6 +377,43 @@ fn the_strips_have_room() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The switch for smoothing: there while the picture is enlarged, in both bars, with its
+/// state and key; pressed like the others. Large text leaves every button its place.
+#[test]
+fn the_switch_for_smoothing() {
+    let dir = pictures("access-smooth", &[("1.tif", 400, 300, RED), ("2.tif", 400, 300, RED)]);
+    let v = Viewer::open(Some(dir.join("1.tif")), (1600, 700));
+    v.until_shown("1.tif");
+    let there = |v: &Viewer| now(v).list.iter().filter(|p| p.name == "Smoothing").count();
+    assert_eq!(there(&v), 0);
+    press(&v, "Zoom in");
+    for full in [false, true] {
+        if full {
+            key(v.win, Press::F11, Mods::default(), false);
+            quiet(&v);
+            v.app(|a| a.slide_bar(true));
+            v.until("the bar", |a| a.bar.down() && !a.bar.sliding());
+        }
+        let p = now(&v);
+        let all: Vec<_> = p.list.iter().filter(|p| p.inside == Some(if full { FULL_BAR } else { TOOLBAR })).collect();
+        assert_eq!(all.len(), 11, "{:?}", lines(&p));
+        let at = part(&p, "Smoothing");
+        assert_eq!((&at.keys[..], at.on, at.kind == part(&p, "Crop / export").kind), ("S", Some(true), true));
+        let on = |v: &Viewer| part(&now(v), "Smoothing").on;
+        press(&v, "Smoothing");
+        assert_eq!((on(&v), v.app(|a| a.smoothing())), (Some(false), false));
+        for text in [1.5, 2.25] {
+            let _set = Set::to(&v, None, text);
+            assert_eq!(now(&v).list.iter().filter(|p| p.inside == at.inside && p.place.w > 0).count(), 11, "{text}, full {full}");
+        }
+        press(&v, "Smoothing");
+        assert_eq!(on(&v), Some(true));
+    }
+    press(&v, "100%");
+    assert_eq!(there(&v), 0);
+    v.end(dir);
+}
+
 /// The window in a contrast theme with large text, as PNG files to look at:
 /// `DFV_LOOK=folder`.
 #[test]

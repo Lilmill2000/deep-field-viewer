@@ -20,6 +20,7 @@ use super::super::settings;
 use super::super::slot::Told;
 use super::super::words;
 use super::Dialog;
+use crate::cmd_thumbnails::No;
 use crate::viewer::os::{Cursor, Event, Key, Mods, Pointer, Win};
 use crate::viewer::render::{BackBuffer, Rect};
 use crate::viewer::ui::boxfont::BoxFont;
@@ -28,7 +29,7 @@ use crate::viewer::ui::access::tests::{check, covers, lines};
 use crate::viewer::ui::access::{Asked, Typed};
 use crate::viewer::ui::style::{self, themes, unreadable, Style, Wants};
 use crate::viewer::ui::tests::{check_places, compare_in, write_png};
-use crate::viewer::ui::{Id, Tree};
+use crate::viewer::ui::{Control, Id, Tree};
 
 const NONE: Mods = Mods { shift: false, ctrl: false };
 const SHIFT: Mods = Mods { shift: true, ctrl: false };
@@ -141,15 +142,16 @@ const LONG: &str = "The Carina Nebula Complex, mosaic of 48 panels in the light 
 type Made = fn(fn(Tree) -> Host) -> Dialog;
 
 /// The boxes there are, by name.
-const BOXES: [(&str, Made); 8] = [
+const BOXES: [(&str, Made); 9] = [
     ("jxl", |h| options::dialog(format("jxl"), &words::options("carina.jxl", (45_680, 28_406), &[Lost::Bits(16)]), (90, false), h)),
     ("jxl_lossless", |h| options::dialog(format("jxl"), &words::options("carina.jxl", (6000, 4000), &[]), (90, true), h)),
     ("jpeg", |h| options::dialog(format("jpeg"), &words::options("carina.jpg", (6000, 4000), &[]), (95, false), h)),
     ("long", |h| options::dialog(format("jpeg"), &words::options(LONG, (6000, 4000), &[]), (95, false), h)),
     ("close", |h| close::dialog("carina.jxl", &SaveFormat { can_cancel: true, ..*format("jxl") }, h)),
-    ("settings", |h| settings::dialog(&Ok("all"), h)),
-    ("settings_none", |h| settings::dialog(&Err(crate::cmd_thumbnails::No::Dll), h)),
-    ("settings_gone", |h| settings::dialog(&Err(crate::cmd_thumbnails::No::Gone("all")), h)),
+    ("settings", |h| settings::dialog(true, Some(&Ok("all")), h)),
+    ("settings_none", |h| settings::dialog(true, Some(&Err(No::Dll)), h)),
+    ("settings_gone", |h| settings::dialog(true, Some(&Err(No::Gone("all"))), h)),
+    ("settings_elsewhere", |h| settings::dialog(false, None, h)),
 ];
 
 #[test]
@@ -165,6 +167,30 @@ fn they_look_as_they_did() {
                 assert!(n.rect.x > 0 && n.rect.x + n.rect.w < area.w && n.rect.y + n.rect.h < area.h, "{name} {dpi}: {n:?} in {area:?}");
             }
             compare_in("tools/dialog", &buf, area, &format!("{name}_{dpi}{text}"));
+        }
+    }
+}
+
+/// Whatever there is to say of the thumbnails, the smoothing is asked about above it, and
+/// all of it has its room.
+#[test]
+fn every_state_of_the_settings_has_the_smoothing() {
+    let mut states = vec![None, Some(Ok("off")), Some(Ok("missing")), Some(Ok("all"))];
+    states.extend([No::Dll, No::Gone("missing"), No::Gone("all"), No::Everybody, No::Busy].map(|no| Some(Err(no))));
+    #[cfg(windows)]
+    states.extend([5, 1_234_567].map(|error| Some(Err(No::Registry(error)))));
+    for (now, smooth) in states.iter().flat_map(|now| [(now, true), (now, false)]) {
+        for (dpi, host) in [(96, boxes as fn(Tree) -> Host), (192, boxes), (96, large), (192, large)] {
+            let o = open(settings::dialog(smooth, now.as_ref(), host), dpi);
+            let (_, area) = shot(&o);
+            let d = o.dialog.borrow();
+            let what = format!("{now:?} {smooth} {dpi}");
+            assert!(d.tree().height <= area.h, "{what}");
+            check_places(d.tree(), area, d.host.style(), d.host.letters().unwrap(), &what);
+            let tick = d.tree().node(settings::SMOOTH).unwrap();
+            assert!(tick.enabled && tick.control == Control::Tick { on: smooth } && o.focus() == Some(settings::SMOOTH), "{what}");
+            let below = [settings::MISSING, settings::ALL, settings::NOTE].map(|id| d.tree().node(id));
+            assert!(below.iter().all(|n| n.is_some() == now.is_some() && n.is_none_or(|n| n.rect.y >= tick.rect.y + tick.rect.h)), "{what}");
         }
     }
 }

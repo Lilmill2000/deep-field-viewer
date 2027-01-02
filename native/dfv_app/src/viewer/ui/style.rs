@@ -209,8 +209,9 @@ fn readable(t: &Table) -> [[u8; 3]; 11] {
 /// The dpi at which the strips and their words are drawn over a window `w` pixels wide:
 /// as large as the user wants the text, as far as the toolbar has room.
 pub fn strip_dpi(w: i32, dpi: u32) -> u32 {
-    /// At 96 dpi, the longer one of full screen: chrome's table and the test there.
-    const TOOLBAR: f64 = 500.0;
+    /// At 96 dpi, with the switch for smoothing: chrome's table and the tests there. (In
+    /// full screen it is 575 then, which only a screen of 1280 hasn't at the largest text.)
+    const TOOLBAR: f64 = 533.0;
     let text = WANTS.get().1.text;
     let room = w as f64 * 96.0 / dpi.max(1) as f64 / TOOLBAR;
     if text <= 1.0 || room <= 1.0 {

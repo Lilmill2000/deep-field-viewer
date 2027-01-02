@@ -324,6 +324,7 @@ pub enum Want {
     OpenTool(Box<dyn Tool>),
     Outside(Outside),
     RealPicture,
+    Smooth(bool),
     Close,
     CloseWindow,
 }
@@ -343,6 +344,8 @@ pub struct Desk<'a> {
     pub tool_open: bool,
     /// What is drawn goes over the network (`remote`).
     pub remote: bool,
+    /// Enlarged, the picture is smooth, not squares.
+    pub smooth: bool,
     /// The keyboard is the panel's, not the picture's.
     pub in_panel: bool,
     /// What tools have given for window.ini since the start.
@@ -427,6 +430,11 @@ impl Desk<'_> {
         self.wants.push(Want::RealPicture);
     }
 
+    /// The setting: enlarged pictures are smooth from now on, or squares.
+    pub fn smooth_pictures(&mut self, on: bool) {
+        self.wants.push(Want::Smooth(on));
+    }
+
     /// Close this tool.
     pub fn close(&mut self) {
         self.wants.push(Want::Close);
@@ -451,7 +459,7 @@ impl Desk<'_> {
 impl Desk<'_> {
     pub fn of_test(shown: Shown) -> Desk<'static> {
         let (win, now) = (Win::default(), Instant::now());
-        Desk { win, now, shown, picture: None, opening: false, tool_open: false, remote: false, in_panel: false, given: &[], ahead: None, wants: Vec::new() }
+        Desk { win, now, shown, picture: None, opening: false, tool_open: false, remote: false, smooth: true, in_panel: false, given: &[], ahead: None, wants: Vec::new() }
     }
 }
 

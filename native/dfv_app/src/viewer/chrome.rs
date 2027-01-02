@@ -9,6 +9,8 @@
 //!   VERIFY": the probe gives 14 for every button, with Qt's `iconText()`,
 //!   which drops the trailing `…` of `Open…` and `Save as…`); a separator is
 //!   6 wide.
+//!   Behind the last one, 6 and the gaps away, the switch for smoothing while the
+//!   picture is enlarged (new, `switch_rect`).
 //! - Status bar 29 high. Its items at y = 3, 24 high, from x = 2, 6 apart:
 //!   the warning (when there is one; at least 40 wide, at most what leaves
 //!   the message 40), the message (the rest, at least 40), the loading bar
@@ -23,7 +25,7 @@
 use super::render::{BackBuffer, Rect, WINDOW};
 use super::text::{Align, Font};
 use super::ui::strip::{Painter, Strip};
-use super::words::{self, PAGE_TURNS, TOOLBAR};
+use super::words::{self, Act, PAGE_TURNS, SMOOTHING_AT, TOOLBAR};
 #[cfg(windows)]
 pub use tips::on_notify;
 pub use tips::Tips;
@@ -108,6 +110,27 @@ pub fn toolbar_rects(toolbar: Rect, dpi: u32, advance: &dyn Fn(&str) -> i32) -> 
             Rect { x: toolbar.x + dx, y: toolbar.y + y, w: dw, h }
         })
         .collect()
+}
+
+/// The place of the switch for smoothing (`words::SMOOTHING`) behind the last of
+/// `items`, before `end`: none of them moves for it. Where there is no room it is at the
+/// end, over as many as it needs, which are left out then; but not over the zoom buttons,
+/// which are clicked again and again: then it is at the beginning. As wide as the longer
+/// of its words, so that it stays as it is when they change.
+pub fn switch_rect(items: &mut [Rect], end: i32, dpi: u32, advance: &dyn Fn(&str) -> i32) -> Rect {
+    let s = s_of(dpi);
+    let px = |n: f64| (n * s).round() as i32;
+    let wide = advance(words::smoothing(true)).max(advance(words::smoothing(false)));
+    let w = px(logical(wide, s) + BUTTON_PAD).max(wide);
+    let right = |r: &Rect| r.x + r.w;
+    let (Some(first), Some(last)) = (items.first().copied(), items.last().copied()) else { return Rect::default() };
+    let zoom = TOOLBAR.iter().position(|t| t.act == Some(Act::ZoomIn)).and_then(|i| items.get(i)).map_or(0, right);
+    let x = (right(&last) + px(SEPARATOR_W + 2.0 * BUTTON_GAP)).min(end - px(2.0) - w);
+    let at = Rect { x: if x > zoom { x } else { first.x }, w, ..first };
+    for r in items.iter_mut().filter(|r| r.x < right(&at) && at.x < right(r)) {
+        *r = Rect::default();
+    }
+    at
 }
 
 /// The status bar's item rectangles (client px).
@@ -210,6 +233,8 @@ pub struct Texts {
     pub down: Option<usize>,
     /// The checkable button's state (Crop / export).
     pub checked: bool,
+    /// Whether the picture is smoothed; None: it isn't enlarged, there is no switch.
+    pub smooth: Option<bool>,
 }
 
 /// The toolbar and the status bar: their texts, layout and font.
@@ -218,6 +243,8 @@ pub struct Chrome {
     pub font: Option<Font>,
     pub texts: Texts,
     pub buttons: Vec<Rect>,
+    /// The switch for smoothing; empty while there is none.
+    pub switch: Rect,
     pub status: StatusRects,
     /// The warning and the message as drawn (cut with `…` to their rectangles).
     pub warn_shown: String,
@@ -237,7 +264,7 @@ pub struct Chrome {
     pub bar_tips: Vec<Rect>,
 }
 
-type ToolbarKey = (Option<usize>, Option<usize>, bool, Vec<Rect>, Rect);
+type ToolbarKey = ([Option<usize>; 2], bool, Option<bool>, Vec<Rect>, [Rect; 2]);
 type StatusKey = ([String; 5], LoadBar, StatusRects, Rect, [bool; 2], [Option<usize>; 2]);
 
 /// Which strips changed when the chrome was brought up to date.
@@ -253,6 +280,7 @@ impl Chrome {
             font: None,
             texts: Texts { msg: words::VIEW_HINT.into(), ..Default::default() },
             buttons: Vec::new(),
+            switch: Rect::default(),
             status: StatusRects::default(),
             warn_shown: String::new(),
             msg_shown: String::new(),
@@ -283,6 +311,10 @@ impl Chrome {
         let adv = |t: &str| font.width(t);
         self.buttons = toolbar_rects(toolbar, font.dpi, &adv);
         let t = &self.texts;
+        self.switch = match t.smooth {
+            Some(_) => switch_rect(&mut self.buttons, toolbar.x + toolbar.w, font.dpi, &adv),
+            None => Rect::default(),
+        };
         let widths = StatusWidths {
             warn: (!t.warn.is_empty()).then(|| {
                 let pad = if t.chip { (2.0 * CHIP_PAD * s_of(font.dpi)).round() as i32 } else { 0 };
@@ -309,6 +341,7 @@ impl Chrome {
             // no tooltips over the canvas; both drawn anew when shown again.
             let had = !self.buttons.is_empty() || self.status != StatusRects::default();
             self.buttons.clear();
+            self.switch = Rect::default();
             self.status = StatusRects::default();
             self.drawn_toolbar = None;
             self.drawn_status = None;
@@ -321,8 +354,9 @@ impl Chrome {
         }
         self.lay_out(toolbar, status);
         let t = &self.texts;
-        let (of_toolbar, of_pages) = (|i: &usize| *i < TOOLBAR.len(), |i: &usize| *i >= TOOLBAR.len());
-        let tb: ToolbarKey = (t.hot.filter(of_toolbar), t.down.filter(of_toolbar), t.checked, self.buttons.clone(), toolbar);
+        let of_pages = |i: &usize| (TOOLBAR.len()..SMOOTHING_AT).contains(i);
+        let of_toolbar = |i: &usize| !of_pages(i);
+        let tb: ToolbarKey = ([t.hot, t.down].map(|i| i.filter(of_toolbar)), t.checked, t.smooth, self.buttons.clone(), [self.switch, toolbar]);
         let words = [format!("{}{}", t.chip as u8, t.warn), t.msg.clone(), t.pages.clone(), t.pixel.clone(), t.zoom.clone()];
         let st: StatusKey = (words, t.bar, self.status, status, t.turns, [t.hot, t.down].map(|i| i.filter(of_pages)));
         let changed = Changed {
@@ -349,23 +383,21 @@ impl Chrome {
         let Some(font) = &self.font else { return };
         let buf = &mut Strip(buf);
         buf.fill(strip, WINDOW);
-        for (i, r) in self.buttons.iter().enumerate() {
-            let tool = &TOOLBAR[i];
-            if tool.text.is_none() {
-                continue;
-            }
-            let on = self.texts.down == Some(i) || (tool.checkable && self.texts.checked);
-            if on {
-                buf.fill(*r, pressed());
-            } else if self.texts.hot == Some(i) {
-                buf.fill(*r, BUTTON);
+        // (A button there is no room for beside the switch is empty.)
+        let shown = self.buttons.iter().enumerate().filter(|(i, r)| r.w > 0 && TOOLBAR[*i].text.is_some());
+        let t = &self.texts;
+        let switch = t.smooth.map(|on| (SMOOTHING_AT, self.switch, on, words::smoothing(on)));
+        let all = shown.map(|(i, r)| (i, *r, TOOLBAR[i].checkable && t.checked, words::shown(TOOLBAR[i].text.unwrap_or("")))).chain(switch);
+        for (i, r, on, _) in all.clone() {
+            if on || t.down == Some(i) {
+                buf.fill(clip(r, strip), pressed());
+            } else if t.hot == Some(i) {
+                buf.fill(clip(r, strip), BUTTON);
             }
         }
         let Some(mut p) = Painter::new(buf, font) else { return };
-        for (i, r) in self.buttons.iter().enumerate() {
-            if let Some(text) = TOOLBAR[i].text {
-                p.text(clip(*r, strip), words::shown(text), TEXT, Align::Centre);
-            }
+        for (_, r, _, words) in all {
+            p.text(clip(r, strip), words, TEXT, Align::Centre);
         }
     }
 
@@ -429,13 +461,14 @@ impl Chrome {
         p.text(clip(self.status.zoom, strip), &t.zoom, TEXT, Align::Left);
     }
 
-    /// The toolbar item under client (x, y), a button (not a separator); or an
+    /// The toolbar item under client (x, y), a button (not a separator) or the switch; or an
     /// arrow beside the count of pages, if it leads anywhere (`words::tool`).
     pub fn button_at(&self, x: i32, y: i32) -> Option<usize> {
         let inside = |r: &Rect| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
         let turn = || (0..2).find(|&i| self.texts.turns[i] && self.turns().is_some_and(|t| inside(&t[i])));
         let there = self.buttons.iter().position(inside).filter(|&i| TOOLBAR[i].text.is_some());
-        there.or_else(|| turn().map(|i| TOOLBAR.len() + i))
+        let switch = || inside(&self.switch).then_some(SMOOTHING_AT);
+        there.or_else(switch).or_else(|| turn().map(|i| TOOLBAR.len() + i))
     }
 
     /// The arrows beside the count of pages, while it is shown.
@@ -487,7 +520,7 @@ pub fn tip_text(chrome: &Chrome, id: usize) -> String {
 
 /// The tools there are.
 pub fn tip_ids() -> Vec<usize> {
-    let all = TOOLBAR.len() + PAGE_TURNS.len();
+    let all = SMOOTHING_AT + 1;
     (1..=all)
         .filter(|&i| words::tool(i - 1).is_some_and(|t| t.text.is_some()))
         .chain([TIP_WARN, TIP_MSG, TIP_PREV, TIP_NEXT])
@@ -503,6 +536,7 @@ pub fn tip_rect(chrome: &Chrome, id: usize) -> Rect {
         TIP_PREV => chrome.arrow_tips[0],
         TIP_NEXT => chrome.arrow_tips[1],
         i if i >= TIP_BAR => chrome.bar_tips.get(i - TIP_BAR).copied().unwrap_or_default(),
+        i if i == SMOOTHING_AT + 1 => chrome.switch,
         i if i > TOOLBAR.len() => chrome.turns().map_or(Rect::default(), |t| t[i - 1 - TOOLBAR.len()]),
         i => chrome.buttons.get(i - 1).copied().unwrap_or_default(),
     }
@@ -706,6 +740,71 @@ mod tests {
         }
     }
 
+    /// Beside the switch every button is where it was, or, in a window too narrow for
+    /// both, not there; the zoom buttons always are.
+    #[test]
+    fn no_button_moves_for_the_switch() {
+        // (Much as the words are: the switch is the longest but for none.)
+        for (dpi, s) in [(96u32, 1.0f64), (120, 1.25), (144, 1.5), (192, 2.0), (288, 3.0)] {
+            let adv = |t: &str| (if t.starts_with("Smoothing") { t.len() as i32 * 6 } else { qt_advance(t) } as f64 * s).round() as i32;
+            let wide = (14.0 * 6.0 * s).round() as i32;
+            let mut seen = [0; 3];
+            for w in (100..900).map(|w| (w as f64 * s) as i32) {
+                let tb = Rect { x: 0, y: 0, w, h: (31.0 * s) as i32 };
+                let alone = toolbar_rects(tb, dpi, &adv);
+                let mut beside = alone.clone();
+                let at = switch_rect(&mut beside, w, dpi, &adv);
+                assert!(at.w >= wide && (at.y, at.h) == (alone[0].y, alone[0].h));
+                let gone: Vec<usize> = (0..12).filter(|&i| beside[i] != alone[i]).collect();
+                assert!(gone.iter().all(|&i| beside[i].w == 0), "{gone:?}");
+                assert!(beside.iter().all(|r| r.w == 0 || r.x + r.w <= at.x || at.x + at.w <= r.x), "{w} at {dpi}: {at:?} {beside:?}");
+                assert!((5..9).all(|i| beside[i].w > 0), "{w} at {dpi}: {gone:?}");
+                let ends = (at.x + at.w) as f64 / s;
+                match gone.first() {
+                    None => seen[0] += 1,
+                    Some(0) => seen[1] += 1,
+                    Some(_) => seen[2] += 1,
+                }
+                // All of it is in the window; and it takes no more than it needs.
+                assert!(ends <= w as f64 / s - 1.0 || w as f64 <= 110.0 * s, "{w} at {dpi}: {at:?}");
+                let more = (w - alone[11].x - alone[11].w - at.w) as f64 - 2.0 * s;
+                assert!(gone.is_empty() == (more >= 0.0) || more.abs() < 2.0, "{w} at {dpi}: {gone:?}");
+            }
+            assert!(seen.iter().all(|n| *n > 50), "{seen:?}");
+        }
+    }
+
+    /// It is there while the picture is enlarged, says how it is, and is drawn anew when
+    /// that changes; the rest of the toolbar stays as it was to the last pixel.
+    #[test]
+    fn the_switch_says_how_it_is() {
+        let mut c = Chrome::new();
+        assert!(c.ensure_font(96));
+        let mut buf = BackBuffer::new(700, 31).unwrap();
+        let strip = Rect { x: 0, y: 0, w: 700, h: 31 };
+        let mut draw = |smooth: Option<bool>, hot: Option<usize>, down: Option<usize>| {
+            (c.texts.smooth, c.texts.hot, c.texts.down) = (smooth, hot, down);
+            let changed = c.update(&mut buf, strip, Rect::default(), false).toolbar;
+            (changed, c.switch, buf.copy_rect(strip), c.button_at(c.switch.x + 2, c.switch.y + 2))
+        };
+        let none = draw(None, None, None);
+        let (on, off) = (draw(Some(true), None, None), draw(Some(false), None, None));
+        assert!(none.0 && on.0 && off.0 && !draw(Some(false), None, None).0);
+        assert_eq!((none.1, on.1, on.3, on.1.w > 60), (Rect::default(), off.1, Some(SMOOTHING_AT), true));
+        let all = [&none, &on, &off, &draw(Some(false), Some(SMOOTHING_AT), None), &draw(Some(false), None, Some(SMOOTHING_AT))].map(|d| d.2.clone());
+        let px = |of: &[u8], x: i32, y: i32| <[u8; 4]>::try_from(&of[((y * 700 + x) * 4) as usize..][..4]).unwrap();
+        for i in 1..all.len() {
+            for (y, x) in (0..31).flat_map(|y| (0..700).map(move |x| (y, x))) {
+                let inside = (on.1.x..on.1.x + on.1.w).contains(&x) && (on.1.y..on.1.y + on.1.h).contains(&y);
+                assert!(inside || px(&all[0], x, y) == px(&all[i], x, y), "{i}: ({x}, {y})");
+            }
+            assert!(all[..i].iter().all(|a| *a != all[i]), "{i} looks like another");
+        }
+        let face = |c: [u8; 3]| [c[2], c[1], c[0], 0];
+        let corner = |i: usize| px(&all[i], on.1.x + 1, on.1.y + 1);
+        assert_eq!([corner(1), corner(2), corner(3), corner(4)], [face(pressed()), face(WINDOW), face(BUTTON), face(pressed())]);
+    }
+
     #[test]
     fn status_rectangles_equal_the_probe() {
         let strip = Rect { x: 0, y: 671, w: 900, h: 29 };
@@ -791,17 +890,19 @@ mod tests {
         let mut c = Chrome::new();
         let at = |x: usize| Rect { x: x as i32, y: 1, w: 2, h: 3 };
         c.buttons = (0..TOOLBAR.len()).map(at).collect();
+        c.switch = at(40);
         c.status.warn = Some(at(50));
         c.status.msg = at(51);
         // (`arrow_rects`: the previous picture's arrow first.)
         c.arrow_tips = [at(52), at(53)];
-        c.bar_tips = (0..TOOLBAR.len() + 2).map(|i| at(60 + i)).collect();
+        c.bar_tips = (0..TOOLBAR.len() + 3).map(|i| at(60 + i)).collect();
         assert!(c.ensure_font(96));
         c.status.pages = Some(Rect { w: 100, ..at(200) });
         c.texts.warn = "careful".into();
         for id in tip_ids() {
             let (x, text) = (tip_rect(&c, id).x as usize, tip_text(&c, id));
             let want = match x {
+                40 => words::SMOOTHING.tip,
                 50 => "careful",
                 51 => words::VIEW_HINT,
                 52 => words::ARROW_PREV_TIP,

@@ -127,6 +127,8 @@ mod previews;
 #[cfg(test)]
 mod raw_tests;
 mod remote;
+#[cfg(test)]
+mod smooth_tests;
 mod region;
 mod render;
 mod sha1;
@@ -330,6 +332,10 @@ struct Startup {
 
 struct App {
     win: Win,
+    /// Enlarged pictures are smooth unless the user has chosen otherwise: in the
+    /// settings, or for this file alone (`smooth_here`).
+    smooth: bool,
+    smooth_here: Option<(PathBuf, bool)>,
     clock: Clock,
     startup: Startup,
     fade_off: bool,

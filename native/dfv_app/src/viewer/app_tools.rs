@@ -146,9 +146,9 @@ impl App {
     /// The settings. Not before the first frame, and not twice.
     #[inline(never)]
     pub(super) fn settings(&mut self) -> bool {
-        let can = cfg!(windows) && self.after_first_done && !self.tools.busy() && !self.full;
+        let can = self.after_first_done && !self.tools.busy() && !self.full;
         if can {
-            self.open_tool(Box::new(Settings::new()));
+            self.open_tool(Box::new(Settings::new(self.smooth)));
         }
         can
     }
@@ -191,6 +191,7 @@ impl App {
             opening: self.pending_path.is_some(),
             tool_open: self.tools.others(),
             remote: self.remote.on,
+            smooth: self.smoothing(),
             in_panel: self.tools.keys.is_some(),
             given: &self.tools.given,
             ahead: Some(self.cache),
@@ -257,6 +258,7 @@ impl App {
                     self.win.post(Msg::Tool);
                 }
                 Want::RealPicture => {}
+                Want::Smooth(on) => self.set_smooth(on),
                 Want::Close => self.close_tool(id),
                 Want::CloseWindow => self.win.close(),
             }

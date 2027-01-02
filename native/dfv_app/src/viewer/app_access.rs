@@ -118,7 +118,10 @@ impl App {
             let tick = of_bar.unwrap_or(id.saturating_sub(1));
             let part = parts.add(id as u16, Kind::Button, &name, r);
             (part.help, part.keys, part.enabled) = (help, keys.into(), enabled);
-            part.on = words::TOOLBAR.get(tick).filter(|t| t.checkable).map(|_| ch.texts.checked);
+            part.on = match tick {
+                words::SMOOTHING_AT => ch.texts.smooth,
+                _ => words::TOOLBAR.get(tick).filter(|t| t.checkable).map(|_| ch.texts.checked),
+            };
         }
     }
 

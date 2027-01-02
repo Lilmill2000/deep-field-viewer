@@ -72,7 +72,7 @@ fn letter(event: &KeyEvent) -> Option<char> {
         Theirs::Character(s) => s.chars().next(),
         _ => None,
     };
-    let own = own.map(|c| c.to_ascii_lowercase()).filter(|c| c.is_ascii_alphanumeric());
+    let own = own.map(|c| c.to_ascii_lowercase()).filter(|c| c.is_ascii_alphanumeric() || *c == ',');
     own.or_else(|| match event.physical_key {
         PhysicalKey::Code(code) => place(code),
         _ => None,
@@ -87,7 +87,7 @@ fn place(code: KeyCode) -> Option<char> {
     ];
     const DIGITS: [KeyCode; 10] = [Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9];
     let at = |all: &[KeyCode], first: u8| all.iter().position(|c| *c == code).map(|i| (first + i as u8) as char);
-    at(&LETTERS, b'a').or_else(|| at(&DIGITS, b'0'))
+    at(&LETTERS, b'a').or_else(|| at(&DIGITS, b'0')).or((code == Comma).then_some(','))
 }
 
 /// How far two fingers move on a touchpad, in logical pixels, for what one
@@ -274,6 +274,10 @@ mod tests {
             // French: the digit under the sign.
             ("&", "&", KeyCode::Digit1, Some('1')),
             ("+", "+", KeyCode::Equal, None),
+            // The settings: the comma's own key, where there is one; Russian.
+            (",", ",", KeyCode::Comma, Some(',')),
+            (",", ",", KeyCode::KeyM, Some(',')),
+            ("\u{431}", "\u{431}", KeyCode::Comma, Some(',')),
         ];
         for (text, plain, code, is) in cases {
             assert_eq!(all(&typing(text, plain, code), CTRL), is.map(Key::Char).into_iter().collect::<Vec<_>>(), "{text}");

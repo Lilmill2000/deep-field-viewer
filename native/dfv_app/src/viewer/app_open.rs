@@ -451,6 +451,7 @@ impl App {
             lost: None,
         });
         self.drop_picture_tools();
+        self.forget_smoothing();
         let canvas = self.cache_canvas();
         let c = self.layout.canvas;
         match (e.premade, self.geom()) {
@@ -848,6 +849,7 @@ impl App {
             lost: None,
         });
         self.drop_picture_tools();
+        self.forget_smoothing();
         self.opener.set_held(self.held_bytes());
         if raw == opener::Raw::Preview {
             // The last picture's Loaded line is not this one's: a failed real

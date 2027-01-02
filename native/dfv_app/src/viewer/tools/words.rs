@@ -12,6 +12,7 @@ use crate::viewer::words::ctrl;
 // --- The settings (new: 1.1.0 has none) -------------------------------------------
 
 pub const SETTINGS: &str = "Settings";
+pub const SMOOTH_PICTURES: &str = "Smooth pictures when zoomed in";
 pub const THUMBNAILS_MISSING: &str = "Show thumbnails for files that Windows has none for (PSD, EXR, FITS, PDF and others)";
 pub const THUMBNAILS_ALL: &str = "Use Deep Field Viewer for all picture thumbnails, and for PDF, EPS and SVG";
 pub const THUMBNAILS_NOTE: &str = "Windows makes the thumbnails of common pictures itself. Thumbnails you already have stay until the file changes.";

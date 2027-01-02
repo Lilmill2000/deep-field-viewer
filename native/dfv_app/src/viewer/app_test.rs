@@ -123,9 +123,9 @@ impl App {
                 let levels = self.picture.as_ref().and_then(|p| p.levels.as_ref());
                 let k = self.level();
                 let t = self.view.zoom * (1u64 << k) as f64;
-                let filter = match render::filter_for(t) {
+                let filter = match render::filter_for(t, !self.smoothing() && self.smoothable()) {
                     render::Filter::Box => "box",
-                    render::Filter::Bilinear => "bilinear",
+                    render::Filter::Smooth => "lanczos3",
                     render::Filter::Nearest => "nearest",
                 };
                 let pans: Vec<String> = self.pan_log.iter().map(|(a, b)| format!("[{},{}]", num(*a), num(*b))).collect();
@@ -163,6 +163,12 @@ impl App {
                         b.line()
                     })
                     .collect();
+                let mut switch = Obj::new();
+                switch
+                    .put("shown", opt_str(t.smooth.map(words::smoothing)))
+                    .put("on", t.smooth.map_or_else(|| "null".into(), |on| on.to_string()))
+                    .put("default", self.smooth.to_string())
+                    .put("rect", rect(ch.switch));
                 let mut bar = Obj::new();
                 bar.put("visible", t.bar.visible.to_string())
                     .put("busy", t.bar.busy.to_string())
@@ -190,6 +196,7 @@ impl App {
                     .put("load_bar", bar.line())
                     .put("status_rects", rects.line())
                     .put("buttons", format!("[{}]", buttons.join(",")))
+                    .put("smoothing", switch.line())
                     .put("maximised", ch.maximised.to_string())
                     .put("tooltips", ch.tips.is_some().to_string())
                     .put("comctl32", lazy::COMCTL32.loaded().to_string())

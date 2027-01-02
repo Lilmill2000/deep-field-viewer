@@ -20,7 +20,7 @@ use crate::viewer::text::Align;
 use crate::viewer::tools::{close, dialog::Dialog, options};
 use crate::viewer::ui::tests::{check_places, write_png};
 use crate::viewer::ui::{host::Host, layout, paint, style::Style, Control};
-use crate::viewer::{fullscreen, words, App};
+use crate::viewer::{words, App};
 
 const WHITE: [u8; 3] = [255; 3];
 
@@ -232,7 +232,7 @@ fn fits(font: &Font, r: Rect, s: &str, align: Align, what: &str) {
 fn check_bars(a: &App, what: &str) {
     let font = a.chrome.font.as_ref().expect("a font");
     for (i, r) in a.bar.items.iter().enumerate().filter(|_| a.bar.visible) {
-        fits(font, *r, fullscreen::entry_shown(i).unwrap_or(""), Align::Centre, what);
+        fits(font, *r, a.bar.shown(i).unwrap_or(""), Align::Centre, what);
     }
     if a.chrome.hidden {
         return assert!(a.bar.visible);
@@ -240,6 +240,7 @@ fn check_bars(a: &App, what: &str) {
     for (r, tool) in a.chrome.buttons.iter().zip(&words::TOOLBAR) {
         fits(font, *r, words::shown(tool.text.unwrap_or("")), Align::Centre, what);
     }
+    fits(font, a.chrome.switch, a.chrome.texts.smooth.map_or("", words::smoothing), Align::Centre, what);
     let (r, t) = (&a.chrome.status, &a.chrome.texts);
     assert_eq!((&a.chrome.warn_shown, &a.chrome.msg_shown), (&t.warn, &t.msg), "{what}: cut");
     for (r, s) in [(r.warn, &t.warn), (Some(r.msg), &t.msg), (Some(r.pixel), &t.pixel), (Some(r.zoom), &t.zoom), (r.pages, &t.pages)] {

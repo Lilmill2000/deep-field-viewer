@@ -21,6 +21,7 @@
 //! [view]
 //! fade=off
 //! prefetch=on
+//! smooth=on
 //! [export]
 //! format=jpeg
 //! quality/jpeg=92
@@ -54,6 +55,8 @@ pub struct Settings {
     /// `[view] prefetch=off` (section 9, P3-10).
     #[allow(dead_code)]
     pub prefetch_off: bool,
+    /// `[view] smooth=off`: an enlarged picture shows its pixels as squares.
+    pub smooth_off: bool,
 }
 
 /// Parse the file's text. Unknown sections and keys are ignored (and kept
@@ -89,6 +92,7 @@ pub fn parse(text: &str) -> Settings {
             ("window", "dpi") => dpi = value.parse().ok().filter(|d| (48..=960).contains(d)).unwrap_or(96),
             ("view", "fade") => s.fade_on = value.eq_ignore_ascii_case("windows") || value.eq_ignore_ascii_case("on"),
             ("view", "prefetch") => s.prefetch_off = value.eq_ignore_ascii_case("off"),
+            ("view", "smooth") => s.smooth_off = value.eq_ignore_ascii_case("off"),
             _ => {}
         }
     }
@@ -370,6 +374,7 @@ mod tests {
                 saved: Some(Saved { normal: rect(213, 97, 1847, 1042), maximized: true, dpi: 144 }),
                 fade_on: true,
                 prefetch_off: false,
+                smooth_off: false,
             }
         );
     }
@@ -380,6 +385,9 @@ mod tests {
         assert!(!s.fade_on && s.prefetch_off && s.saved.is_none());
         assert!(parse("[view]\nfade=windows\n").fade_on);
         assert!(parse("[view]\nfade = ON\n").fade_on);
+        // Smooth unless it says otherwise.
+        assert!(parse("[view]\nsmooth = Off\n").smooth_off);
+        assert!(!["", "[view]\nsmooth=on\n", "[view]\nsmooth=\n", "smooth=off\n"].iter().any(|t| parse(t).smooth_off));
         // The default (decision 7): no fade.
         assert!(!parse("").fade_on);
         assert!(!parse("[view]\nfade=off\n").fade_on);

@@ -22,7 +22,7 @@ use crate::viewer::ui::host::Host;
 use crate::viewer::ui::paint::SystemFont;
 use crate::viewer::ui::style::Style;
 use crate::viewer::ui::{self, layout, paint, Control};
-use crate::viewer::{fullscreen, words, App};
+use crate::viewer::{words, App};
 
 const NONE: Mods = Mods { shift: false, ctrl: false };
 const SCALES: [u32; 3] = [96, 144, 192];
@@ -103,7 +103,7 @@ fn fits(font: &Font, r: Rect, s: &str, align: Align, what: &str) {
 fn check_bars(a: &App, what: &str) {
     let font = a.chrome.font.as_ref().expect("a font");
     for (i, r) in a.bar.items.iter().enumerate().filter(|_| a.bar.visible) {
-        fits(font, *r, fullscreen::entry_shown(i).unwrap_or(""), Align::Centre, what);
+        fits(font, *r, a.bar.shown(i).unwrap_or(""), Align::Centre, what);
     }
     if a.chrome.hidden {
         return assert!(a.bar.visible);
@@ -113,6 +113,7 @@ fn check_bars(a: &App, what: &str) {
         fits(font, *r, s, Align::Centre, what);
         assert!(s.is_empty() || r.w >= font.width(s) + 8, "{what}: no room around {s:?}");
     }
+    fits(font, a.chrome.switch, a.chrome.texts.smooth.map_or("", words::smoothing), Align::Centre, what);
     let (r, t) = (&a.chrome.status, &a.chrome.texts);
     fits(font, r.warn.unwrap_or_default(), &a.chrome.warn_shown, Align::Left, what);
     fits(font, r.msg, &a.chrome.msg_shown, Align::Left, what);

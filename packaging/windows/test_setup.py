@@ -50,13 +50,16 @@ SHARED = {(WATCHED[3], None)}
 
 
 class Registry:
-    """The user's part of the registry, read only."""
+    """The user's part of the registry, read only, or everybody's."""
+
+    def __init__(self, root=None):
+        self.root = root
 
     def values(self, key):
         """{name: value} of a key, '' for its default value; None if there is no such key."""
         import winreg
         try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+            with winreg.OpenKey(self.root or winreg.HKEY_CURRENT_USER, key) as k:
                 return {n: v for n, v, _ in (winreg.EnumValue(k, i) for i in range(winreg.QueryInfoKey(k)[1]))}
         except FileNotFoundError:
             return None
@@ -64,7 +67,7 @@ class Registry:
     def keys(self, key):
         import winreg
         try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+            with winreg.OpenKey(self.root or winreg.HKEY_CURRENT_USER, key) as k:
                 return [winreg.EnumKey(k, i) for i in range(winreg.QueryInfoKey(k)[0])]
         except FileNotFoundError:
             return []
@@ -254,53 +257,100 @@ def of_this_pc(folder):
     print(f"both programs are the ones for {kind}, as this PC is, and so are the licences")
 
 
-def thumbnail(picture):
-    """What the Explorer's own way to a thumbnail says of a picture: 0, or an error. Its maker runs in a process of Windows'."""
-    import ctypes
-    from ctypes import wintypes as W
-
-    class Guid(ctypes.Structure):
-        _fields_ = [("a", ctypes.c_uint32), ("b", ctypes.c_uint16), ("c", ctypes.c_uint16), ("d", ctypes.c_ubyte * 8)]
-    # IShellItemImageFactory
-    factory = Guid(0xbcc18b79, 0xba16, 0x442f, (ctypes.c_ubyte * 8)(0x80, 0xc4, 0x8a, 0x59, 0xc3, 0x0c, 0x46, 0x3b))
-    ctypes.windll.ole32.CoInitializeEx(None, 2)
-    item, bitmap = ctypes.c_void_p(), W.HBITMAP()
-    made = ctypes.windll.shell32.SHCreateItemFromParsingName(ctypes.c_wchar_p(str(picture)), None, ctypes.byref(factory), ctypes.byref(item))
-    must(made == 0, f"Windows knows no {picture}: {made & 0xFFFFFFFF:#x}")
-    table = ctypes.cast(ctypes.cast(item, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
-    get = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, W.SIZE, ctypes.c_int, ctypes.POINTER(W.HBITMAP))(table[3])
-    result = get(item, W.SIZE(96, 96), 0x8, ctypes.byref(bitmap))           # SIIGBF_THUMBNAILONLY: never the type's icon
-    if bitmap:
-        ctypes.windll.gdi32.DeleteObject(bitmap)
-    ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(table[2])(item)
-    return result & 0xFFFFFFFF
+def why_no_thumbnail(picture, registry):
+    """All that tells why there is none, for the log."""
+    import platform
+    import winreg
+    import ask_thumbnail
+    print(f"No thumbnail of {picture}; Windows {platform.version()}, Python for {platform.machine()}")
+    for who, asked in (("as the Explorer asks", ask_thumbnail.as_explorer), ("asked by this program", ask_thumbnail.answer)):
+        try:
+            said = asked(picture, full=True)
+        except OSError as e:
+            said = {"nothing": str(e)}
+        print(f"  {who}:", *(f"{k} {v:#x}" if isinstance(v, int) else f"{k} {v}" for k, v in said.items()), sep="\n    ")
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"Software\Microsoft\Windows\CurrentVersion\Policies\System") as k:
+        print("  User Account Control (EnableLUA):", winreg.QueryValueEx(k, "EnableLUA")[0])
+    print("  an Explorer runs:", "explorer.exe" in run("tasklist", "/fi", "imagename eq explorer.exe", capture_output=True, text=True).stdout.lower())
+    for root in (r"Software\Classes", r"Software\Classes\SystemFileAssociations"):
+        key = rf"{root}\{picture.suffix}"
+        print(f"  {key}:", registry.values(key), *(f"{k} = {registry.values(rf'{key}{chr(92)}ShellEx{chr(92)}{k}')}" for k in registry.keys(rf"{key}\ShellEx")))
 
 
 def thumbnails(app, registry, tmp):
-    """Switched as the setup and the setting do it, in the real registry and with the real Explorer's parts."""
+    """Switched as the setup and the setting do it, in the real registry and with the real Explorer's parts, asked with
+    the Explorer's rights (ask_thumbnail.py)."""
+    import ask_thumbnail
     ours, own = "{409607BC-907D-4FB2-89CB-37ADFFFEF8F7}", "{e357fccd-a995-4576-b01f-234630154e96}"
     maker = lambda e: (registry.values(rf"Software\Classes\{e}\ShellEx\{own}") or {}).get("")  # noqa: E731
     must(mode(registry) == "missing", "the setup switched no thumbnails on")
     must(maker(".ppm") == ours and maker(".png") is None, f"missing: .ppm is {maker('.ppm')}'s and .png {maker('.png')}'s")
     number = iter(range(100))
 
-    def made(ext):
+    def picture(ext):
         # (A new file each time: of one it knows Windows has the thumbnail already.)
         file = tmp / f"thumbnail {next(number)}{ext}"
         run(app.with_suffix(".com"), "convert", ppm(tmp / "t.ppm"), file, check=True)
-        return thumbnail(file)
-    must(made(".ppm") == 0, "no thumbnail of a PPM")
+        return file
+
+    def made(ext, wanted=None, ask=ask_thumbnail.as_explorer):
+        file = picture(ext)
+        result = ask(file)["thumbnail"]
+        if wanted and result != 0:
+            why_no_thumbnail(file, registry)
+            must(False, f"{wanted}: {result:#x}")
+        return result
+
+    def administrator(when):
+        # (What somebody gets whose Explorer runs as administrator, as without User Account Control. Told, not asked for.)
+        said = {e: ask_thumbnail.answer(picture(e)) for e in (".ppm", ".png")}
+        if any(a["integrity"] > ask_thumbnail.MEDIUM for a in said.values()):
+            print(f"{when}, for an Explorer with an administrator's rights:", *(f"{e} {a['thumbnail']:#x}" for e, a in said.items()))
+    made(".ppm", "no thumbnail of a PPM")
     there = made(".png")
+    administrator("missing")
     run(app.with_suffix(".com"), "thumbnails", "all", check=True)
-    must(made(".png") == 0 and made(".ppm") == 0, "all: no thumbnail")
+    made(".png", "all: no thumbnail of a PNG")
+    made(".ppm", "all: no thumbnail of a PPM")
+    administrator("all")
     bad = tmp / "bad.png"
     bad.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(1000))
-    must(thumbnail(bad) != 0, "a thumbnail of a file that is no picture")
+    must(ask_thumbnail.as_explorer(bad)["thumbnail"] != 0, "a thumbnail of a file that is no picture")
     run(app.with_suffix(".com"), "thumbnails", "off", check=True)
     must(maker(".ppm") is None and made(".ppm") != 0 and made(".png") == there, "off: Windows' own aren't what they were")
+    for_everybody(app, made, ask_thumbnail, (ours, own))
     run(app.with_suffix(".com"), "thumbnails", "all", check=True)        # (As the uninstaller finds it, which is the hardest for it.)
-    must(made(".ppm") == 0, "no thumbnail the second time")
+    made(".ppm", "no thumbnail the second time")
     print("thumbnails: missing, all and off; the Explorer's own way makes them")
+
+
+def for_everybody(app, made, ask_thumbnail, class_and_maker):
+    """Registered for all users, also an Explorer that runs as administrator finds the maker, which passes over the user's own
+    classes. Given back, nothing of it stays for everybody."""
+    import ctypes
+    import winreg
+    if not ctypes.WinDLL("shell32").IsUserAnAdmin():
+        return print("thumbnails for everybody: not tried, this is no administrator")
+    everybody = Registry(winreg.HKEY_LOCAL_MACHINE)
+    must(everybody.values(RECORDS) is None, "there are thumbnails for everybody already")
+
+    def its():
+        """All keys that `thumbnails` may write to, with what is in them."""
+        ours, own = class_and_maker
+        keys = [rf"Software\Classes\{e}{part}" for k in filetypes.kinds(app) for e in k["extensions"] for part in ("", r"\ShellEx", rf"\ShellEx\{own}")]
+        keys += [rf"Software\Classes\{part}CLSID\{ours}" for part in ("", "Wow6432Node\\")]
+        return {key: everybody.values(key) for key in keys}
+    before = its()
+    run(app.with_suffix(".com"), "thumbnails", "missing", "--all-users", check=True)
+    made(".ppm", "for everybody: no thumbnail of a PPM for the Explorer")
+    made(".ppm", "for everybody: no thumbnail of a PPM for an administrator's program", ask_thumbnail.answer)
+    run(app.with_suffix(".com"), "thumbnails", "off", "--all-users", check=True)
+    # (What was chosen stays, for the next setup, until the program is uninstalled; here it would forbid the user's own.)
+    must(everybody.values(RECORDS) == {"Mode": "off"} and not everybody.keys(RECORDS), f"off, for everybody: {everybody.values(RECORDS)}")
+    winreg.DeleteKey(winreg.HKEY_LOCAL_MACHINE, RECORDS)
+    left = [key for key, values in its().items() if values != before[key]]
+    must(not left, f"not as it was for everybody: {left[:20]}")
+    print("thumbnails for everybody: made for the Explorer and for an administrator's program, and given back")
 
 
 def mode(registry):
@@ -396,6 +446,8 @@ def main():
     before, files_before = registry.everything(), folders()
     with tempfile.TemporaryDirectory(prefix="dfv setup ") as folder:
         tmp = Path(folder)
+        import ask_thumbnail
+        ask_thumbnail.lend(tmp)
         old_entry = None
         if a.what == "update":
             silent(a.old, "/CURRENTUSER", "/TASKS=openwith")

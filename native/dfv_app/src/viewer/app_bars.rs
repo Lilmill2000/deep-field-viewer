@@ -63,6 +63,7 @@ impl App {
         self.goes_first();
         let tool_bar = self.tool_bar();
         let turns = [Turn::Back, Turn::On].map(|to| self.pages_here().is_some_and(|p| p.turn(to).is_some()));
+        let smooth = self.smoothable().then(|| self.smoothing());
         let t = &mut self.chrome.texts;
         match &self.picture {
             Some(p) => {
@@ -97,6 +98,13 @@ impl App {
         }
         // "Crop / export" is ticked while its tool is open.
         t.checked = self.tools.of(words::Act::Crop).is_some();
+        t.smooth = smooth;
+        if smooth.is_none() {
+            // (Nothing is over what isn't there.)
+            for i in [&mut t.hot, &mut t.down, &mut self.bar.hot, &mut self.bar.down] {
+                *i = i.filter(|&i| i != words::SMOOTHING_AT);
+            }
+        }
         if t.checked != self.bar.checked {
             self.bar.checked = t.checked;
             if self.full {
@@ -104,7 +112,8 @@ impl App {
             }
         }
         let t = &self.chrome.texts;
-        if self.bar.say_pages(&t.pages, t.turns) && self.full {
+        let other = self.bar.say_smooth(t.smooth) | self.bar.say_pages(&t.pages, t.turns);
+        if other && self.full {
             self.fit_bar();
             self.invalidate_bar();
         }

@@ -326,22 +326,7 @@ jobs:
           key: nasm-${{ env.NASM_SHA256 }}-${{ matrix.os }}-${{ matrix.glibc }}
       - name: NASM
         if: runner.arch == 'X64'
-        run: |
-          if [ ! -x ~/nasm/nasm ]; then
-            mkdir -p ~/nasm/src && cd ~/nasm/src
-            curl -fsSL --retry 3 -o ../nasm.tar.xz "https://www.nasm.us/pub/nasm/releasebuilds/$NASM/nasm-$NASM.tar.xz"
-            echo "$NASM_SHA256  ../nasm.tar.xz" | $(command -v sha256sum || echo shasum -a 256) -c -
-            tar -xf ../nasm.tar.xz --strip-components=1
-            ./configure > /dev/null
-            make -j4 nasm > /dev/null
-            cp nasm ..
-            cd ..
-            rm -rf src nasm.tar.xz
-          fi
-          ~/nasm/nasm -v
-          echo ~/nasm >> "$GITHUB_PATH"
-          # For libjpeg-turbo, as build_deps.py does for the others.
-          if [ "$RUNNER_OS" = macOS ]; then echo "NASMENV=!--before!build_version macos,11,0" >> "$GITHUB_ENV"; fi
+        run: bash ci/nasm.sh
       - name: What the libraries are built from
         id: libraries
         run: |
@@ -442,7 +427,7 @@ jobs:
       - run: python3 ci/report.py reports | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The program's window under Xvfb and under weston (P6-L1), and pictures of it.
-  # The libraries come from the cache that the job above fills.
+  # The libraries come from the cache, if an earlier run has filled it.
   window-on-linux:
     name: window on ${{ matrix.os }}
     strategy:
@@ -466,17 +451,22 @@ jobs:
       - name: NASM, kept
         if: runner.arch == 'X64'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
         with:
           path: ~/nasm
           key: nasm-${{ env.NASM_SHA256 }}-${{ matrix.os }}-own
+      - name: NASM
+        if: runner.arch == 'X64'
+        run: bash ci/nasm.sh
       - name: What the libraries are built from
         id: libraries
-        run: |
-          echo ~/nasm >> "$GITHUB_PATH"
-          echo "key=$(python3 -I third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
+        run: echo "key=$(python3 -I third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
       - name: Libraries, kept
         id: kept
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
         with:
           path: native/third_party/out
           key: libraries-${{ matrix.os }}-own-${{ steps.libraries.outputs.key }}
@@ -538,17 +528,22 @@ jobs:
       - name: NASM, kept
         if: runner.arch == 'X64'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
         with:
           path: ~/nasm
           key: nasm-${{ env.NASM_SHA256 }}-${{ matrix.os }}-own
+      - name: NASM
+        if: runner.arch == 'X64'
+        run: bash ci/nasm.sh
       - name: What the libraries are built from
         id: libraries
-        run: |
-          echo ~/nasm >> "$GITHUB_PATH"
-          echo "key=$(python3 -I third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
+        run: echo "key=$(python3 -I third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
       - name: Libraries, kept
         id: kept
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
         with:
           path: native/third_party/out
           key: libraries-${{ matrix.os }}-own-${{ steps.libraries.outputs.key }}

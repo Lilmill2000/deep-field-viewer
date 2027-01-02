@@ -48,6 +48,8 @@ ALONE = [("dfv_engine/unix_memory", "what_is_left_is_not_an_old_answer")]
 # they take on the PC their marks are from.) With a system where only that one has it.
 QUIET = [("dfv_engine/meta", "crafted_files"), ("dfv_engine/meta", "crafted_packets"),
          ("dfv_engine/export_extra", "cancel_in_a_long_run"),
+         # (Beside ten others that save: 0.2 to 1.3 s on an Intel Mac of four cores, 2027-01-02, where its mark is 50 ms.)
+         ("dfv_engine/export_extra", "cancel_and_progress"),
          ("dfv_engine/jp2_life", "a_look_comes_before_the_picture"),
          ("dfv_engine/jp2_life", "damaged_codestreams_end_in_a_picture_or_an_error"),
          ("dfv_engine/jp2_life", "small_files_that_ask_for_much_are_refused_at_once"),
@@ -194,7 +196,10 @@ def run_one(test, more=()):
             show += shows
         results["(the program)"] = ("failed", f"ended with {code}")
     else:
-        show = "\n".join(f"---- {n}\n{said.get(n, '').strip()}" for n in failed)
+        # (A program that is its own harness has no such sections: what a test says stands before its line.)
+        parts = RESULT.split(text)
+        before = dict(zip(parts[1::4], parts[::4]))
+        show = "\n".join(f"---- {n}\n{said.get(n, before.get(n, '')).strip()}" for n in failed)
     # (What a test that passed has measured: the lines of its that begin so.)
     told = [(n, line[6:]) for n, text in said.items() for line in text.splitlines() if line.startswith("told: ")]
     return results, time.monotonic() - start, show, told

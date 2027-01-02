@@ -90,4 +90,4 @@ pub fn name(store: &Store) -> PathBuf {
 }
 
 #[cfg(test)]
-pub(super) mod tests;
+pub(in crate::viewer) mod tests;

@@ -590,6 +590,25 @@ fn chart(x: u32, y: u32) -> [u8; 3] {
     }
 }
 
+/// Enlarged it is smooth, or with its pixels as squares where the viewer's picture is;
+/// at 100% they are one.
+#[test]
+fn smooth_or_squares() {
+    let rgb = pixels(1400, 900, chart);
+    let both = [false, true].map(|sharp| {
+        let a = alone(look_of(1400, 900, rgb.clone(), "jpeg", 24), true, (1100, 700), 96, boxes);
+        a.window.borrow_mut().sharp = sharp;
+        ['1', '+', '+', '+'].map(|c| {
+            a.key(Key::Char(c));
+            let (w, h) = a.win.client();
+            a.picture().0.copy_rect(Rect { x: 0, y: 0, w, h })
+        })
+    });
+    for (n, (smooth, sharp)) in both[0].iter().zip(&both[1]).enumerate() {
+        assert_eq!(smooth == sharp, n == 0, "{n}");
+    }
+}
+
 #[test]
 fn both_layouts_pixels() {
     let rgb = pixels(1400, 900, chart);

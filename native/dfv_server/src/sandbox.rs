@@ -212,6 +212,11 @@ unsafe fn allow(rules: c_int, path: &CStr, access: u64, may: bool) -> io::Result
 
 // -- seccomp -----------------------------------------------------------------------
 
+// Two calls no filter is asked about, on x86-64 (kernel/seccomp.c: "Our single exception to
+// filtering"): `uretprobe` (335), from Linux 6.11 on, and `uprobe` (336), from 6.18 on. They are for
+// the page that a tracer of root's puts into a process. From anywhere else the first ends the
+// process that calls it, by SIGILL, and the second answers ENXIO: neither is a way out.
+
 /// The flags with which the C library makes a thread, and none else: VM, FS, FILES,
 /// SIGHAND, THREAD, SYSVSEM, SETTLS, PARENT_SETTID, CHILD_CLEARTID.
 const A_THREAD: u32 = 0x003d_0f00;
