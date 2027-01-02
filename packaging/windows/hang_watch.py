@@ -146,7 +146,6 @@ def one_step():
             install(f"viewer-{how[0]}")
             told(f"VIEWER by {how[0]}: after: {holders([app])}, {how[0]} {p.poll()}")
             subprocess.run(["taskkill", "/f", "/t", "/pid", str(p.pid)], capture_output=True)
-    threading.Thread(target=probe, args=([app, app.with_suffix(".com")],), daemon=True).start()
     with tempfile.TemporaryDirectory(prefix="dfv setup ") as folder:
         command = t.Registry().values(rf"{t.KEY}\shell\open\command")[""]
         for n in range(times):
