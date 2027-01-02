@@ -328,7 +328,7 @@ impl Job<'_> {
                 let (from, stride) = tile(at)?;
                 error += jp2::loss::jpeg_error(&View { data: &from, stride, w: at.2, h: at.3 }, self.quality.max(1));
             }
-            let page = Page { quality: self.quality, threads: self.threads, cancel: self.cancel, ..Page::new(Pixels::Plain(view)) };
+            let page = Page { quality: self.quality, own_quality: self.own_quality, threads: self.threads, cancel: self.cancel, ..Page::new(Pixels::Plain(view)) };
             let mut file = Length::default();
             jp2::write_with(&page, Some(error / places.len() as f64), &mut file)?;
             return Ok(file.all as f64);

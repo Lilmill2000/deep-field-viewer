@@ -115,6 +115,11 @@ impl Dialog {
         self.settle();
     }
 
+    /// The window it was opened over, if it was.
+    pub fn over(&self) -> Option<Win> {
+        Some(self.owner).filter(|w| *w != Win::default())
+    }
+
     #[cfg(test)]
     pub fn window(&self) -> Win {
         self.win

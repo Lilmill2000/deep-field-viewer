@@ -565,6 +565,9 @@ pub fn identify_head(file: &Path, head: &[u8], size: u64) -> Result<Option<Kind>
 /// however big it is. `file` is the name to open (Header::file); errors are
 /// put in the first look's words.
 pub fn identify(file: &Path) -> Result<Option<Kind>, Error> {
+    if let Some(data) = crate::lent::of(file) {
+        return identify_head(file, &data[..data.len().min(HEAD_BYTES)], data.len() as u64);
+    }
     let mut fh = first_look::open(file)?;
     let head = read_up_to(&mut fh, HEAD_BYTES, file)?;
     let size = fh.metadata().map_err(|e| open_failed(&e, file))?.len();

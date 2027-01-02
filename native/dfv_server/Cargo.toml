@@ -1,0 +1,39 @@
+[package]
+name = "dfv_server"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Deep Field Viewer's engine as a server for other programs (docs/ENGINE_DESIGN.md)"
+publish = false
+
+# (The library is for its tests and for fuzz/.)
+[lib]
+doctest = false
+
+[[bin]]
+name = "dfv-server"
+path = "src/main.rs"
+
+# (It is its own worker, which has to be alone in its process: no threads of the test harness.)
+[[test]]
+name = "probe"
+harness = false
+[[test]]
+name = "taken_over"
+harness = false
+
+[features]
+# dfv_engine's: `cargo build -p dfv_server --features bundled-hevc`.
+bundled-hevc = ["dfv_engine/bundled-hevc"]
+
+# For Linux only; elsewhere it is a program that says so.
+[target.'cfg(target_os = "linux")'.dependencies]
+dfv_jobs = { path = "../dfv_jobs" }
+dfv_core = { path = "..", default-features = false }
+libc = "=0.2.191"               # dfv_engine's
+# The heads of requests: no dependencies of its own. Licence: MIT or Apache-2.0.
+httparse = "=1.10.1"
+
+# (Here, as the feature above names it on every system.)
+[dependencies]
+dfv_engine = { path = "../dfv_engine" }

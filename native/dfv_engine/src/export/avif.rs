@@ -70,6 +70,12 @@ impl Settings {
         Settings { lossless, cq_level: cq.into(), speed: 9 - effort as c_int }
     }
 
+    /// `new`, or with `own` of libheif's own quality.
+    pub fn asked(quality: i64, own: bool, lossless: bool) -> Settings {
+        let settings = Settings::new(quality, lossless);
+        if own && !lossless { Settings { cq_level: CQ_LEVEL[quality.clamp(1, 100) as usize].into(), ..settings } } else { settings }
+    }
+
     /// For the opacity of a picture that is encoded by these.
     fn of_opacity(self) -> Settings {
         Settings { lossless: true, cq_level: 0, ..self }

@@ -1,0 +1,27 @@
+[package]
+name = "dfv_jobs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Deep Field Viewer: what its programs and its library have in common (docs/ENGINE_DESIGN.md, 7)"
+publish = false
+
+[features]
+# dfv_engine's.
+bundled-hevc = ["dfv_engine/bundled-hevc"]
+
+[dependencies]
+dfv_engine = { path = "../dfv_engine" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"               # dfv_engine's
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "=0.101.0"            # dfv_engine's
+default-features = false
+features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",       # K32GetProcessMemoryInfo (trace.rs)
+    "Win32_System_SystemInformation",   # GetSystemTimePreciseAsFileTime (trace.rs)
+    "Win32_System_Threading",           # GetProcessTimes, GetCurrentProcess (trace.rs)
+]

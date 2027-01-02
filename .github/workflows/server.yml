@@ -1,0 +1,367 @@
+# The engine's packages (docs/ENGINE_DESIGN.md 9): dfv-server as a .tar.gz and as a container, and the library for the
+# systems it is built for; each tried as somebody who has just fetched it would. It publishes nothing: what it makes
+# stays with the run for some days, and the container is pushed nowhere. Nobody's pushes but the branch `server`'s start it.
+#
+#   program    dfv-server and the library for Linux, in the container with the oldest C library they run on
+#   package    both .tar.gz from them, and the container, built, asked for its health and measured
+#   try        the examples in C, Python and curl, in containers as they come (goal G9)
+#   elsewhere  the library for Windows and macOS, with the example in C
+name: Server packages
+
+on:
+  push:
+    branches: [server]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  PYTHONUTF8: "1"
+  # As in native.yml, whose cached libraries these are: what is changed there is changed here.
+  NASM: "3.02"
+  NASM_SHA256: 87336eba53b4acfe917424ab5d500d2b0054d9f5148d35c2273ccf2cfb712f0d
+  NINJA: ninja==1.13.2
+    --hash=sha256:65a24341b5ac09fcadcc37082660be40a94174e51a937fabf6e2cae26225fa2c
+    --hash=sha256:d775a5e43e9088f507a6250d57fcf5678eb31268c545feb5064ffeee33735622
+
+jobs:
+  program:
+    name: program (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, os: ubuntu-24.04, image: "quay.io/pypa/manylinux_2_28_x86_64:2026.12.19-1@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7" }
+          - { arch: arm64, os: ubuntu-24.04-arm, image: "quay.io/pypa/manylinux_2_28_aarch64:2026.12.19-1@sha256:1f465d74b21124b939ef162897c89b92d97d287e3e82480618edd5a9ae5126a6" }
+    runs-on: ${{ matrix.os }}
+    container:
+      image: ${{ matrix.image }}
+      volumes: ["/home/runner/.rustup:/opt/rustup", "/home/runner/.cargo:/opt/cargo"]
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The container's tools
+        run: |
+          # Ninja is all the image lacks; the Rust is the runner's.
+          echo "$NINJA" > "$RUNNER_TEMP/ninja.txt"
+          python=/opt/python/cp312-cp312/bin
+          $python/python -m pip install -q --no-deps --only-binary :all: --require-hashes -r "$RUNNER_TEMP/ninja.txt"
+          $python/ninja --version
+          { echo "RUSTUP_HOME=/opt/rustup"; echo "CARGO_HOME=/opt/cargo"; } >> "$GITHUB_ENV"
+          { echo $python; echo /opt/cargo/bin; } >> "$GITHUB_PATH"
+      # The package names the licences of one version of Rust: it is built with that one.
+      - name: Rust, the version of the licences
+        run: |
+          rust=$(python3 packaging/unix.py rust ${{ matrix.arch }})
+          rustup toolchain install "$rust" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$rust" >> "$GITHUB_ENV"
+      - name: NASM, kept
+        if: matrix.arch == 'x64'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: ~/nasm
+          key: nasm-${{ env.NASM_SHA256 }}-${{ matrix.os }}-2.28
+      - name: NASM
+        if: matrix.arch == 'x64'
+        run: |
+          if [ ! -x ~/nasm/nasm ]; then
+            mkdir -p ~/nasm/src && cd ~/nasm/src
+            curl -fsSL --retry 3 -o ../nasm.tar.xz "https://www.nasm.us/pub/nasm/releasebuilds/$NASM/nasm-$NASM.tar.xz"
+            echo "$NASM_SHA256  ../nasm.tar.xz" | sha256sum -c -
+            tar -xf ../nasm.tar.xz --strip-components=1
+            ./configure > /dev/null
+            make -j4 nasm > /dev/null
+            cp nasm ..
+            cd ..
+            rm -rf src nasm.tar.xz
+          fi
+          ~/nasm/nasm -v
+          echo ~/nasm >> "$GITHUB_PATH"
+      - name: What the libraries are built from
+        id: libraries
+        run: echo "key=$(python3 -I native/third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
+      - name: Libraries, kept
+        id: kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: native/third_party/out
+          key: libraries-${{ matrix.os }}-2.28-${{ steps.libraries.outputs.key }}
+          restore-keys: libraries-${{ matrix.os }}-2.28-
+      - name: Build the libraries
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: python3 -I native/third_party/build_deps.py --fetch
+      - name: Build dfv-server and the library
+        run: bash packaging/server/build.sh program
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engine-program-${{ matrix.arch }}
+          path: |
+            native/target/package/release/dfv-server
+            native/target/package/release/libdeepfield.so
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: package (${{ matrix.arch }})
+    needs: program
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engine-program-${{ matrix.arch }}
+          path: native/target/package/release
+      - name: The scripts and the units
+        run: |
+          chmod 755 native/target/package/release/*
+          shellcheck --severity=warning packaging/server/*.sh packaging/server/examples/*.sh
+          bash packaging/server/units.sh
+      - name: Package
+        run: bash packaging/server/build.sh package
+      - name: The container
+        run: bash packaging/server/build.sh image
+      - name: The container, as the documentation starts it
+        run: bash packaging/server/try_image.sh
+      - name: The container, kept as a file
+        run: docker save "dfv-server:$(python3 packaging/server/pack.py names | sed -n 's/^version=//p')" | gzip > build/server/image.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-package-${{ matrix.arch }}
+          path: build/server/release/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-image-${{ matrix.arch }}
+          path: build/server/image.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  try:
+    name: ${{ matrix.system.name }} (${{ matrix.machine.arch }})
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        machine:
+          - { arch: x64, os: ubuntu-24.04 }
+          - { arch: arm64, os: ubuntu-24.04-arm }
+        # Docker's own images, by the hashes its hub gave for these tags. (Arch has none for Arm.)
+        system:
+          - { name: Debian 13, image: "debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979" }
+          - { name: Ubuntu 24.04, image: "ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09" }
+          - { name: Fedora 45, image: "fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c" }
+    runs-on: ${{ matrix.machine.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-package-${{ matrix.machine.arch }}
+          path: package
+      - name: The examples, from the packages alone
+        run: docker run --rm -v "$PWD/package:/package:ro" -v "$PWD/packaging/server/try.sh:/try.sh:ro" "${{ matrix.system.image }}" sh /try.sh /package
+
+  # The newest C library there is, whose calls the workers' list of allowed ones has to know. (Arch has no image for Arm.)
+  arch:
+    name: Arch
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-package-x64
+          path: package
+      - name: The examples, and the Arch package
+        run: |
+          docker run --rm -v "$PWD/package:/package:ro" -v "$PWD/packaging/server:/server:ro" archlinux:base-devel \
+            sh -c 'sh /server/try.sh /package && sh /server/arch/try.sh /server/arch /package'
+
+  windows:
+    name: library (Windows)
+    runs-on: windows-2025
+    timeout-minutes: 75
+    env:
+      ARM: aarch64-pc-windows-gnullvm
+    steps:
+      - name: Files as they are in the repository
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./native/ci/windows-tools
+        with:
+          arm: "true"
+      - name: Rust, the version of the licences
+        run: |
+          rust="$(python packaging/unix.py rust windows)-x86_64-pc-windows-gnu"
+          rustup toolchain install "$rust" --profile minimal --no-self-update
+          rustup target add --toolchain "$rust" "$ARM"
+          echo "RUSTUP_TOOLCHAIN=$rust" >> "$GITHUB_ENV"
+      # As in package-windows.yml, whose libraries these are.
+      - name: What the libraries are built from
+        id: libraries
+        run: |
+          perl="$(cygpath -m /usr/bin/perl.exe)"
+          echo "perl=$perl" >> "$GITHUB_OUTPUT"
+          echo "key=$(python -I native/third_party/build_deps.py --perl "$perl" --key)" | tee -a "$GITHUB_OUTPUT"
+          echo "arm=$(python -I native/third_party/build_deps.py --target $ARM --perl "$perl" --key)" | tee -a "$GITHUB_OUTPUT"
+      - name: Libraries, kept
+        id: kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: native/third_party/out
+          key: libraries-windows-${{ steps.libraries.outputs.key }}
+          restore-keys: libraries-windows-
+      - name: Build the libraries
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: python -I native/third_party/build_deps.py --perl "${{ steps.libraries.outputs.perl }}" --fetch
+      # (After x86-64's: they lie in a folder inside theirs.)
+      - name: Libraries for Arm, kept
+        id: kept-arm
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: native/third_party/out/aarch64-pc-windows-gnullvm
+          key: libraries-arm-windows-${{ steps.libraries.outputs.arm }}
+          restore-keys: libraries-arm-windows-
+      - name: Build the libraries for Arm
+        if: steps.kept-arm.outputs.cache-hit != 'true'
+        run: python -I native/third_party/build_deps.py --target $ARM --perl "${{ steps.libraries.outputs.perl }}" --fetch
+      - name: Build the library, for x86-64 and for Arm
+        run: |
+          cd native
+          cargo build -p dfv_lib --release --locked --target-dir target/package
+          cargo build -p dfv_lib --release --locked --target-dir target/package --target $ARM
+          python ci/import_check.py --for x64 target/package/release/deepfield.dll
+          python ci/import_check.py --for arm64 target/package/$ARM/release/deepfield.dll
+      - name: Its exports, and the example in C
+        run: python native/dfv_lib/check.py native/target/package/release/deepfield.dll docs/icon.png docs/view.jpg
+      - name: Package
+        run: |
+          python packaging/server/pack.py library native/target/package/release/deepfield.dll windows build/server/release
+          python packaging/server/pack.py library native/target/package/$ARM/release/deepfield.dll windows-arm64 build/server/release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: library-windows
+          path: build/server/release/
+          if-no-files-found: error
+
+  mac-half:
+    name: library (macOS, ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64, os: macos-26 }
+          - { arch: x86_64, os: macos-26-intel }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The package names the licences of one version of Rust: it is built with that one.
+      - name: Rust, the version of the licences
+        run: |
+          rust=$(python3 packaging/unix.py rust macos)
+          rustup toolchain install "$rust" --profile minimal --no-self-update
+          echo "RUSTUP_TOOLCHAIN=$rust" >> "$GITHUB_ENV"
+      - name: NASM, kept
+        if: matrix.arch == 'x86_64'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: ~/nasm
+          key: nasm-${{ env.NASM_SHA256 }}-${{ matrix.os }}-own
+      - name: NASM
+        if: matrix.arch == 'x86_64'
+        run: |
+          if [ ! -x ~/nasm/nasm ]; then
+            mkdir -p ~/nasm/src && cd ~/nasm/src
+            curl -fsSL --retry 3 -o ../nasm.tar.xz "https://www.nasm.us/pub/nasm/releasebuilds/$NASM/nasm-$NASM.tar.xz"
+            echo "$NASM_SHA256  ../nasm.tar.xz" | shasum -a 256 -c -
+            tar -xf ../nasm.tar.xz --strip-components=1
+            ./configure > /dev/null
+            make -j4 nasm > /dev/null
+            cp nasm ..
+            cd ..
+            rm -rf src nasm.tar.xz
+          fi
+          ~/nasm/nasm -v
+          echo ~/nasm >> "$GITHUB_PATH"
+      - name: What the libraries are built from
+        id: libraries
+        run: echo "key=$(python3 -I native/third_party/build_deps.py --key)" | tee -a "$GITHUB_OUTPUT"
+      - name: Libraries, kept
+        id: kept
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: native/third_party/out
+          key: libraries-${{ matrix.os }}-own-${{ steps.libraries.outputs.key }}
+          restore-keys: libraries-${{ matrix.os }}-own-
+      - name: Build the libraries
+        if: steps.kept.outputs.cache-hit != 'true'
+        run: python3 -I native/third_party/build_deps.py --fetch
+      - name: Build the library
+        run: |
+          # As native.yml: for NASM's objects.
+          if [ ${{ matrix.arch }} = x86_64 ]; then export NASMENV="!--before!build_version macos,11,0"; fi
+          (cd native && cargo build -p dfv_lib --release --locked --target-dir target/package)
+      - name: Its exports, and the example in C
+        run: python3 native/dfv_lib/check.py native/target/package/release/libdeepfield.dylib docs/icon.png docs/view.jpg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: library-macos-${{ matrix.arch }}
+          path: native/target/package/release/libdeepfield.dylib
+          if-no-files-found: error
+          retention-days: 7
+
+  mac:
+    name: library (macOS)
+    needs: mac-half
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: library-macos-*
+          path: halves
+      - name: One file for both, and the package
+        run: |
+          lipo -create halves/*/libdeepfield.dylib -output libdeepfield.dylib
+          codesign --force --sign - libdeepfield.dylib
+          python3 native/dfv_lib/check.py libdeepfield.dylib docs/icon.png docs/view.jpg
+          python3 packaging/server/pack.py library libdeepfield.dylib macos build/server/release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: library-macos
+          path: build/server/release/
+          if-no-files-found: error

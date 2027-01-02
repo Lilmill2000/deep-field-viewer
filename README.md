@@ -107,6 +107,21 @@ The same program converts without opening a window. In PowerShell, in the folder
 On Linux the program is called `dfv` (`dfv convert photo.heic photo.jpg`). On a Mac it is inside the app: `"/Applications/Deep Field Viewer.app/Contents/MacOS/Deep Field Viewer" convert photo.heic photo.jpg`.
 <!-- row: PHASE6_DESIGN 6.5 and 7.4 (R9, R3, R4); native/dfv_app/src/args.rs -->
 
+## The engine, for other programs
+
+What opens, shrinks and converts the pictures here can do that for other programs, too: a photo gallery, a file manager, a web application, a Nextcloud. It is an engine that you run on your own machine, not a service on the internet: no picture goes anywhere, and nobody has to host anything. There are three ways in:
+
+- **`dfv-server`** (Linux): a small program that others send a picture to and get a preview, another format or facts about it back, over HTTP or a Unix socket. So it works with any programming language. Each picture is read in a locked-in process of its own, which makes it the way for files from strangers. → [docs/SERVER.md](docs/SERVER.md)
+- **A C library**, `deepfield` (Linux, Windows, macOS): the same inside your own program, without that protection. → [docs/EMBED.md](docs/EMBED.md)
+- **The command line**, as above, for scripts.
+
+```sh
+curl --data-binary @photo.cr2 -o small.jpg "http://127.0.0.1:8790/v1/thumbnail?width=256&height=256"
+```
+
+The server and the library are new and not released yet: for now you build them [from source](docs/SERVER.md#building-it).
+<!-- row: ENGINE_DESIGN 1, 3 and 5.2 -->
+
 ## Formats
 
 <!-- formats: made by packaging/readme_formats.py from the program's own list; don't edit it by hand -->
@@ -214,13 +229,15 @@ Some notes:
 **[⬇ Download the latest version](https://github.com/Lilmill2000/deep-field-viewer/releases/latest)**
 
 **Windows** (64-bit Windows 10 or 11, or Windows 11 on Arm)
-- **DeepFieldViewer-…-Setup.exe** (recommended, 23 MB): run it and click through. It installs for your user account only (no admin password), adds a Start menu entry and puts Deep Field Viewer in the **Open with** menu for every type it opens. It does not change your default apps. It also updates version 1.1. It holds the programs for both kinds of PC and installs the right one, so you needn't know which yours is. You can uninstall it from **Settings > Apps**.
+- **DeepFieldViewer-…-Setup.exe** (recommended, 25 MB): run it and click through. It installs for your user account only (no admin password), adds a Start menu entry and puts Deep Field Viewer in the **Open with** menu for every type it opens. It does not change your default apps. It also updates version 1.1. It holds the programs for both kinds of PC and installs the right one, so you needn't know which yours is. If you leave its tick there, the Explorer shows thumbnails for the kinds of file that Windows has none for, such as PSD, EXR, FITS and PDF. You can uninstall it from **Settings > Apps**.
 - **DeepFieldViewer-…-Portable.zip** (17 MB): extract it anywhere, even a USB stick, and run `Deep Field Viewer.exe` inside. Nothing is installed. On Windows on Arm take **-Portable-arm64.zip**.
 
-Either way it takes about 40 MB on disk.
+Installed it takes about 80 MB on disk, half of it for the thumbnails; unpacked from the zip about 40 MB.
 <!-- row: PHASE6_DESIGN 7.4 (R2), 7.5 (Windows on Arm) and 1.3 (size of the program's folder) -->
 
 > **"Windows protected your PC"?** This version is not signed with a certificate, so Windows warns when you start it for the first time. Click **More info** > **Run anyway**. The downloads are built from this source code by [GitHub Actions](.github/workflows/package-windows.yml), not on somebody's PC.
+
+**Thumbnails in the Explorer.** Out of the box Windows keeps making those it can make itself. The setting **Use Deep Field Viewer for all picture thumbnails, and for PDF, EPS and SVG** hands them all to Deep Field Viewer, also those that another program makes: it is off until you switch it on, in the settings (**Ctrl+,** or a right click on the window's title > **Settings…**) or with `"Deep Field Viewer" thumbnails all`. Switched off again, or uninstalled, every type goes back to the program that made its thumbnails before. What Deep Field Viewer can't read, that program is still asked for. Files that are online only aren't downloaded for a thumbnail. The zip has no thumbnails: they need the installer. <!-- row: docs/EXPLORER_THUMBNAILS.md -->
 
 **macOS** (11 or later, Intel and Apple silicon)
 - **DeepFieldViewer-…-macOS.dmg** (25 MB): open it and drag the app to Applications. It is not signed with an Apple certificate and not checked ("notarised") by Apple, so macOS refuses to open it the first time. Then open **System Settings > Privacy & Security**, scroll down and click **Open Anyway**. You do this once.
@@ -311,6 +328,7 @@ On a Mac, Command takes the place of Ctrl, and Control+Command+F is full screen 
 | C | crop tool on | crop tool off |
 | Esc | | crop tool off |
 | Ctrl+O · Ctrl+S | open · save as another format | |
+| Ctrl+, | the settings (Windows) | |
 | PgUp / PgDn | previous / next picture | |
 | Ctrl+PgUp / PgDn | previous / next page | |
 | Ctrl+Home / End | first / last page | |
@@ -332,12 +350,13 @@ On a Mac, Command takes the place of Ctrl, and Control+Command+F is full screen 
 
 - `native/dfv_engine` reads and writes the pictures. It is written in Rust and uses open-source libraries for some formats: libjpeg-turbo, dav1d and libaom (AVIF), libjxl (JPEG XL), libwebp and OpenJPEG (JPEG 2000). They are built from source and are part of the program, so nothing else has to be installed.
 - `native/src` (`dfv_core`) is the part below it that works on all cores: PNG, resizing and the smaller copies that make zooming quick.
-- `native/dfv_app` is the program: the window, the crop tool and the command line. The window is drawn by the CPU.
+- `native/dfv_app` is the program: the window, the crop tool and the command line. The window is drawn by the CPU. What converting a picture takes, and the work itself, is in `native/dfv_jobs`.
+- `native/dfv_server` and `native/dfv_lib` are [the engine for other programs](#the-engine-for-other-programs), on the same `dfv_jobs`; `packaging/server` makes their packages.
 - `packaging` makes the downloads, and the format list above comes from the program itself (`packaging/readme_formats.py`).
 - A small preview of large pictures is kept so that they show at once the next time (at most 100 files or 400 MB). On Windows it is in `%LOCALAPPDATA%\DeepFieldViewer`. The program sends nothing over the network.
 <!-- row: native/dfv_app/src/viewer/previews.rs; CODE_SIGNING_POLICY.md, privacy policy -->
 
-**Tests:** once the libraries are built (see [Build from source](#build-from-source)), `native\build_app.ps1 -Test` on Windows, elsewhere `cargo test --release --locked -p dfv_core -p dfv_engine -p dfv_app` in `native`, and `python tests_native/run_all.py --headless` for the finished program.
+**Tests:** once the libraries are built (see [Build from source](#build-from-source)), `native\build_app.ps1 -Test` on Windows, elsewhere `cargo test --release --locked -p dfv_core -p dfv_engine -p dfv_jobs -p dfv_app` in `native`, and `python tests_native/run_all.py --headless` for the finished program.
 
 **Making a release:** raise the version in `native/dfv_app/Cargo.toml`, commit and tag it (`v2.0.0`), then start the workflow [release.yml](.github/workflows/release.yml) on that tag. It builds and tries all downloads and makes a draft. Nothing is public until somebody presses **Publish release** on GitHub.
 <!-- row: PHASE6_DESIGN 7.4 (R8) -->

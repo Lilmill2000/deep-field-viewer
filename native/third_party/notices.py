@@ -45,6 +45,10 @@ PACKAGES = {
     "linux-arm64": ("Linux on 64-bit Arm", {"aarch64-unknown-linux-gnu": ""}),
     "macos": ("macOS", {"aarch64-apple-darwin": "Apple silicon", "x86_64-apple-darwin": "Intel"}),
 }
+# The engine for other programs (docs/ENGINE_DESIGN.md 9): what dfv-server and the library `deepfield` are linked from.
+# It has no window, so fewer crates. (dfv-server is for Linux only.)
+ENGINES = {f"engine-{name}": (title, targets, ("dfv_server", "dfv_lib") if name.startswith("linux") else ("dfv_lib",))
+           for name, (title, targets) in PACKAGES.items()}
 PREFER = ["MIT", "MIT-0", "Zlib", "BSD-2-Clause", "BSD-3-Clause", "ISC", "BSL-1.0", "0BSD", "Unlicense", "CC0-1.0", "Unicode-3.0",
           "Apache-2.0"]
 # These ask for no more than their text and notice in the package, or for nothing. Any other must have a [[kind]] in
@@ -162,7 +166,7 @@ STD_OWN = {"alloc", "core", "panic_unwind", "std", "std_detect", "unwind", "comp
 
 
 # Our own packages. (Not all of the workspace: cargo counts the changed crates in dfv_engine/vendor to it.)
-OWN = {"dfv_core", "dfv_engine", "dfv_app"}
+OWN = {"dfv_core", "dfv_engine", "dfv_jobs", "dfv_app", "dfv_server", "dfv_lib", "dfv_thumbs"}
 
 
 class Stop(Exception):
@@ -314,14 +318,18 @@ class Notices:
                                      *(x for t in targets for x in ("--filter-platform", t))))
         # Of a crate that is here twice our own changed copy: a tool of the tests (resvg) brings the other one.
         self.crates = {(p["name"], p["version"]): p for p in sorted(meta["packages"], key=lambda p: not p["source"])}
-        self.linked = {}
-        for t in targets:
-            tree = self.cargo("cargo", "tree", "--offline", "--locked", "--target", t, "-e", "normal,no-proc-macro", "-p", "dfv_app",
-                              "--prefix", "none", "--no-dedupe", "-f", "{p}")
-            found = {(n, v) for n, v in re.findall(r"^(\S+) v(\S+)", tree, re.M)}
-            self.linked[t] = sorted(c for c in found if c[0] not in OWN)
-            if not self.linked[t]:
-                raise Stop(f"cargo tree names no crate for {t}")
+        # (The Explorer's DLL is in the Windows packages. Elsewhere it links nothing.)
+        self.linked = {t: self.links(t, "dfv_app", "dfv_thumbs") for t in targets}
+        self.engine_linked = {t: self.links(t, *of) for _, ts, of in ENGINES.values() for t in ts}
+
+    def links(self, target, *packages):
+        """What is linked into these packages of ours for a target: [(crate, version)]."""
+        tree = self.cargo("cargo", "tree", "--offline", "--locked", "--target", target, "-e", "normal,no-proc-macro",
+                          *(x for p in packages for x in ("-p", p)), "--prefix", "none", "--no-dedupe", "-f", "{p}")
+        found = {(n, v) for n, v in re.findall(r"^(\S+) v(\S+)", tree, re.M)}
+        if not found:
+            raise Stop(f"cargo tree names no crate for {target}")
+        return sorted(c for c in found if c[0] not in OWN)
 
     # A crate's texts.
 
@@ -652,11 +660,11 @@ class Notices:
                     self.problem(f"notices.toml's [[not_ported]] names native/{f}, which is not there")
                 excused.setdefault(self.native / f, set()).update(x.get("names", ()))
         # The names of our own source files (of the Python program's and the tests', too: this script's own copy has them).
-        ours = {f.name.lower() for root in (self.native, HERE.parents[1]) for g in ("*.*", "src/**/*.*", "dfv_engine/**/*.*", "dfv_app/**/*.*", "third_party/*.py", "ci/*.*",
+        ours = {f.name.lower() for root in (self.native, HERE.parents[1]) for g in ("*.*", "src/**/*.*", "dfv_engine/**/*.*", "dfv_[ajlst]*/**/*.*", "third_party/*.py", "ci/*.*",
                 "third_party/shim/*.*", "bench/**/*.*", "packaging/*.*", "tests*/*.py") for f in root.glob(g)}
         ours |= OWN_ELSEWHERE
         foreign = re.compile(FOREIGN.replace("|rs|", "|").replace("|h|hh|hpp|", "|"))
-        for root in ("src", "dfv_engine/src", "dfv_app/src", "third_party/shim"):
+        for root in ("src", *(f"{crate}/src" for crate in sorted(OWN - {"dfv_core"})), "third_party/shim"):
             for path in sorted((self.native / root).rglob("*")):
                 if path.suffix not in (".rs", ".c", ".cc", ".h") or re.search(r"tests?(\.rs$|[\\/])", path.name):
                     continue
@@ -813,11 +821,12 @@ class Notices:
     # The files.
 
     def package(self, name):
-        targets = PACKAGES[name][1]
+        targets = (ENGINES if name in ENGINES else PACKAGES)[name][1]
+        linked = self.engine_linked if name in ENGINES else self.linked
         parts = {}
         for t, label in targets.items():
-            crates = [self.crate_parts[c] for c in self.linked[t] if self.crate_parts[c]]
-            libs = [p for n, p in self.library_parts.items() if p and self.has_library(n, t)]
+            crates = [self.crate_parts[c] for c in linked[t] if self.crate_parts[c]]
+            libs = [p for n, p in self.library_parts.items() if p and self.has_library(n, linked[t])]
             for p in (*crates, *libs, *self.ported_parts, *self.runtime_parts[t]):
                 parts.setdefault(id(p), (p, []))[1].append(label)
         out = []
@@ -826,13 +835,14 @@ class Notices:
         order = {"library": 0, "ported": 1, "crate": 2, "runtime": 3}
         return sorted(out, key=lambda x: (order[x[0].group], *x[0].key()))
 
-    def has_library(self, name, target):
+    def has_library(self, name, linked):
         x = next(x for x in self.table["library"] if x["name"] == name)
-        return "crate" not in x or any(c[0] == x["crate"] for c in self.linked[target])
+        return "crate" not in x or any(c[0] == x["crate"] for c in linked)
 
     def made(self, name):
         """The file of one package."""
-        title, targets = PACKAGES[name]
+        title, targets = (ENGINES if name in ENGINES else PACKAGES)[name][:2]
+        it = "Deep Field Viewer's engine" if name in ENGINES else "Deep Field Viewer"
         parts = self.package(name)
         own = tidy(read_text(self.native.parent / "LICENSE")) if (self.native.parent / "LICENSE").is_file() else tidy(read_text(HERE.parent.parent / "LICENSE"))
         numbers, stands = {}, {}
@@ -846,7 +856,7 @@ class Notices:
                 stands[n].append(who)
             return n
 
-        number(own, "Deep Field Viewer")
+        number(own, it)
         rows, about, count = [], [], {}
         for p, only in parts:
             who = f"{p.name} {p.version}"
@@ -861,8 +871,11 @@ class Notices:
             about.append((p.group, lines))
 
         rule = "=" * 78
-        out = [f"DEEP FIELD VIEWER FOR {title.upper()}: THE LICENCES OF WHAT IT CONTAINS", rule, ""]
-        out += wrap(f"Deep Field Viewer itself is under the MIT licence, text [1]. It contains the {len(parts)} parts below, each under a licence of its own, "
+        out = [f"{it.upper()} FOR {title.upper()}: THE LICENCES OF WHAT IT CONTAINS", rule, ""]
+        if name in ENGINES:
+            out += wrap("For " + ("the program dfv-server and " if "dfv_server" in ENGINES[name][2] else "") + "the library deepfield. " +
+                        ("The fonts of its container have their licence beside them." if "dfv_server" in ENGINES[name][2] else ""), 78) + [""]
+        out += wrap(f"{it} itself is under the MIT licence, text [1]. It contains the {len(parts)} parts below, each under a licence of its own, "
                     f"which stays as it is. First a table of them, then how many are under which licence, then what there is to say about each, and at the end "
                     f"every text once, with the parts it belongs to.", 78)
         out += [""] + wrap("Made by native/third_party/notices.py; don't edit it by hand. The texts are those of the parts themselves and of what they took over "
@@ -914,7 +927,7 @@ class Notices:
     def look_at_opens(self):
         for x in self.table["open"]:
             if "crate" in x:
-                live = any(c[0] == x["crate"] for ts in self.linked.values() for c in ts)
+                live = any(c[0] == x["crate"] for linked in (self.linked, self.engine_linked) for ts in linked.values() for c in ts)
             elif "file" in x:
                 path = self.native / x["file"]
                 live = path.is_file() and x["holds"] in path.read_text(encoding="utf-8")
@@ -927,13 +940,13 @@ class Notices:
 
     def gather(self):
         self.read_crates()
-        self.crate_parts = {c: self.crate(*c) for c in sorted({c for ts in self.linked.values() for c in ts})}
+        self.crate_parts = {c: self.crate(*c) for c in sorted({c for linked in (self.linked, self.engine_linked) for ts in linked.values() for c in ts})}
         self.read_libraries()
         self.read_ported()
         self.read_runtime()
         self.look_at_opens()
         files, counts = {}, {}
-        for name in PACKAGES:
+        for name in (*PACKAGES, *ENGINES):
             text, counts[name] = self.made(name)
             self.private(f"{name}.txt", text)
             files[f"{name}.txt"] = text

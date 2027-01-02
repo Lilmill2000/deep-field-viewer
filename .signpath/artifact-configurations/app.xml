@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SignPath artifact configuration "app": the app folders for x86-64 and for
      Arm, uploaded by the GitHub workflow (package-windows.yml) as a ZIP. Signs
-     both programs in each, which are built from this repository; the libraries are linked into them. -->
+     both programs in each, and the Explorer's DLL beside each, which are built from this repository; the libraries are linked into them. -->
 <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
   <parameters>
     <parameter name="version" required="true" />
@@ -12,6 +12,14 @@
         <authenticode-sign />
       </pe-file>
       <pe-file path="Deep Field Viewer.com" product-name="Deep Field Viewer" product-version="${version}">
+        <authenticode-sign />
+      </pe-file>
+    </directory>
+    <pe-file path="dfv_thumbs.dll" product-name="Deep Field Viewer" product-version="${version}">
+      <authenticode-sign />
+    </pe-file>
+    <directory path="arm64">
+      <pe-file path="dfv_thumbs.dll" product-name="Deep Field Viewer" product-version="${version}">
         <authenticode-sign />
       </pe-file>
     </directory>

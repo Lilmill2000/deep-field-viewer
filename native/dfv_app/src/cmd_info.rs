@@ -1,18 +1,20 @@
 //! `dfv_app info <in> [--json]` (PHASE2_DESIGN §7.2): what the picture is,
 //! from `Store::facts` (headers; nothing is decoded), whatever its size.
 
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use dfv_engine::colour::profile_name;
 use dfv_engine::how::Count;
-use dfv_engine::tiff::pages::{sizes, Alike};
-use dfv_engine::{Doing, Header, Kind, Store};
+use dfv_engine::tiff::pages::Alike;
+use dfv_engine::{Doing, Header, Store};
 
 use crate::args::Info;
 use crate::cmd_decode::{cancel_asked, failure, name_of, put_error};
 use crate::trace::{ms, Trace};
 use crate::{json, words, EXIT_CANCELLED, EXIT_DONE};
+
+use dfv_jobs::info::{json_line, pages, runs};
 
 /// `{n:,}`: digits in threes, with commas.
 pub fn grouped(n: u64) -> String {
@@ -58,29 +60,6 @@ pub fn py_g(x: f64) -> String {
 /// The kind as messages name it (`formats._NAMES`), else the engine's name.
 fn kind_name(h: &Header) -> &'static str {
     h.kind.display_name().unwrap_or(h.kind.as_str())
-}
-
-/// How many pages a file has, and the sizes of them where there are several.
-fn pages(h: &Header) -> (Count, Vec<Alike>) {
-    /// (100,000 pages that the PC has not read lately take ten times as long.)
-    const LOOK: Duration = Duration::from_secs(2);
-    let open = Count { pages: h.pages, more: h.more_pages };
-    if h.kind != Kind::Tiff || !(open.more || open.pages > 1) {
-        return (open, Vec::new());
-    }
-    // (Opened a moment ago: what can't be read now has gone since.)
-    let (sizes, count) = sizes(&h.file, LOOK).unwrap_or((Vec::new(), open));
-    (count, if count.pages > 1 { sizes } else { Vec::new() })
-}
-
-/// Runs of pages of one size: the first and the last of each, from 1.
-fn runs(pages: &[Alike]) -> impl Iterator<Item = (u32, u32, &Alike)> {
-    let mut last = 0;
-    pages.iter().map(move |alike| {
-        let first = last + 1;
-        last += alike.pages;
-        (first, last, alike)
-    })
 }
 
 /// How many pages there are, and how large they are, in a line.
@@ -140,32 +119,11 @@ fn plain(h: &Header, (count, pages): (Count, &[Alike]), profile: &Result<Option<
     lines.join("\n")
 }
 
-/// The `--json` object of §7.2.
-fn json_line(h: &Header, (count, pages): (Count, &[Alike]), profile: &Result<Option<String>, dfv_engine::Error>) -> String {
+/// The `--json` object, begun.
+fn with_path(path: &Path) -> json::Obj {
     let mut o = json::Obj::new();
-    o.put("path", json::str(&h.path.to_string_lossy()))
-        .put("kind", json::str(h.kind.as_str()))
-        .put("width", h.width.to_string())
-        .put("height", h.height.to_string())
-        .put("bits", h.bits.to_string())
-        .put("grey", h.grey.to_string())
-        .put("ppi", json::float(h.ppi))
-        .put("icc_len", h.icc.as_ref().map_or("null".into(), |i| i.len().to_string()))
-        .put("profile", json::opt_str(profile.as_ref().ok().and_then(|p| p.as_deref())))
-        .put("turn", h.turn.to_string())
-        .put("how", json::str(&h.how))
-        .put("streamable", h.streamable.to_string())
-        .put("pages", count.pages.to_string());
-    if count.more {
-        o.put("more_pages", "true".into());
-    }
-    if count.pages > 1 {
-        let sizes: Vec<String> = runs(pages)
-            .map(|(first, last, a)| format!("{{\"from\":{first},\"to\":{last},\"width\":{},\"height\":{}}}", a.width, a.height))
-            .collect();
-        o.put("page_sizes", format!("[{}]", sizes.join(",")));
-    }
-    o.line()
+    o.put("path", json::str(&path.to_string_lossy()));
+    o
 }
 
 pub fn run(i: &Info, trace: &mut Trace) -> i32 {
@@ -183,8 +141,7 @@ pub fn run(i: &Info, trace: &mut Trace) -> i32 {
         Err(e) => {
             let f = failure(&e, Doing::Open, &name_of(&input));
             if i.json {
-                let mut o = json::Obj::new();
-                o.put("path", json::str(&input.to_string_lossy()));
+                let mut o = with_path(&input);
                 put_error(&mut o, &e, Doing::Open, &f);
                 crate::say(&o.line());
             }
@@ -200,7 +157,7 @@ pub fn run(i: &Info, trace: &mut Trace) -> i32 {
     let profile = profile_name(h.icc.as_deref());
     let (count, sizes) = pages(h);
     let pages = (count, &sizes[..]);
-    crate::say(&if i.json { json_line(h, pages, &profile) } else { plain(h, pages, &profile) });
+    crate::say(&if i.json { json_line(with_path(&h.path), h, pages, &profile) } else { plain(h, pages, &profile) });
     EXIT_DONE
 }
 

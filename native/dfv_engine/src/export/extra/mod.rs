@@ -35,11 +35,13 @@ use std::fs::File;
 use std::io::{self, Seek, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicI32;
+use std::sync::{Mutex, PoisonError};
 
 use super::formats::{self, SaveFormat};
 use super::geometry::View;
 use super::{jpeg, target, NotYet, Refusal, WRITERS};
 use crate::error::Error;
+use crate::messages;
 use crate::meta::Meta;
 use crate::rich::Picture;
 use crate::room::Buffered;
@@ -68,6 +70,8 @@ pub struct Page<'a> {
     pub ppi: f64,
     /// 1 to 100 on the scale all formats share (`formats::Q_KNOTS`).
     pub quality: i64,
+    /// It is the encoder's own number instead (`Request::own_quality`).
+    pub own_quality: bool,
     pub lossless: bool,
     /// Ready to be put in (`Meta::for_saving`), for a format that `keeps` it.
     pub meta: &'a Meta,
@@ -88,6 +92,7 @@ impl<'a> Page<'a> {
             icc: None,
             ppi: 96.0,
             quality: 90,
+            own_quality: false,
             lossless: false,
             meta: &NOTHING,
             threads: 1,
@@ -286,6 +291,22 @@ pub fn ready(key: &str) -> bool {
 pub fn save(part: &Path, key: &'static str, page: &Page) -> Result<(), Refusal> {
     let Some(write) = of(key).filter(|r| r.ready).and_then(|r| r.write) else { return Err(not_yet(key)) };
     write_part(part, |out| write(page, out))
+}
+
+/// The same into memory: `held` is the file then.
+pub(super) fn save_in_memory(held: &Mutex<Vec<u8>>, key: &'static str, page: &Page) -> Result<(), Refusal> {
+    let Some(write) = of(key).filter(|r| r.ready).and_then(|r| r.write) else { return Err(not_yet(key)) };
+    let about = match page.pixels {
+        Pixels::Plain(view) => view.w as usize * view.h as usize * 3,
+        Pixels::Rich(picture) => picture.samples.bytes().len(),
+    };
+    // (Asked for at once: a `Vec` that grows ends the program when it is refused.)
+    let mut file = Vec::new();
+    file.try_reserve_exact(about + (1 << 16)).map_err(|_| Refusal::Words(Error::memory(messages::NO_MEMORY_SAVE)))?;
+    let mut out = io::Cursor::new(file);
+    write(page, &mut out)?;
+    *held.lock().unwrap_or_else(PoisonError::into_inner) = out.into_inner();
+    Ok(())
 }
 
 /// What `write` writes, as the `.part` file: gone after a failure.

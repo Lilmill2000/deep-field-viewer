@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use dfv_core::api::CoreError;
 
-use super::geometry::{axis_crop_pixels, is_level, resized_plan, View};
+use super::geometry::{axis_crop_pixels, is_level, resized_plan, smaller_plan, View};
 use super::jpeg::Stop;
 use super::made::Whole;
 use super::progress::Stage;
@@ -286,7 +286,8 @@ pub(super) fn try_follow(
     if !is_level(s.angle) || s.convert {
         return None;
     }
-    let crop = axis_crop_pixels(s.b, h.width, h.height);
+    let held = (h.width, h.height);
+    let mut crop = axis_crop_pixels(s.b, held.0, held.1);
     // (WebP's encoder has the rows of a picture with loss as they land, so it
     // holds all it takes while the load holds its own. The others' memory comes
     // after that, or is small beside it: PHASE6_DESIGN 9.5, note of N4.)
@@ -300,7 +301,11 @@ pub(super) fn try_follow(
         None
     } else {
         // (On one thread, or once they are all there, its rows are made as well all at once.)
-        let plan = resized_plan(crop.2, crop.3, s.out_w, s.out_h, req.linear);
+        let plan;
+        (crop, plan) = match h.full {
+            None => (crop, resized_plan(crop.2, crop.3, s.out_w, s.out_h, req.linear)),
+            Some(_) => smaller_plan(s.b, held, (s.out_w, s.out_h), req.linear),
+        };
         let large = h.width as u64 * h.height as u64 >= LARGE;
         let call = plan.resize.filter(|_| plan.affine.is_none() && req.threads > 1 && large && !status.done())?;
         Some(Smaller::new(&call)?)

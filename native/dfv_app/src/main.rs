@@ -1,7 +1,7 @@
 //! `dfv_app.exe`: Deep Field Viewer, native. Started with nothing, or with one
 //! lone file name, it is the viewer window (PHASE3_DESIGN.md §2.1); anything
 //! else is the command line of PHASE2_DESIGN.md: `convert`, `decode --raw`,
-//! `info`, `formats`.
+//! `info`, `formats`, `thumbnails`.
 //!
 //! A Windows-subsystem program, so that the viewer opens without a console
 //! window; `console::attach` gives the command line its output (§2.5). The
@@ -20,14 +20,12 @@ mod cmd_convert;
 mod cmd_decode;
 mod cmd_formats;
 mod cmd_info;
+mod cmd_thumbnails;
 mod console;
 mod files;
 mod find;
-mod gate;
-mod json;
 mod names;
 mod shared;
-mod trace;
 #[cfg(test)]
 #[path = "../../dfv_engine/tests/common/tries.rs"]
 mod tries;
@@ -40,6 +38,8 @@ use std::io::Write;
 
 use args::Command;
 use dfv_engine::Budget;
+use dfv_jobs::exit::{EXIT_CANCELLED, EXIT_DONE, EXIT_FAILED, EXIT_USAGE};
+use dfv_jobs::{gate, json, trace};
 
 /// Memory that isn't there: large requests are refused, small ones never (PHASE6_DESIGN 3).
 /// (The unit tests on Linux and macOS have the one of dfv_engine/tests/common/job_linux.rs, which asks this one.)
@@ -58,11 +58,6 @@ static BEFORE_RUST: extern "C" fn() = dfv_engine::sys::before_rust;
 #[link_section = ".ctors.65535"]
 static BEFORE_RUST: extern "C" fn() = dfv_engine::sys::before_rust;
 
-pub const EXIT_DONE: i32 = 0;
-pub const EXIT_FAILED: i32 = 1;
-pub const EXIT_USAGE: i32 = 2;
-pub const EXIT_NOT_YET: i32 = 3;
-pub const EXIT_CANCELLED: i32 = 4;
 #[cfg(unix)]
 pub const EXIT_NO_WINDOW: i32 = 5;
 
@@ -111,6 +106,7 @@ fn run(trace: &mut trace::Trace, args: Vec<std::ffi::OsString>) -> i32 {
         Ok(Command::Decode(d)) => traced("decode", d.trace, trace, |t| cmd_decode::run(&d, t)),
         Ok(Command::Info(i)) => traced("info", i.trace, trace, |t| cmd_info::run(&i, t)),
         Ok(Command::Formats { json }) => cmd_formats::run(json),
+        Ok(Command::Thumbnails(t)) => cmd_thumbnails::run(t.word, t.all_users, t.test_hive.as_deref()),
     }
 }
 

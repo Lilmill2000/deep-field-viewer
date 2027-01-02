@@ -378,6 +378,7 @@ dependencies = [
  "block2",
  "dfv_core",
  "dfv_engine",
+ "dfv_jobs",
  "harfrust",
  "libc",
  "objc2",
@@ -435,6 +436,45 @@ dependencies = [
  "windows 0.101.0",
  "zune-core 0.5.4",
  "zune-jpeg 0.5.15",
+]
+
+[[package]]
+name = "dfv_jobs"
+version = "0.1.0"
+dependencies = [
+ "dfv_engine",
+ "libc",
+ "windows 0.101.0",
+]
+
+[[package]]
+name = "dfv_lib"
+version = "1.0.0"
+dependencies = [
+ "dfv_engine",
+ "dfv_jobs",
+ "libc",
+]
+
+[[package]]
+name = "dfv_server"
+version = "1.0.0"
+dependencies = [
+ "dfv_core",
+ "dfv_engine",
+ "dfv_jobs",
+ "httparse",
+ "libc",
+]
+
+[[package]]
+name = "dfv_thumbs"
+version = "2.0.0"
+dependencies = [
+ "dfv_engine",
+ "dfv_jobs",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
 ]
 
 [[package]]
@@ -910,6 +950,12 @@ name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
+
+[[package]]
+name = "httparse"
+version = "1.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
 name = "image-webp"

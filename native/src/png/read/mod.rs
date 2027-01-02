@@ -523,7 +523,7 @@ unsafe fn decode_call(
 ///
 /// # Safety
 /// `path` must be NULL or a NUL-terminated string, `info` NULL or writable.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub unsafe extern "C" fn dfv_png_probe(path: *const c_char, info: *mut PngProbe) -> i32 {
     guard(|| probe(&Source::path(path)?, info))
 }
@@ -532,7 +532,7 @@ pub unsafe extern "C" fn dfv_png_probe(path: *const c_char, info: *mut PngProbe)
 ///
 /// # Safety
 /// `data` must be NULL or readable for `len` bytes, `info` NULL or writable.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub unsafe extern "C" fn dfv_png_probe_mem(data: *const u8, len: usize, info: *mut PngProbe) -> i32 {
     guard(|| probe(&Source::mem(data, len)?, info))
 }
@@ -569,7 +569,7 @@ pub unsafe extern "C" fn dfv_png_probe_mem(data: *const u8, len: usize, info: *m
 /// `path` must be NULL or a NUL-terminated string; `out` writable for
 /// `height` rows of `width` pixels, `stride` bytes apart; `cancel` and
 /// `rows_out` NULL or valid; `band` callable with `user`.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub unsafe extern "C" fn dfv_png_decode(
     path: *const c_char,
     out: *mut u8,
@@ -592,7 +592,7 @@ pub unsafe extern "C" fn dfv_png_decode(
 /// # Safety
 /// `data` must be NULL or readable for `len` bytes and unchanged during the
 /// call; otherwise as dfv_png_decode.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub unsafe extern "C" fn dfv_png_decode_mem(
     data: *const u8,
     len: usize,
@@ -643,7 +643,7 @@ pub(crate) unsafe fn decode_path(
 /// segment size of the one-thread decoder, 6 non-zero = do not verify chunk checksums, 7 what one thread
 /// inflates with on macOS: 1 our own loop, 2 the system's zlib, 8 who
 /// inflates: 1 the calling thread, 2 one pool thread, 3 the pool in pieces.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub extern "C" fn dfv_png_tune(key: i32, value: usize) {
     let knob = match key {
         0 => &TUNE_SEG,
@@ -663,7 +663,7 @@ pub extern "C" fn dfv_png_tune(key: i32, value: usize) {
 /// For tests and timing notes: how many pieces of the stream the pool's
 /// workers inflated ahead in the calling thread's last decode (0 when it ran
 /// on one thread, or when the stream gave them nowhere to start).
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub extern "C" fn dfv_png_decode_units() -> u64 {
     catch_unwind(|| LAST_UNITS.try_with(|u| u.get()).unwrap_or(0)).unwrap_or(0)
 }

@@ -112,6 +112,17 @@ fn pair(fast: &[u32; 1 << LOOK], idx: usize) -> Pair {
     (at + size2) as u64 | first << 8 | second << 32 | (used as u64) << 56
 }
 
+/// Bits looked up in one step of [`Bits::first`].
+const WALK: u32 = 12;
+
+/// What the next [`WALK`] bits say of a block's next AC coefficients, as many as have their
+/// codes in them: bits 0-4 the bits of all of them with their values, 22 at most; [`ENDS`];
+/// bits 8-13 how many places they are on. 0: a longer code, or a value of over 10 bits.
+type Steps = [u16; 1 << WALK];
+
+/// The block's end is the last of them.
+const ENDS: u16 = 0x80;
+
 /// The value that starts at the top of `bits`, `rest` 63 less the bits it has. No
 /// branch, as nobody can guess it.
 #[inline(always)]
@@ -178,6 +189,34 @@ impl Table {
         }
         self.two = Some(two);
         self
+    }
+
+    /// For who passes over the AC coefficients.
+    fn steps(&self) -> Box<Steps> {
+        let mut all = Box::new([0; 1 << WALK]);
+        for (i, step) in all.iter_mut().enumerate() {
+            let (mut used, mut on) = (0, 0);
+            while used < WALK {
+                let e = self.fast[((i << used) & ((1 << WALK) - 1)) >> (WALK - LOOK)];
+                let (code, size, places) = match ((e >> 20) & 15, (e >> 16) & 15) {
+                    _ if e & OTHER == 0 => (e >> 8 & 0xFF, e >> 16 & 0xFF, e >> 24),
+                    _ if e & 0xFF == 0 => break,
+                    (15, 0) => (e & 0xFF, 0, 16),
+                    (_, 0) => (e & 0xFF, 0, 0),
+                    _ => break,
+                };
+                // (The bits after the last of them are zeros put there.)
+                if used + code > WALK || on + places > 63 {
+                    break;
+                }
+                (used, on) = (used + code + size, on + places);
+                if places == 0 {
+                    used |= u32::from(ENDS);
+                }
+            }
+            *step = (on << 8 | used) as u16;
+        }
+        all
     }
 }
 
@@ -473,7 +512,11 @@ impl<'a> Bits<'a> {
             for _ in half as u32..2 {
                 let e = two[(hold >> (64 - LOOK)) as usize];
                 if e == 0 {
-                    k = by_self!(self.odd(ac, k, out))?;
+                    let value;
+                    (k, value) = by_self!(self.odd(ac, k))?;
+                    if k <= 63 {
+                        out[NATURAL[k] as usize] = value;
+                    }
                     if k >= 63 {
                         return Some(());
                     }
@@ -499,13 +542,69 @@ impl<'a> Bits<'a> {
         }
     }
 
+    /// [`Bits::block`] for who only wants the first coefficient: the others are passed over,
+    /// and what is wrong with them is found all the same. `steps`: `ac`'s.
+    #[inline(always)]
+    fn first(&mut self, dc: &Table, ac: &Table, steps: &Steps, pred: &mut i32) -> Option<i16> {
+        self.fill();
+        *pred = pred.wrapping_add(self.difference(dc)?);
+        let first = i16::try_from(*pred).ok()?;
+        // (In registers, as there.)
+        let Bits { mut pos, mut hold, mut n, .. } = *self;
+        let mut k = 0usize;
+        // (One step takes 22 bits at most. The DC has left 29.)
+        let mut half = true;
+        loop {
+            if !half {
+                let w = next8(self.data, pos);
+                if has_ff(w) {
+                    (self.pos, self.hold, self.n) = (pos, hold, n);
+                    self.fill_slow();
+                    (pos, hold, n) = (self.pos, self.hold, self.n);
+                } else {
+                    pos += ((63 - n) / 8) as usize;
+                    hold |= w >> (n & 63);
+                    n |= 56;
+                }
+            }
+            for _ in half as u32..2 {
+                let e = steps[(hold >> (64 - WALK)) as usize];
+                let (used, next) = (u32::from(e & 31), k + usize::from(e >> 8));
+                if e == 0 || e & ENDS != 0 || next >= 63 {
+                    let ends = e & ENDS != 0;
+                    if ends && next < 63 || !ends && next == 63 {
+                        (self.pos, self.hold, self.n) = (pos, hold << used, n - used);
+                        return Some(first);
+                    }
+                    // One by one: some of these may be the next block's.
+                    (self.pos, self.hold, self.n) = (pos, hold, n);
+                    k = self.odd(ac, k)?.0;
+                    if k >= 63 {
+                        return Some(first);
+                    }
+                    (pos, hold, n) = (self.pos, self.hold, self.n);
+                    break;
+                }
+                k = next;
+                hold <<= used;
+                n -= used;
+            }
+            half = false;
+        }
+    }
+
     /// A step of [`Bits::block`] from the place `k` on that its table doesn't have: the
-    /// next place ([`END`]: the block's end), none past the last. It may take 31 bits.
+    /// next place ([`END`]: the block's end), none past the last, and the value there. It may
+    /// take 31 bits.
     #[cold]
     #[inline(never)]
-    fn odd(&mut self, ac: &Table, k: usize, out: &mut [i16; 64]) -> Option<usize> {
+    fn odd(&mut self, ac: &Table, k: usize) -> Option<(usize, i16)> {
         self.fill();
         let e = ac.fast[self.peek()];
+        if e & OTHER == 0 {
+            let k = k + (e >> 24) as usize;
+            return (k <= 63).then(|| (k, self.value(e)));
+        }
         let rs = if e & 0xFF != 0 {
             self.skip(e & 0xFF);
             (e >> 16) as u8
@@ -515,14 +614,13 @@ impl<'a> Bits<'a> {
         let (run, size) = ((rs >> 4) as usize, (rs & 15) as u32);
         let k = k + run + 1;
         if size == 0 && run != 15 {
-            return Some(END);
+            return Some((END, 0));
         }
         if k > 63 {
             return None;
         }
         let bits = self.get(size);
-        out[NATURAL[k] as usize] = extend(bits, size) as i16;
-        Some(k)
+        Some((k, extend(bits, size) as i16))
     }
 
     /// The value after the code of `e` (an entry without [`OTHER`]), taken with
@@ -546,6 +644,17 @@ pub struct Scan {
     pub(super) restart: usize,
     /// Where the scan's data starts.
     pub(super) start: usize,
+    /// By frame index: of its blocks only the first coefficients are wanted.
+    firsts: [Option<Box<Steps>>; 4],
+}
+
+impl Scan {
+    /// Of the blocks of component `i` of the frame only the first coefficients are wanted: the
+    /// others are left as they were.
+    pub(crate) fn only_firsts(&mut self, i: usize) {
+        let ac = self.comps.iter().find(|c| c.0 == i).and_then(|c| self.ac[c.2].as_ref());
+        self.firsts[i] = ac.map(Table::steps);
+    }
 }
 
 /// The tables and the scan of the header ending at the first scan's data,
@@ -596,7 +705,7 @@ pub fn parse_scan(data: &[u8]) -> Option<Scan> {
                     }
                     out.push((index, d, a));
                 }
-                return Some(Scan { dc, ac, comps: out, restart, start: s.end });
+                return Some(Scan { dc, ac, comps: out, restart, start: s.end, firsts: Default::default() });
             }
             _ => {}
         }
@@ -678,12 +787,12 @@ pub(crate) fn decode_rows(
         return Err("the scan does not hold every component");
     }
     // Per scan component: frame index, tables, sampling.
-    let comps: Vec<(usize, &Table, &Table, usize, usize)> = scan
+    let comps: Vec<(usize, &Table, &Table, Option<&Steps>, usize, usize)> = scan
         .comps
         .iter()
         .map(|&(i, d, a)| {
             let k = &layout.components[i];
-            (i, scan.dc[d].as_ref().unwrap(), scan.ac[a].as_ref().unwrap(), k.h, k.v)
+            (i, scan.dc[d].as_ref().unwrap(), scan.ac[a].as_ref().unwrap(), scan.firsts[i].as_deref(), k.h, k.v)
         })
         .collect();
     let Walk { pos, hold, n: held, pad, marker, mut preds, mut todo } = *walk;
@@ -699,12 +808,16 @@ pub(crate) fn decode_rows(
             }
         }
         for j in 0..mcu_x {
-            for &(i, dc, ac, h, v) in &comps {
+            for &(i, dc, ac, steps, h, v) in &comps {
                 let buf = &mut *out[i];
                 for vs in 0..v {
                     for hs in 0..h {
                         let at = ((vs * h * mcu_x) + j * h + hs) * 64;
                         let block: &mut [i16; 64] = (&mut buf[at..at + 64]).try_into().unwrap();
+                        if let Some(steps) = steps {
+                            block[0] = bits.first(dc, ac, steps, &mut preds[i]).ok_or("the scan's data is damaged")?;
+                            continue;
+                        }
                         block.fill(0);
                         bits.block(dc, ac, &mut preds[i], block).ok_or("the scan's data is damaged")?;
                     }
@@ -951,6 +1064,7 @@ mod tests {
                 _ => (d.next(1 + ends / 8) << 4) as u8 | (1 + d.next(5)) as u8,
             });
             let ac = ac.paired();
+            let steps = ac.steps();
             let mut data = Vec::new();
             for _ in 0..d.next(400) {
                 let b = if d.next(30) == 0 { 0xFF } else { d.next(256) as u8 };
@@ -969,13 +1083,17 @@ mod tests {
             let mut preds = (0, 0);
             loop {
                 let (mut a, mut b) = ([0i16; 64], [0i16; 64]);
+                let (mut less, mut pred) = (bits.clone(), preds.1);
                 let (want, got) = (slow.block(&mut preds.0, &mut a), bits.block(&dc, &ac, &mut preds.1, &mut b));
                 let over = slow.at > slow.bits.len();
                 assert_eq!(want, got, "round {round}");
+                // The same with the first coefficient alone.
+                assert_eq!(less.first(&dc, &ac, &steps, &mut pred), want.map(|()| a[0]), "round {round}");
                 met[if want.is_none() { 2 } else { (a[63] != 0) as usize }] += 1;
                 if want.is_none() {
                     break;
                 }
+                assert_eq!(less.at_bit(), bits.at_bit(), "round {round}");
                 assert!(a == b && preds.0 == preds.1, "round {round}, bit {}: {a:?} {b:?}", slow.at);
                 assert_eq!(over, bits.overread(), "round {round}");
                 if over {
@@ -985,6 +1103,15 @@ mod tests {
             }
         }
         assert!(met.iter().all(|&n| n > if cfg!(debug_assertions) { 20 } else { 200 }), "{met:?}");
+    }
+
+    impl Bits<'_> {
+        /// Where it stands: the same for two that were filled at other places before.
+        fn at_bit(&self) -> (usize, u32, u32) {
+            let mut all = self.clone();
+            all.fill();
+            (all.pos, all.n, all.pad)
+        }
     }
 
     /// The bytes that are in the data from `at` on, up to a marker (`met`: it is there).

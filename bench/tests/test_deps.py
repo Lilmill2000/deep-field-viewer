@@ -227,9 +227,9 @@ def test_the_notices_name_the_holders_of_libjpeg_turbos_simd_code():
 
 def test_what_can_throw_in_libjxl_is_guarded():
     # libjxl throws std::bad_alloc through its C functions, which ends a Rust program: jxl_shim.cc stops it. These
-    # cannot throw: they return a constant, set plain fields, or destroy.
+    # cannot throw: they return a constant, set plain fields, reckon with numbers, or destroy.
     plain = {"JxlDecoderVersion", "JxlDecoderDestroy", "JxlDecoderCloseInput", "JxlEncoderVersion", "JxlEncoderDestroy", "JxlEncoderGetError",
-             "JxlEncoderCloseInput", "JxlEncoderInitBasicInfo", "JxlColorEncodingSetToSRGB", "JxlDecoderGetFrameHeader"}
+             "JxlEncoderCloseInput", "JxlEncoderInitBasicInfo", "JxlEncoderDistanceFromQuality", "JxlColorEncodingSetToSRGB", "JxlDecoderGetFrameHeader"}
     clib = THIRD_PARTY.parent / "dfv_engine" / "src" / "clib"
     bound = re.findall(r'(?:#\[link_name = "(\w+)"\]\s+)?(?:pub )?fn (Jxl\w+)\(', (clib / "jxl.rs").read_text(encoding="utf-8"))
     assert len(bound) > 20

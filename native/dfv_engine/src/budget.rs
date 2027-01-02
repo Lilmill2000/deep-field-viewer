@@ -380,6 +380,9 @@ pub fn png_size_impossible_head(head: &[u8], size: u64) -> Option<(u32, u32)> {
 /// formats.py:2110-2123). Only the first 26 bytes are read. `file` is the
 /// name to open (Header::file); errors are put in the first look's words.
 pub fn png_size_impossible(file: &Path) -> Result<Option<(u32, u32)>, Error> {
+    if let Some(data) = crate::lent::of(file) {
+        return Ok(png_size_impossible_head(&data[..data.len().min(26)], data.len() as u64));
+    }
     let mut fh = File::open(file).map_err(|e| open_failed(&e, file))?;
     let head = read_up_to(&mut fh, 26, file)?;
     let size = fh.metadata().map_err(|e| open_failed(&e, file))?.len();

@@ -1,0 +1,22 @@
+# dfv-server for one user's own programs: no port, a socket in the folder of their session
+# (/run/user/<number>/dfv-server.sock), which nobody else can open.
+[Unit]
+Description=Deep Field engine: pictures for your other programs
+Documentation=https://github.com/Lilmill2000/deep-field-viewer/blob/main/docs/SERVER.md
+
+[Service]
+ExecStart=%h/.local/bin/dfv-server --socket %t/dfv-server.sock
+StateDirectory=dfv-server
+StateDirectoryMode=0700
+Restart=on-failure
+MemoryMax=2G
+MemorySwapMax=0
+OOMPolicy=continue
+TasksMax=512
+LimitCORE=0
+TimeoutStopSec=15
+KillMode=mixed
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

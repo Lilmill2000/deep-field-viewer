@@ -243,6 +243,7 @@ fn no_words_of_windows_on_other_systems() {
     all.extend(texts("../src"));
     // (The viewer's words are its own item's: PHASE6_DESIGN 4.)
     all.extend(texts("../dfv_app/src").into_iter().filter(|(n, _)| !n.contains("/viewer/")));
+    all.extend(texts("../dfv_jobs/src"));
     assert!(all.iter().any(|(n, _)| n.ends_with("cmd_convert.rs")) && all.len() > 130, "{} files", all.len());
     let out = windows_words(&all, &whole);
     assert!(out.is_empty(), "shown on Linux and macOS too:\n{}", out.join("\n"));

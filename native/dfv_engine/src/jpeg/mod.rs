@@ -8,6 +8,7 @@ pub mod huffman;
 pub mod parallel;
 pub mod progressive;
 pub mod rare;
+pub(crate) mod scaled;
 pub mod segments;
 pub(crate) mod spread;
 mod tail;

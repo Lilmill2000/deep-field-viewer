@@ -309,7 +309,8 @@ pub(crate) fn plan(path: &Path, kind: Kind, budget: Budget, asked: bool) -> Resu
     // (One that packs better than 512 to 1 comes here when its own reader has said
     // TooBig. AVIF and HEIC make even areas smaller than that.)
     let most = if matches!(kind, Kind::Avif | Kind::Heif) { 1 << 13 } else { 512 };
-    if !asked && std::fs::metadata(&header.file).map_or(0, |m| m.len()).saturating_mul(most) < budget.ram / 4 {
+    let size = || crate::lent::of(&header.file).map(|data| data.len() as u64).or_else(|| Some(std::fs::metadata(&header.file).ok()?.len()));
+    if !asked && size().unwrap_or(0).saturating_mul(most) < budget.ram / 4 {
         return Ok(None);
     }
     let data = match Mapped::open(&header.file, budget.ram, "picture") {

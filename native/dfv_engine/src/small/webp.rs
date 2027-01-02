@@ -60,6 +60,8 @@ use image_webp::dfv::{self, Above, Filter, MbInfo, Opacity, Parser, Parts, Pixel
 use crate::anim::{self, After, Alpha, Canvas, Info, Rect, Shown};
 use crate::budget::Budget;
 use crate::error::{Error, ErrorKind};
+use crate::how;
+use crate::jpeg::scaled::Smaller;
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::paths;
@@ -631,11 +633,24 @@ pub(crate) fn plan_webp(path: &Path, budget: Budget) -> Result<Option<(Header, P
     let d = demux(&data).ok_or_else(|| cant_open(path, &data))?;
     let (turn, icc, alpha) = first_look(&data, &d);
     let more = alpha.then_some(More { alpha, bits: 8, brightened: false, measured: Some(false) });
-    let header = Header { alpha, more, moves: d.animated && d.frames > 1, ..header_for(path, d.width, d.height, turn, icc) };
+    let mut header = Header { alpha, more, moves: d.animated && d.frames > 1, ..header_for(path, d.width, d.height, turn, icc) };
+    let small = if d.animated || d.first.lossless || alpha { 1 } else { make_smaller(&mut header, budget) };
     let scratch = scratch(&d);
     whole_fits(&header, scratch, budget)?;
     let opaque = header.opaque.clone();
-    Ok(Some((header, Plan::Whole { decode: Box::new(WholeWebp { data, d, turn, alpha, opaque }), scratch })))
+    Ok(Some((header, Plan::Whole { decode: Box::new(WholeWebp { data, d, turn, alpha, opaque, small }), scratch })))
+}
+
+/// How many of its pixels each way, 8, 4 or 2, a lossy picture is read as one of, where a
+/// smaller one will do (`How::enough`, by `jpeg::scaled`'s rule): `header` is that one's then.
+/// 1: it is read whole. (Its data are gone through in the same way, so what is wrong with
+/// them is found as ever.)
+fn make_smaller(header: &mut Header, budget: Budget) -> usize {
+    let own = (header.width, header.height);
+    let Some(eighths) = Smaller::of(&how::asked(), None, budget).and_then(|s| s.eighths(own, &[1, 2, 4])) else { return 1 };
+    header.read_at(eighths);
+    header.how = format!("{HOW}, 1/{} of its size", 8 / eighths);
+    8 / eighths as usize
 }
 
 /// A WebP's first frame, decoded at load into the frame (stored way up).
@@ -646,6 +661,8 @@ pub(crate) struct WholeWebp {
     /// Some of it may be seen through.
     alpha: bool,
     opaque: Opaque,
+    /// `make_smaller`
+    small: usize,
 }
 
 /// `RowsDone` that is told nothing.
@@ -666,7 +683,7 @@ impl WholeWebp {
     fn decode_into(&self, out: &mut [u8], cancel: &AtomicI32, workers: usize, rows: &dyn RowsDone) -> Result<(), Error> {
         let d = &self.d;
         let (cw, ch) = (d.width as usize, d.height as usize);
-        if out.len() != cw * ch * 3 {
+        if out.len() != cw.div_ceil(self.small) * ch.div_ceil(self.small) * 3 {
             return Err(Error::internal("the WebP and the frame differ in size"));
         }
         let f = &d.first;
@@ -699,7 +716,8 @@ impl WholeWebp {
             if alpha.is_none() {
                 self.opaque.tell();
             }
-            return decode_vp8(data, out, alpha.as_deref(), cancel, workers, &|upto| rows.rows_done(upto as u32));
+            let lay = if self.small > 1 { Lay::Small(self.small) } else { Lay::Page(alpha.as_deref()) };
+            return decode_vp8_into(data, out, lay, cancel, workers, &|upto| rows.rows_done(upto as u32));
         }
         // An animation's page 0: the first frame's RGBA at its offset on a
         // transparent canvas, laid on PAGE (outside the frame: PAGE).
@@ -1127,6 +1145,8 @@ enum Lay<'a> {
     Page(Option<&'a [u8]>),
     /// Into the canvas of an animation: its rows that the frame covers.
     Canvas(&'a Laid<'a>),
+    /// RGB, rows packed, a pixel for so many each way (8, 4 or 2).
+    Small(usize),
 }
 
 impl Lay<'_> {
@@ -1135,6 +1155,15 @@ impl Lay<'_> {
         match self {
             Lay::Page(_) => w * 3,
             Lay::Canvas(laid) => laid.cw * 4,
+            Lay::Small(n) => w.div_ceil(*n) * 3,
+        }
+    }
+
+    /// Rows of `out` for `rows` of the frame.
+    fn rows(&self, rows: usize) -> usize {
+        match self {
+            Lay::Small(n) => rows.div_ceil(*n),
+            _ => rows,
         }
     }
 }
@@ -1146,6 +1175,9 @@ impl Lay<'_> {
 /// Rows r - 1 (if any), r and r + 1 (if any) are through stage two, and
 /// nothing writes the bytes read (`Slot`'s rules).
 unsafe fn rgb_rows<'s>(g: &Geo, r: usize, slot: impl Fn(usize) -> &'s Slot, out: &mut [u8], lay: Lay) {
+    if let Lay::Small(n) = lay {
+        return small_rows(g, r, slot(r), out, n);
+    }
     let (w, h) = (g.w, g.h);
     let cwr = w.div_ceil(2);
     let chroma = |c: usize| {
@@ -1181,11 +1213,73 @@ unsafe fn rgb_rows<'s>(g: &Geo, r: usize, slot: impl Fn(usize) -> &'s Slot, out:
                 }
                 continue;
             }
+            Lay::Small(_) => return,
         };
         dfv::rgb_row(luma, u1, v1, u2, v2, line);
         if let Some(a) = alpha {
             lay_on_page(line, &a[yy * w..(yy + 1) * w]);
         }
+    }
+}
+
+/// `rgb_rows` of a smaller picture: a pixel for `n` each way, of their means. (Colours that are
+/// halved in the file need no doubling then.)
+///
+/// # Safety
+/// As `rgb_rows`.
+unsafe fn small_rows(g: &Geo, r: usize, s: &Slot, out: &mut [u8], n: usize) {
+    let w = g.w.div_ceil(n);
+    let (mut sums, mut planes) = (vec![0u16; g.w], vec![0u8; 3 * w]);
+    for (j, line) in out.chunks_exact_mut(3 * w).enumerate() {
+        for (p, out) in planes.chunks_exact_mut(w).enumerate() {
+            // (Only what is inside of the picture.)
+            let (n, wide, high) = if p == 0 { (n, g.w, g.h) } else { (n / 2, g.w.div_ceil(2), g.h.div_ceil(2)) };
+            let (from, there) = (j * n, high - r * if p == 0 { 16 } else { 8 });
+            means(n, (from..there.min(from + n)).map(|k| s.row(g, p, k, 0, wide)), &mut sums[..wide], out);
+        }
+        let (y, uv) = planes.split_at(w);
+        let (u, v) = uv.split_at(w);
+        dfv::rgb_each(y, u, v, line);
+    }
+}
+
+/// The means of `rows`, `n` samples across each.
+fn means<'r>(n: usize, mut rows: impl ExactSizeIterator<Item = &'r [u8]>, sums: &mut [u16], out: &mut [u8]) {
+    let high = rows.len();
+    if n == 1 {
+        return rows.by_ref().for_each(|row| out.copy_from_slice(row));
+    }
+    sums.fill(0);
+    for row in rows {
+        for (sum, &v) in sums.iter_mut().zip(row) {
+            *sum += u16::from(v);
+        }
+    }
+    match n {
+        2 => across::<2>(sums, high, out),
+        4 => across::<4>(sums, high, out),
+        _ => across::<8>(sums, high, out),
+    }
+}
+
+/// The means of `N` sums each (the last one's of what is left), each sum one of `high` samples.
+#[inline(always)]
+fn across<const N: usize>(sums: &[u16], high: usize, out: &mut [u8]) {
+    let (whole, rest) = sums.as_chunks::<N>();
+    let mean = |sums: &[u16]| {
+        let n = (sums.len() * high) as u32;
+        ((sums.iter().map(|&s| u32::from(s)).sum::<u32>() + n / 2) / n) as u8
+    };
+    if (N * high).is_power_of_two() {
+        let (half, shift) = ((N * high / 2) as u16, (N * high).trailing_zeros());
+        for (out, sums) in out.iter_mut().zip(whole) {
+            *out = ((sums.iter().sum::<u16>() + half) >> shift) as u8;
+        }
+    } else {
+        out.iter_mut().zip(whole).for_each(|(out, sums)| *out = mean(sums));
+    }
+    if let (false, Some(last)) = (rest.is_empty(), out.last_mut()) {
+        *last = mean(rest);
     }
 }
 
@@ -1354,7 +1448,7 @@ impl Shared<'_> {
         if s.rgb_upto != before {
             if s.failed.is_none() {
                 // (Under the lock, so the calls come in order.)
-                (self.rows_done)((16 * s.rgb_upto).min(self.g.h));
+                (self.rows_done)(self.lay.rows((16 * s.rgb_upto).min(self.g.h)));
             }
             drop(s);
             self.freed.notify_one();
@@ -1546,7 +1640,7 @@ impl Alone {
 
     fn whole(g: &Geo, parser: &mut Parser, out: &mut [u8], lay: Lay, cancel: &AtomicI32, rows_done: &dyn Fn(usize)) -> Result<(), Error> {
         let mut alone = Alone::new(g, Vec::new())?;
-        let mut out = out.chunks_mut(16 * lay.stride(g.w)).enumerate();
+        let mut out = out.chunks_mut(lay.rows(16) * lay.stride(g.w)).enumerate();
         for y in 0..=g.mb_h {
             if cancel.load(Ordering::Relaxed) != 0 {
                 return Err(Error::cancelled());
@@ -1557,7 +1651,7 @@ impl Alone {
             if y > 0 {
                 let Some((r, out)) = out.next() else { break };
                 alone.rgb(g, r, out, lay);
-                rows_done((16 * y).min(g.h));
+                rows_done(lay.rows((16 * y).min(g.h)));
             }
         }
         if cancel.load(Ordering::Acquire) != 0 { Err(Error::cancelled()) } else { Ok(()) }
@@ -1594,8 +1688,9 @@ fn decode_vp8_into(
         Lay::Page(alpha) => (lay.stride(g.w), alpha),
         Lay::Canvas(laid) if (laid.at.w as usize, laid.at.h as usize) == (g.w, g.h) => (lay.stride(g.w), laid.alpha),
         Lay::Canvas(_) => return Err(cant_read()),
+        Lay::Small(_) => (lay.stride(g.w), None),
     };
-    if g.w == 0 || g.h == 0 || out.len() != g.h * stride || alpha.is_some_and(|a| a.len() < g.w * g.h) {
+    if g.w == 0 || g.h == 0 || out.len() != lay.rows(g.h) * stride || alpha.is_some_and(|a| a.len() < g.w * g.h) {
         return Err(cant_read());
     }
     let (most, slots) = g.threads();
@@ -1621,7 +1716,7 @@ fn decode_vp8_into(
         waiter: (0..g.mb_h).map(|_| Mutex::new(None)).collect(),
         stop: AtomicBool::new(false),
         cancel,
-        chunks: out.chunks_mut(16 * stride).map(|c| Mutex::new(Some(c))).collect(),
+        chunks: out.chunks_mut(lay.rows(16) * stride).map(|c| Mutex::new(Some(c))).collect(),
         lay,
         rows_done,
     };
@@ -2241,11 +2336,30 @@ mod tests {
         let file = fixture(name);
         let d = demux(&file).unwrap();
         assert!(d.alpha_flag && d.first.alpha.is_some());
-        let whole = WholeWebp { data: Mapped::from_vec(file), d, turn: 1, alpha: false, opaque: Opaque::default() };
+        let whole = WholeWebp { data: Mapped::from_vec(file), d, turn: 1, alpha: false, opaque: Opaque::default(), small: 1 };
         for workers in [1, 2, 8] {
             let mut out = vec![0u8; 16 * 300 * 3];
             whole.decode(&mut out, &AtomicI32::new(0), workers).unwrap();
             assert!(out == python_rgb(name), "{name}: {workers} workers");
+        }
+    }
+
+    /// Each mean is that of what there is for it, rounded: also of a part of a square.
+    #[test]
+    fn means_of_every_square() {
+        let mixed: Vec<u8> = (0..40 * 8).map(|i: usize| if i % 7 == 0 { 255 } else { (i * 7919 % 256) as u8 }).collect();
+        let white = vec![255u8; 40 * 8];
+        for (n, high, px) in [1usize, 2, 4, 8].iter().flat_map(|&n| (1..=n).flat_map(move |high| [(n, high, false), (n, high, true)])) {
+            let px = if px { &white } else { &mixed };
+            for wide in 1..=40usize {
+                let mut out = vec![0; wide.div_ceil(n)];
+                means(n, px.chunks(40).take(high).map(|row| &row[..wide]), &mut vec![7; wide], &mut out);
+                for (i, &got) in out.iter().enumerate() {
+                    let all: Vec<u32> = (0..high).flat_map(|y| (i * n..wide.min(i * n + n)).map(move |x| (x, y))).map(|(x, y)| px[y * 40 + x].into()).collect();
+                    let n = all.len() as u32;
+                    assert_eq!(u32::from(got), (all.iter().sum::<u32>() + n / 2) / n, "{i} of {wide} x {high}");
+                }
+            }
         }
     }
 
@@ -2279,7 +2393,7 @@ mod tests {
         ] {
             let d = demux(&f).unwrap();
             assert_eq!(d.alpha_flag, flag);
-            let whole = WholeWebp { data: Mapped::from_vec(f), d, turn: 1, alpha: false, opaque: Opaque::default() };
+            let whole = WholeWebp { data: Mapped::from_vec(f), d, turn: 1, alpha: false, opaque: Opaque::default(), small: 1 };
             let mut out = vec![0u8; (w * h * 3) as usize];
             whole.decode(&mut out, &AtomicI32::new(0), 2).unwrap();
             assert!(&out == want, "alpha flag {flag}");
@@ -2583,7 +2697,7 @@ mod tests {
         let anim = chunk(b"ANIM", &[0; 6]);
         let f = riff(&[vp8x(0x02, 80, 60), anim, anmf(6, 4, 61, 45, &vp8)].concat());
         let d = demux(&f).unwrap();
-        let whole = WholeWebp { data: Mapped::from_vec(f), d, turn: 1, alpha: false, opaque: Opaque::default() };
+        let whole = WholeWebp { data: Mapped::from_vec(f), d, turn: 1, alpha: false, opaque: Opaque::default(), small: 1 };
         let mut out = vec![0u8; 80 * 60 * 3];
         whole.decode(&mut out, &AtomicI32::new(0), 4).unwrap();
         let (_, _, want) = dfv::reference_rgb(&image).unwrap();

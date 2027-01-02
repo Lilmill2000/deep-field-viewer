@@ -1,0 +1,38 @@
+[package]
+name = "dfv_thumbs"
+version = "2.0.0"
+edition = "2021"
+license = "MIT"
+description = "Deep Field Viewer: pictures of files for the Windows Explorer (docs/EXPLORER_THUMBNAILS.md)"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+# dfv_engine's: `cargo build -p dfv_thumbs --features bundled-hevc`.
+bundled-hevc = ["dfv_engine/bundled-hevc"]
+
+# For Windows only; elsewhere it is an empty library.
+[target.'cfg(windows)'.dependencies]
+dfv_jobs = { path = "../dfv_jobs" }
+dfv_engine = { path = "../dfv_engine" }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "=0.101.0"            # dfv_engine's
+default-features = false
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",               # CreateDIBSection
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",                 # IClassFactory, IStream
+    "Win32_System_LibraryLoader",       # the DLL's own path
+    "Win32_System_Threading",
+    "Win32_UI_Shell",                   # IThumbnailProvider
+    "Win32_UI_Shell_PropertiesSystem",  # IInitializeWithStream
+]
+
+[target.'cfg(windows)'.dependencies.windows-core]
+version = "=0.101.0"            # windows' own
+default-features = false
+features = ["proc-macros"]      # `implement`: an object of one's own, for COM

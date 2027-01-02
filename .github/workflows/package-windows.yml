@@ -148,7 +148,8 @@ jobs:
           Remove-Item build\dist -Recurse -Force
           Move-Item build\dist-signed build\dist
           foreach ($name in 'Deep Field Viewer\Deep Field Viewer.exe', 'Deep Field Viewer\Deep Field Viewer.com',
-                            'arm64\Deep Field Viewer\Deep Field Viewer.exe', 'arm64\Deep Field Viewer\Deep Field Viewer.com') {
+                            'arm64\Deep Field Viewer\Deep Field Viewer.exe', 'arm64\Deep Field Viewer\Deep Field Viewer.com',
+                            'dfv_thumbs.dll', 'arm64\dfv_thumbs.dll') {
             $sig = Get-AuthenticodeSignature "build\dist\$name"
             "${name}: $($sig.Status) by $($sig.SignerCertificate.Subject)"
             if ($sig.Status -ne 'Valid') { throw "$name did not come back signed" }
@@ -156,6 +157,8 @@ jobs:
 
       - name: Build the installer and the zips
         run: packaging\build.ps1 -Stage package -Python (Get-Command python).Source
+      - name: What the setup does for the thumbnails where the program can't
+        run: python packaging\windows\test_code.py "build\dist\Deep Field Viewer\Deep Field Viewer.exe"
 
       - name: Upload the installer for signing
         if: env.SIGN == 'true'

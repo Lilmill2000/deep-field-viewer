@@ -135,6 +135,77 @@ fn a_crop_of_a_drawing_is_drawn_at_the_size_asked_for() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Width and height of a PNG.
+fn size_of(png: &[u8]) -> (u32, u32) {
+    let side = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    (side(16), side(20))
+}
+
+/// `--fit` and `--cover` only make smaller, and come to the same file as the size they stand for.
+#[test]
+fn a_picture_is_made_to_fit_a_box_or_to_fill_it() {
+    let dir = scratch("fit");
+    let mut ppm = b"P6\n300 200\n255\n".to_vec();
+    ppm.extend((0..180_000u32).map(|i| (i / 900 + i % 3 * 20) as u8));
+    std::fs::write(dir.join("p.ppm"), ppm).unwrap();
+    for (options, size) in [
+        (&["--fit", "90x90"][..], (90, 60)),
+        (&["--fit", "90"], (90, 60)),
+        (&["--fit", "900x50"], (75, 50)),
+        (&["--fit", "4000"], (300, 200)),
+        (&["--cover", "90"], (90, 90)),
+        (&["--cover", "60x120"], (60, 120)),
+        (&["--cover", "400x100"], (300, 100)),
+        (&["--crop", "10,10,80,40", "--fit", "40"], (40, 20)),
+    ] {
+        assert_eq!(size_of(&converted(&dir, "p.ppm", "out.png", options)), size, "{options:?}");
+    }
+    assert!(converted(&dir, "p.ppm", "a.png", &["--fit", "90"]) == converted(&dir, "p.ppm", "b.png", &["--size", "90x60"]));
+    // (The middle: 50 of its 300 pixels are cut off on either side.)
+    assert!(converted(&dir, "p.ppm", "a.png", &["--cover", "90"]) == converted(&dir, "p.ppm", "b.png", &["--crop", "50,0,200,200", "--size", "90x90"]));
+    // Each of many has a size of its own.
+    let (code, _, err) = run(Path::new(APP), &dir, &["convert", "p.ppm", "a.ppm", "--to", "png", "--out", "o", "--fit", "30"]);
+    assert_eq!(code, 0, "{err}");
+    for (name, size) in [("p.png", (30, 20)), ("a.png", (3, 2))] {
+        assert_eq!(size_of(&std::fs::read(dir.join("o").join(name)).unwrap()), size, "{name}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What a file manager runs (packaging/linux/dfv.thumbnailer): one small picture of 8 bits,
+/// also of an animation.
+#[test]
+fn a_file_managers_thumbnail() {
+    let dir = scratch("thumbnailer");
+    let entry = include_str!("../../../packaging/linux/dfv.thumbnailer");
+    let exec = entry.lines().find_map(|l| l.strip_prefix("Exec=dfv ")).unwrap();
+    let asked = |input: &str, output: &str| exec.split(' ').map(|a| a.replace("%i", input).replace("%o", output).replace("%s", "128")).collect::<Vec<_>>();
+    // An animation of two pictures, and 16 bits a channel.
+    let gif = [
+        &b"GIF89a\x02\0\x01\0\x80\0\0\0\0\0\xff\xff\xff"[..],
+        b"\x21\xff\x0bNETSCAPE2.0\x03\x01\0\0\0",
+        b"\x21\xf9\x04\0\x0a\0\0\0\x2c\0\0\0\0\x02\0\x01\0\0\x02\x02\x44\x0a\0",
+        b"\x21\xf9\x04\0\x0a\0\0\0\x2c\0\0\0\0\x02\0\x01\0\0\x02\x02\x0c\x0a\0",
+        b"\x3b",
+    ];
+    std::fs::write(dir.join("moving.gif"), gif.concat()).unwrap();
+    let mut deep = b"P6\n200 100\n65535\n".to_vec();
+    deep.extend((0..120_000u32).map(|i| (i % 251) as u8));
+    std::fs::write(dir.join("deep.ppm"), deep).unwrap();
+    for (input, size) in [("moving.gif", (2, 1)), ("deep.ppm", (128, 64)), ("a.ppm", (3, 2))] {
+        // (The name of the output says nothing of its format.)
+        let args = asked(input, "small");
+        let (code, _, err) = run(Path::new(APP), &dir, &args.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!((code, err.as_str()), (0, ""), "{input}");
+        let png = std::fs::read(dir.join("small")).unwrap();
+        assert_eq!((size_of(&png), png[24]), (size, 8), "{input}");
+        for chunk in [&b"acTL"[..], b"eXIf"] {
+            assert!(!png.windows(4).any(|w| w == chunk), "{input}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Every switch does what it says, or is refused for a format that has no such thing.
 #[test]
 fn a_switch_is_used_or_refused_in_words() {

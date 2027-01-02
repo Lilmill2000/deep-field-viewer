@@ -24,7 +24,7 @@ bundled-hevc = ["dep:heifer-hevc-dec"]
 # so `cargo build -p dfv_engine --offline` resolves without the network
 # (zune-jpeg is vendored, below).
 [dependencies]
-dfv_core = { path = ".." }
+dfv_core = { path = "..", default-features = false }
 rayon-core = "=1.13.0"   # only for types; the pool itself is dfv_core::api::pool()
 # The same zlib dfv_core inflates PNGs with (already in the lock): TIFF's
 # deflate strips are inflated straight into the picture (tiff/strips.rs).

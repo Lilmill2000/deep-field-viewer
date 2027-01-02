@@ -1,0 +1,11 @@
+# For check.py --tool "valgrind --suppressions=tests/valgrind.supp ...", with a library built
+# with names (CARGO_PROFILE_RELEASE_STRIP=none CARGO_PROFILE_RELEASE_DEBUG=line-tables-only).
+#
+# dfv_engine::export::steps: `h.icc.as_deref().filter(|i| !i.is_empty())`. The compiler looks
+# at the length first, which a None hasn't set, and then whether there is one: either way None.
+{
+   the length of a profile that isn't there
+   Memcheck:Cond
+   fun:filter<*dfv_engine::export::steps::*
+   fun:_R*10dfv_engine6export5steps
+}

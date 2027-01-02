@@ -609,6 +609,42 @@ fn pages_of_one_file_and_files_of_one_page() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// `--fit`, `--cover` and `--crop` are for each page, as they are for a file for each. (A
+/// large JPEG is read smaller for that.)
+#[test]
+fn pages_are_made_smaller() {
+    let dir = scratch("book-fit");
+    picture(&dir.join("in/a.ppm"), 600, 400, 1);
+    picture(&dir.join("big.ppm"), 2400, 1600, 2);
+    picture(&dir.join("in/c.ppm"), 90, 200, 3);
+    assert_eq!(run(&dir, &["big.ppm", "--to", "jpeg", "--out", "in"]).0, 0);
+    std::fs::rename(dir.join("in/big.jpg"), dir.join("in/b.jpg")).unwrap();
+    for (how, sizes) in [
+        (&["--fit", "300x300"][..], [(300, 200), (300, 200), (90, 200)]),
+        (&["--cover", "60x60"], [(60, 60); 3]),
+        (&["--crop", "10,20,80,40", "--fit", "40"], [(40, 20); 3]),
+    ] {
+        let _ = std::fs::remove_dir_all(dir.join("o"));
+        for args in [&["in", "--out", "all.tif", "--if-exists", "replace"][..], &["in", "--out", "all.pdf", "--if-exists", "replace"], &["in", "--to", "ppm", "--out", "o"], &["all.tif", "--to", "ppm", "--out", "o"]] {
+            // (The last takes the pages out again, as they are.)
+            let how = if args[0] == "in" { how } else { &[] };
+            let (code, _, err) = run(&dir, &[args, how].concat());
+            assert_eq!((code, err.as_str()), (0, ""), "{args:?} {how:?}");
+        }
+        for (i, name) in ["a", "b", "c"].into_iter().enumerate() {
+            let page = std::fs::read(dir.join(format!("o/all-{:03}.ppm", i + 1))).unwrap();
+            assert!(page.starts_with(format!("P6\n{} {}\n", sizes[i].0, sizes[i].1).as_bytes()), "{how:?} {name}");
+            assert!(page == std::fs::read(dir.join(format!("o/{name}.ppm"))).unwrap(), "{how:?} {name}");
+        }
+        let pdf = std::fs::read(dir.join("all.pdf")).unwrap();
+        let has = |what: String| pdf.windows(what.len()).filter(|w| *w == what.as_bytes()).count();
+        for (w, h) in sizes {
+            assert!(has(format!("/Width {w}")) > 0 && has(format!("/Height {h}")) > 0, "{how:?} {w} x {h}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A file of pages, or an animation, is never replaced by its first picture: a TIFF
 /// keeps its pages, and of what keeps only one the file stays as it is.
 #[test]

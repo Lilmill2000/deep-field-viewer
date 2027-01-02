@@ -10,9 +10,15 @@ its source and its licence, word for word, is in one file for each system:
   native/third_party/notices/linux-arm64.txt    Linux, 64-bit Arm
   native/third_party/notices/macos.txt          macOS
 
+The engine for other programs (the program dfv-server and the library
+deepfield) contains less, and has files of its own beside those: engine-
+before the same names. The container of dfv-server also holds the DejaVu
+fonts, with their licence beside them, and the system it stands on (Debian's,
+from gcr.io/distroless/cc-debian13), whose licences are in its /usr/share/doc.
+
 Every download holds the one of its system, as licences.txt. They are made by
 native/third_party/notices.py from the sources themselves; nothing of them is
 repeated here. The crates that were changed for this program are in
 native/dfv_engine/vendor/ and native/dfv_app/vendor/, with the licence files
-that their packages hold. jxr-native's holds none: its licence is in the five
-files above.
+that their packages hold. jxr-native's holds none: its licence is in the files
+above.

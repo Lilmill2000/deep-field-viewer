@@ -904,7 +904,7 @@ fn own_rows(src: Strided<U8x3>, dst: Strided<U8x3>, rows: (u32, u32), across: &W
 ///
 /// # Safety
 /// The pointers must describe readable / writable memory of the stated size.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub unsafe extern "C" fn dfv_resize_rgb8(
     src: *const u8,
     src_stride: isize,

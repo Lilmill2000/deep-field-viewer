@@ -10,7 +10,8 @@
     python3 packaging/check_package.py macos DMG          the .app and what lies beside it, in the .dmg
 
 Windows:
-- Each folder and its zip hold FILES and nothing else, byte for byte the same; the installer holds both folders' files.
+- Each folder and its zip hold FILES and nothing else, byte for byte the same; the installer holds both folders' files
+  and THUMBS, which lies beside each folder.
 - Each is for its kind of PC (the machine in the programs' headers, which DLLs they ask for, whose licences lie beside them).
 - What one PC gets is within LIMIT; the uninstaller that Inno Setup adds is told apart (PHASE6_DESIGN 1.3).
 - Nowhere in them is a path or a name of the PC that built them. The installer is packed: a
@@ -52,8 +53,10 @@ KINDS = {"x64": (REPO / "build" / "dist" / NAME, import_check.X64, "windows"),
          "arm64": (REPO / "build" / "dist" / "arm64" / NAME, import_check.ARM64, "windows-arm64")}
 RELEASE = REPO / "build" / "release"
 PROGRAMS = (f"{NAME}.exe", f"{NAME}.com")
+THUMBS = "dfv_thumbs.dll"        # the Explorer's thumbnails: beside the app folder, and in the installer alone
 FILES = {*PROGRAMS, "LICENSE.txt", "licences.txt"}
 LIMIT = 39 * 1024 * 1024      # (1.3 counts as `du` does: 1.1.0's folder is 148 of these)
+THUMBS_LIMIT = 39 * 1024 * 1024       # (it holds the engine once more, without the window)
 faults = []
 
 
@@ -119,6 +122,15 @@ def check_app(version, kind):
          f"licences.txt for {kind} is not notices/{notices}.txt")
     size = sum((dist / n).stat().st_size for n in there)
     must(size <= LIMIT, f"the program's files for {kind} take {size:,} bytes, more than {LIMIT:,}")
+    thumbs = dist.parent / THUMBS
+    if not thumbs.is_file():
+        return must(False, f"there is no {thumbs}") or size
+    found, wrong = traces(thumbs.read_bytes(), kind == "arm64"), import_check.check(thumbs)
+    must(not found, f"{THUMBS} for {kind} holds {len(found)} traces of this PC, such as {found[:3]}")
+    must(version_of(thumbs) == (NAME, version, version), f"{THUMBS} for {kind} says it is {version_of(thumbs)}, not {version}")
+    must(import_check.machine(thumbs) == machine and not wrong, f"{THUMBS} for {kind} won't load on every PC: {import_check.machine(thumbs):#x}, {'; '.join(wrong)}")
+    must(thumbs.stat().st_size <= THUMBS_LIMIT, f"{THUMBS} for {kind} takes {thumbs.stat().st_size:,} bytes, more than {THUMBS_LIMIT:,}")
+    print(f"{kind}, {THUMBS}: {thumbs.stat().st_size:,} bytes; asks for {' '.join(sorted(import_check.imports(thumbs)))}")
     print(f"app folder for {kind}: {len(there)} files, {size:,} bytes ({size / 1048576:.1f} MB); no trace of this PC in them")
     return size
 
@@ -132,19 +144,20 @@ def check_installer(version, iscc, sizes):
         if made.returncode:
             return must(False, f"the installer's twin was not made: {made.stdout[-400:]}{made.stderr[-400:]}")
         packed = {Path(p.strip()) for p in re.findall(r"^\s*(?:Compressing|Storing)(?: \(\w+\))?: (.*?)(?:\s+\([\d., ]+\))?$", made.stdout, re.M)}
-        must({p.resolve() for p in packed} == {(KINDS[k][0] / n).resolve() for k in sizes for n in FILES}, f"the installer holds {sorted(map(str, packed))}")
+        must({p.resolve() for p in packed} == {(KINDS[k][0] / n).resolve() for k in sizes for n in (*FILES, f"../{THUMBS}")}, f"the installer holds {sorted(map(str, packed))}")
         twin = (Path(tmp) / "twin.exe").read_bytes()
     for kind in sizes:
-        for name in FILES:
+        for name in (*FILES, f"../{THUMBS}"):
             must((KINDS[kind][0] / name).read_bytes() in twin, f"{name} for {kind} is not in the installer as it is in the app folder")
     for what, data in (("the installer", setup.read_bytes()), ("the installer's twin", twin)):
         found = traces(data, "arm64" in sizes)
         must(not found, f"{what} holds {len(found)} traces of this PC, such as {found[:3]}")
     # (What Setup leaves behind as unins000.exe: Inno Setup's own program, with our icon.)
     own = next(p.stat().st_size for p in (Path(iscc).with_name("Setup.e32"), Path(iscc)) if p.is_file())
-    print(f"installer: {setup.stat().st_size:,} bytes ({setup.stat().st_size / 1048576:.1f} MB) for {' and '.join(sizes)}; its {len(packed)} files are the app folders'")
+    print(f"installer: {setup.stat().st_size:,} bytes ({setup.stat().st_size / 1048576:.1f} MB) for {' and '.join(sizes)}; its {len(packed)} files are the app folders' and {THUMBS}")
     for kind, size in sizes.items():
-        print(f"installed on {kind}: {size + own:,} bytes ({(size + own) / 1048576:.1f} MB), {own:,} of them the uninstaller; "
+        thumbs = (KINDS[kind][0].parent / THUMBS).stat().st_size
+        print(f"installed on {kind}: {size + thumbs + own:,} bytes ({(size + thumbs + own) / 1048576:.1f} MB), {thumbs:,} of them {THUMBS} and {own:,} the uninstaller; "
               f"the program's own {size / 1048576:.1f} MB of {LIMIT / 1048576:.0f}")
 
 

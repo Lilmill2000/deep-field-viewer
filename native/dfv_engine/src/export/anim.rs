@@ -130,7 +130,7 @@ fn frames(store: &Store, frames: &mut dyn Frames, ask: pages::Ask, out: &Path, c
             // (What libwebp tries for a photo saves little and takes long; but frames are
             // small, and drawings: 1 to 21% off for a tenth more time.)
             Kind::Webp => Settings { quality: 50.0, method: 4, ..Settings::new(job.quality, true) },
-            _ => Settings::new(job.quality, job.lossless),
+            _ => Settings::asked(job.quality, job.own_quality, job.lossless),
         },
         cancel,
         spare: Arc::default(),

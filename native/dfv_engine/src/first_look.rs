@@ -233,6 +233,11 @@ pub(crate) fn look(file: &Path) -> Result<(Vec<u8>, Stamp), Error> {
     if has_nul(file) {
         return Err(Error::value(EMBEDDED_NUL));
     }
+    if let Some(data) = crate::lent::of(file) {
+        let head = data[..data.len().min(HEAD_BYTES)].to_vec();
+        let stamp = Stamp { len: data.len() as u64, written: None };
+        return if head.is_empty() { Err(Error::damaged(messages::EMPTY)) } else { Ok((head, stamp)) };
+    }
     let mut fh = open(file)?;
     // The design (§4.2) expected Rust to open a folder here. It does not:
     // File::open fails on one with Windows error 5, as _wopen does, and the

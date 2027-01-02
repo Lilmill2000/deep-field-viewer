@@ -14,95 +14,15 @@ use std::ffi::OsString;
 use std::path::Path;
 
 use dfv_engine::export::{formats, pages};
+use dfv_engine::fit::{Mode, Want};
 use dfv_engine::meta::Remove;
 
 use crate::batch::{Batch, IfExists};
 use crate::shared::opens_viewer;
 use crate::words;
 
-/// `os.path.basename` (ntpath): the part after the last `\` or `/`, and
-/// after a drive's colon.
-pub fn base_name(path: &str) -> &str {
-    let after_drive = match path.as_bytes() {
-        [_, b':', ..] => &path[2..],
-        _ => path,
-    };
-    after_drive.rsplit(['\\', '/']).next().unwrap_or(after_drive)
-}
-
-/// JPEG chroma subsampling (`jpeg_parallel.SUBSAMPLING`, jpeg_parallel.py:89).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Subsampling {
-    S444,
-    S422,
-    S420,
-}
-
-impl Subsampling {
-    /// `(hs, vs)`, the chroma blocks' horizontal and vertical factors.
-    #[allow(dead_code)] // used by the JPEG writer (P2-7)
-    pub fn factors(self) -> (u32, u32) {
-        match self {
-            Subsampling::S444 => (1, 1),
-            Subsampling::S422 => (2, 1),
-            Subsampling::S420 => (2, 2),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Colour {
-    Auto,
-    Srgb,
-}
-
-/// The hidden options of §3.2 (each mirrors a monkeypatch of the Python tests).
-#[derive(Debug, Clone, Default, PartialEq)]
-#[allow(dead_code)] // read by the export from P2-6 on
-pub struct Testing {
-    pub ram: Option<u64>,
-    pub bigtiff_from: Option<u64>,
-    pub workers: Option<usize>,
-    pub no_overlap: bool,
-    pub dump_pixels: Option<OsString>,
-    /// The WebP encoder gives up (PHASE5_DESIGN 5).
-    pub webp_refuse: bool,
-}
-
-/// `convert`: the arguments of `export_image` (§3.1's table), and what 1.1.0
-/// didn't have (PHASE6_DESIGN 5.2 and 6).
-#[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)] // read by the convert command from P2-6 on
-pub struct Convert {
-    pub input: OsString,
-    pub output: OsString,
-    /// A key of `formats::save`.
-    pub format: &'static str,
-    /// None: the format's default (`spec.quality or 90`).
-    pub quality: Option<u32>,
-    pub lossless: bool,
-    pub subsampling: Subsampling,
-    /// None: the box's size, rounded half to even.
-    pub size: Option<(u32, u32)>,
-    /// The crop box (centre x, centre y, width, height) in source pixels;
-    /// None: the whole picture.
-    pub box_: Option<[f64; 4]>,
-    pub angle: f64,
-    /// None: the picture's own (`sane_ppi`), else 96.
-    pub ppi: Option<f64>,
-    pub linear: bool,
-    pub colour: Colour,
-    /// `--depth 8`: 8 bits a channel, also where picture and format have more.
-    pub eight_bits: bool,
-    /// The one page to save, counted from 0 as in `How::page`. None: what the
-    /// format can hold of them.
-    pub page: Option<u32>,
-    /// `--raw preview`: a camera RAW's own JPEG (`How::camera_preview`).
-    pub raw_preview: bool,
-    pub remove: Remove,
-    pub trace: bool,
-    pub testing: Testing,
-}
+pub use dfv_jobs::ask::{Colour, Convert, Subsampling, Testing};
+pub use dfv_jobs::failure::base_name;
 
 #[derive(Debug, Clone, PartialEq)]
 #[allow(dead_code)] // read by the decode command from P2-2 on
@@ -133,7 +53,19 @@ pub enum Command {
     Decode(Decode),
     Info(Info),
     Formats { json: bool },
+    Thumbnails(Thumbnails),
 }
+
+/// Who makes the Explorer's small pictures.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Thumbnails {
+    /// One of `THUMBNAILS`.
+    pub word: &'static str,
+    pub all_users: bool,
+    pub test_hive: Option<OsString>,
+}
+
+pub const THUMBNAILS: [&str; 3] = ["missing", "all", "off"];
 
 /// A usage error: the `problem` of `words::usage`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +84,7 @@ enum Cmd {
     Decode,
     Info,
     Formats,
+    Thumbnails,
 }
 
 impl Cmd {
@@ -161,6 +94,7 @@ impl Cmd {
             Cmd::Decode => "decode",
             Cmd::Info => "info",
             Cmd::Formats => "formats",
+            Cmd::Thumbnails => "thumbnails",
         }
     }
 }
@@ -172,6 +106,8 @@ enum Opt {
     Lossless,
     Subsampling,
     Size,
+    Fit,
+    Cover,
     Crop,
     Box,
     Angle,
@@ -190,6 +126,8 @@ enum Opt {
     Trace,
     Raw,
     Json,
+    AllUsers,
+    TestHive,
     TestRam,
     TestBigtiffFrom,
     TestWorkers,
@@ -206,6 +144,8 @@ impl Opt {
             "--lossless" => Opt::Lossless,
             "--subsampling" => Opt::Subsampling,
             "--size" => Opt::Size,
+            "--fit" => Opt::Fit,
+            "--cover" => Opt::Cover,
             "--crop" => Opt::Crop,
             "--box" => Opt::Box,
             "--angle" => Opt::Angle,
@@ -224,6 +164,8 @@ impl Opt {
             "--trace" => Opt::Trace,
             "--raw" => Opt::Raw,
             "--json" => Opt::Json,
+            "--all-users" => Opt::AllUsers,
+            "--test-hive" => Opt::TestHive,
             "--test-ram" => Opt::TestRam,
             "--test-bigtiff-from" => Opt::TestBigtiffFrom,
             "--test-workers" => Opt::TestWorkers,
@@ -245,6 +187,7 @@ impl Opt {
                 | Opt::Recurse
                 | Opt::Trace
                 | Opt::Json
+                | Opt::AllUsers
                 | Opt::TestNoOverlap
                 | Opt::TestWebpRefuse
         )
@@ -252,10 +195,11 @@ impl Opt {
 
     fn for_command(self, cmd: Cmd) -> bool {
         match self {
-            Opt::Trace => cmd != Cmd::Formats,
+            Opt::Trace => !matches!(cmd, Cmd::Formats | Cmd::Thumbnails),
             // (`decode` takes the file to write, `convert` "preview".)
             Opt::Raw => matches!(cmd, Cmd::Decode | Cmd::Convert),
-            Opt::Json => cmd != Cmd::Decode,
+            Opt::Json => !matches!(cmd, Cmd::Decode | Cmd::Thumbnails),
+            Opt::AllUsers | Opt::TestHive => cmd == Cmd::Thumbnails,
             _ => cmd == Cmd::Convert,
         }
     }
@@ -297,6 +241,13 @@ fn parse_size(v: &str) -> Option<(u32, u32)> {
     (w >= 1 && h >= 1).then_some((w, h))
 }
 
+/// A box that the picture is to fit in or to fill. One number is both sides: all that a
+/// file manager says of a thumbnail's size.
+fn parse_box(v: &str) -> Option<(u32, u32)> {
+    let side = || v.trim().parse().ok().filter(|n| *n >= 1).map(|n| (n, n));
+    parse_size(v).or_else(side)
+}
+
 /// The format that `--format` or `--to` (`opt`) names.
 fn parse_format(opt: &str, v: &str) -> Result<&'static str, Usage> {
     // (A name that isn't Unicode has U+FFFD here, which no key has.)
@@ -306,11 +257,14 @@ fn parse_format(opt: &str, v: &str) -> Result<&'static str, Usage> {
 /// What the options set, before the command's own checks.
 #[derive(Default)]
 struct Given {
+    all_users: bool,
+    test_hive: Option<OsString>,
     format: Option<&'static str>,
     quality: Option<u32>,
     lossless: bool,
     subsampling: Option<Subsampling>,
     size: Option<(u32, u32)>,
+    fit: Option<Want>,
     box_: Option<[f64; 4]>,
     angle: Option<f64>,
     ppi: Option<f64>,
@@ -347,18 +301,22 @@ impl Given {
             output,
             format,
             quality: self.quality,
+            own_quality: false,
             lossless: self.lossless,
             subsampling: self.subsampling.unwrap_or(Subsampling::S444),
             size: self.size,
+            fit: self.fit,
             box_: self.box_,
             angle: self.angle.unwrap_or(0.0),
             ppi: self.ppi,
             linear: self.linear,
             colour: self.colour.unwrap_or(Colour::Auto),
+            tag: true,
             eight_bits: self.eight_bits,
             page: self.page,
             raw_preview: self.raw_preview,
             remove: self.remove,
+            limits: None,
             trace: self.trace,
             testing: self.testing,
         })
@@ -399,6 +357,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
         Some("decode") => Cmd::Decode,
         Some("info") => Cmd::Info,
         Some("formats") => Cmd::Formats,
+        Some("thumbnails") => Cmd::Thumbnails,
         _ if is_option(first) => {
             let name = lossy(first);
             return Err(Usage(if name == "--" || Opt::lookup(&name).is_some() {
@@ -435,6 +394,10 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
         if (opt == Opt::Crop && seen.contains(&Opt::Box)) || (opt == Opt::Box && seen.contains(&Opt::Crop)) {
             return Err(Usage(words::crop_and_box()));
         }
+        let sizes = [Opt::Size, Opt::Fit, Opt::Cover];
+        if sizes.contains(&opt) && sizes.iter().any(|size| seen.contains(size)) {
+            return Err(Usage(words::one_size()));
+        }
         seen.push(opt);
         if !opt.takes_value() {
             match opt {
@@ -447,6 +410,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
                 Opt::Recurse => given.recurse = true,
                 Opt::Trace => given.trace = true,
                 Opt::Json => given.json = true,
+                Opt::AllUsers => given.all_users = true,
                 Opt::TestNoOverlap => given.testing.no_overlap = true,
                 Opt::TestWebpRefuse => given.testing.webp_refuse = true,
                 _ => unreachable!("an option without a value"),
@@ -497,6 +461,11 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
             Opt::Size => {
                 given.size = Some(text.and_then(parse_size).ok_or_else(|| Usage(words::bad_size(v)))?);
             }
+            Opt::Fit | Opt::Cover => {
+                let (w, h) = text.and_then(parse_box).ok_or_else(|| Usage(words::bad_fit(&name, v)))?;
+                let mode = if opt == Opt::Fit { Mode::Inside } else { Mode::Cover };
+                given.fit = Some(Want { width: Some(w), height: Some(h), mode, enlarge: false });
+            }
             Opt::Crop => {
                 // Top-left and size: box = (X + W/2, Y + H/2, W, H).
                 let b = text
@@ -525,6 +494,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
             Opt::Raw if cmd == Cmd::Decode => given.raw = Some(value.clone()),
             Opt::Raw if text == Some("preview") => given.raw_preview = true,
             Opt::Raw => return Err(Usage(words::bad_raw(v))),
+            Opt::TestHive => given.test_hive = Some(value.clone()),
             Opt::TestDumpPixels => given.testing.dump_pixels = Some(value.clone()),
             Opt::TestRam | Opt::TestBigtiffFrom => {
                 let n = text.and_then(|t| t.trim().parse::<u64>().ok());
@@ -547,6 +517,7 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
             | Opt::Recurse
             | Opt::Trace
             | Opt::Json
+            | Opt::AllUsers
             | Opt::TestNoOverlap
             | Opt::TestWebpRefuse => unreachable!(),
         }
@@ -590,12 +561,13 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
 
     let wanted = match cmd {
         Cmd::Convert => 2,
-        Cmd::Decode | Cmd::Info => 1,
+        Cmd::Decode | Cmd::Info | Cmd::Thumbnails => 1,
         Cmd::Formats => 0,
     };
     if files.len() < wanted {
         return Err(Usage(match cmd {
             Cmd::Convert => words::convert_needs_files(),
+            Cmd::Thumbnails => words::thumbnails_word(),
             _ => words::needs_picture(cmd.name()),
         }));
     }
@@ -621,6 +593,11 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Command, Usage
         }
         Cmd::Info => Ok(Command::Info(Info { input: file(), json: given.json, trace: given.trace })),
         Cmd::Formats => Ok(Command::Formats { json: given.json }),
+        Cmd::Thumbnails => {
+            let word = file().into_string().ok().and_then(|w| THUMBNAILS.into_iter().find(|t| *t == w));
+            let word = word.ok_or_else(|| Usage(words::thumbnails_word()))?;
+            Ok(Command::Thumbnails(Thumbnails { word, all_users: given.all_users, test_hive: given.test_hive }))
+        }
     }
 }
 
@@ -725,7 +702,7 @@ mod tests {
         let help = as_dfv_app(words::help());
         for line in [
             "dfv_app convert <in> <out> [--format KEY] [--quality N] [--lossless]",
-            "[--subsampling 444|422|420] [--size WxH]",
+            "[--subsampling 444|422|420] [--size WxH | --fit WxH | --cover WxH]",
             "[--crop X,Y,W,H | --box CX,CY,W,H] [--angle DEG]",
             "[--ppi N] [--linear] [--colour auto|srgb] [--depth 8]",
             if KEEP_LOCATION { "[--page N] [--raw preview] [--remove-location] [--remove-details]" } else { "[--keep-location]" },
@@ -735,6 +712,7 @@ mod tests {
             "dfv_app decode <in> --raw <out.raw> [--trace]",
             "dfv_app info <in> [--json] [--trace]",
             "dfv_app formats [--json]",
+            if cfg!(windows) { "dfv_app thumbnails missing|all|off [--all-users]" } else { "" },
             "dfv_app --help | -h",
             "dfv_app --version",
         ] {
@@ -778,6 +756,15 @@ mod tests {
             Ok(Command::Info(Info { input: os("a.jpg"), json: true, trace: true }))
         );
         assert_eq!(parse_strs(&["formats", "--json"]), Ok(Command::Formats { json: true }));
+        for word in THUMBNAILS {
+            let wanted = |all_users| Ok(Command::Thumbnails(Thumbnails { word, all_users, test_hive: None }));
+            assert_eq!((parse_strs(&["thumbnails", word]), parse_strs(&["thumbnails", "--all-users", word])), (wanted(false), wanted(true)));
+        }
+        // (Alone it is no file's name, and nothing that it isn't told does anything.)
+        for args in [&["thumbnails"][..], &["thumbnails", "on"], &["thumbnails", "ALL"]] {
+            assert!(err(args).contains("thumbnails needs one of missing, all, off"), "{args:?}");
+        }
+        assert!(parse_strs(&["thumbnails", "all", "off"]).is_err() && parse_strs(&["formats", "--all-users"]).is_err());
         // `--raw` takes any value as its path, even one starting with '-'.
         assert!(matches!(parse_strs(&["decode", "a", "--raw", "-x.raw"]), Ok(Command::Decode(d)) if d.raw == os("-x.raw")));
     }
@@ -794,18 +781,22 @@ mod tests {
                 output: os("out.jpg"),
                 format: "jpeg",
                 quality: None,
+                own_quality: false,
                 lossless: false,
                 subsampling: Subsampling::S444,
                 size: None,
+                fit: None,
                 box_: None,
                 angle: 0.0,
                 ppi: None,
                 linear: false,
                 colour: Colour::Auto,
+                tag: true,
                 eight_bits: false,
                 page: None,
                 raw_preview: false,
                 remove: Remove::default(),
+                limits: None,
                 trace: false,
                 testing: Testing::default(),
             }
@@ -867,6 +858,32 @@ mod tests {
             assert_eq!((c.subsampling, c.subsampling.factors()), (s, f));
         }
         assert_eq!(convert(&["convert", "a", "b", "--format", "jpeg", "--subsampling", "420"]).subsampling, Subsampling::S420);
+    }
+
+    #[test]
+    fn a_box_to_fit_in_or_to_fill() {
+        let want = |w, h, mode| Some(Want { width: Some(w), height: Some(h), mode, enlarge: false });
+        for (args, fit) in [
+            (["--fit", "640x480"], want(640, 480, Mode::Inside)),
+            (["--fit", "256"], want(256, 256, Mode::Inside)),
+            (["--cover", "64X48"], want(64, 48, Mode::Cover)),
+            (["--cover", "1"], want(1, 1, Mode::Cover)),
+        ] {
+            let c = convert(&[&["convert", "a", "b.png"][..], &args].concat());
+            assert_eq!((c.fit, c.size), (fit, None), "{args:?}");
+        }
+        assert_eq!(batch(&["convert", "a", "--to", "jpeg", "--out", "o", "--fit", "9x8"]).each.fit, want(9, 8, Mode::Inside));
+        for name in ["--fit", "--cover"] {
+            for v in ["", "0", "x9", "9x", "0x9", "-5", "1.5", "4294967296", "9x9x9"] {
+                let said = format!("dfv_app: {name} must be WIDTHxHEIGHT in whole pixels, at least 1 each, or one number for both, not '{v}'. See dfv_app --help.");
+                assert_eq!(err(&["convert", "a", "b.png", name, v]), said);
+            }
+        }
+        for two in [["--size", "--fit"], ["--fit", "--size"], ["--fit", "--cover"], ["--cover", "--size"]] {
+            let said = "dfv_app: only one of --size, --fit and --cover can be used. See dfv_app --help.";
+            assert_eq!(err(&["convert", "a", "b.png", two[0], "9x9", two[1], "9x9"]), said);
+        }
+        assert_eq!(err(&["info", "a", "--fit", "9"]), "dfv_app: unknown option '--fit'. See dfv_app --help.");
     }
 
     #[test]
@@ -1051,7 +1068,7 @@ mod tests {
     #[test]
     fn usage_needs_a_value() {
         for opt in [
-            "--format", "--quality", "--subsampling", "--size", "--crop", "--box", "--angle", "--ppi",
+            "--format", "--quality", "--subsampling", "--size", "--fit", "--cover", "--crop", "--box", "--angle", "--ppi",
             "--colour", "--color", "--depth", "--page", "--raw", "--to", "--out", "--if-exists",
             "--test-ram", "--test-bigtiff-from", "--test-workers", "--test-dump-pixels",
         ] {

@@ -60,6 +60,17 @@ impl Settings {
             Settings { distance: Some(jxl_distance(quality) as f32), effort: JXL_EFFORT }
         }
     }
+
+    /// `new`, or with `own` of cjxl's own quality (`JxlEncoderDistanceFromQuality`), whose
+    /// 100 is without loss too.
+    pub fn asked(quality: i64, own: bool, lossless: bool) -> Settings {
+        let mut settings = Settings::new(quality, lossless);
+        if let (true, Some(distance)) = (own, &mut settings.distance) {
+            let q = quality.max(1) as f32;
+            *distance = if q >= 30.0 { 0.1 + (100.0 - q) * 0.09 } else { 53.0 / 3000.0 * q * q - 23.0 / 20.0 * q + 25.0 };
+        }
+        settings
+    }
 }
 
 /// Write `pixels` as a JPEG XL file to `part` (a long path). Nothing is left

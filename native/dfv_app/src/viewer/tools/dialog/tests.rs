@@ -16,6 +16,7 @@ use dfv_engine::export::Lost;
 
 use super::super::close::{self, choice, Choice};
 use super::super::options::{self, chosen, id};
+use super::super::settings;
 use super::super::slot::Told;
 use super::super::words;
 use super::Dialog;
@@ -140,12 +141,15 @@ const LONG: &str = "The Carina Nebula Complex, mosaic of 48 panels in the light 
 type Made = fn(fn(Tree) -> Host) -> Dialog;
 
 /// The boxes there are, by name.
-const BOXES: [(&str, Made); 5] = [
+const BOXES: [(&str, Made); 8] = [
     ("jxl", |h| options::dialog(format("jxl"), &words::options("carina.jxl", (45_680, 28_406), &[Lost::Bits(16)]), (90, false), h)),
     ("jxl_lossless", |h| options::dialog(format("jxl"), &words::options("carina.jxl", (6000, 4000), &[]), (90, true), h)),
     ("jpeg", |h| options::dialog(format("jpeg"), &words::options("carina.jpg", (6000, 4000), &[]), (95, false), h)),
     ("long", |h| options::dialog(format("jpeg"), &words::options(LONG, (6000, 4000), &[]), (95, false), h)),
     ("close", |h| close::dialog("carina.jxl", &SaveFormat { can_cancel: true, ..*format("jxl") }, h)),
+    ("settings", |h| settings::dialog(&Ok("all"), h)),
+    ("settings_none", |h| settings::dialog(&Err(crate::cmd_thumbnails::No::Dll), h)),
+    ("settings_gone", |h| settings::dialog(&Err(crate::cmd_thumbnails::No::Gone("all")), h)),
 ];
 
 #[test]

@@ -16,7 +16,8 @@ use dfv_engine::paths::long_path;
 use dfv_engine::{plain_words, worker_count, Budget, Doing, Error};
 
 use crate::batch::{lock, told_apart, Batch, IfExists, Line};
-use crate::cmd_convert::{opening, refusal_of, request, Done};
+use crate::args::Convert;
+use crate::cmd_convert::{fitted, opening, refusal_of, request, Done};
 use crate::cmd_decode::{cancel_asked, name_of};
 use crate::find::{find, Left, Picture};
 use crate::names::{Names, Place};
@@ -178,7 +179,15 @@ fn save(
     let budget = Budget { ram: c.testing.ram.unwrap_or(budget.ram), ..budget };
     let part = target::part_path(&to);
     let req = dfv_engine::export::Request { part: Some(part.clone()), ..request(c, fmt, cores, None) };
-    let files: Vec<_> = pictures.iter().map(|p| pages::Pages { path: p.path.clone(), how: opening(c), one: c.page.is_some() }).collect();
+    // (Each page is made smaller from its own size.)
+    let of_each = |h: &dfv_engine::Header| {
+        let mut req = req.clone();
+        fitted(c, h, &mut req);
+        Ok(req)
+    };
+    // (Of a RAW how it is opened differs.)
+    let how = |p: &Picture| opening(&Convert { input: p.path.clone().into(), ..c.clone() });
+    let files: Vec<_> = pictures.iter().map(|p| pages::Pages { path: p.path.clone(), how: how(p), one: c.page.is_some() }).collect();
     let (at, warnings) = (Mutex::new((0, false)), Mutex::new(Vec::new()));
     let refused = |i, opened| *lock(&at) = (i, opened);
     let written = |i: usize, store: &dfv_engine::Store, broken: Option<Lost>| {
@@ -191,7 +200,7 @@ fn save(
         }
     };
     let list = pages::List { files: &files, budget, written: &written, refused: &refused };
-    let mut saved = anim::export_many(anim::Source::Pages(list), &|_| Ok(req.clone()), &to, stop).map_err(|refusal| {
+    let mut saved = anim::export_many(anim::Source::Pages(list), &of_each, &to, stop).map_err(|refusal| {
         let (at, opened) = *lock(&at);
         let path = &pictures[at].path;
         let done = match refusal {

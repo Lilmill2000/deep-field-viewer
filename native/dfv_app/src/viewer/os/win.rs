@@ -632,7 +632,7 @@ fn second_window(owner: HWND, title: &str, client: (i32, i32), style: WINDOW_STY
     let dpi = Win(owner.0 as isize).dpi();
     let area = fullscreen::monitor(owner).map(|m| rect_of(m.rcWork))?;
     // (No more than the screen before the frame is added, and with it.)
-    let mut r = RECT { left: 0, top: 0, right: client.0.min(area.w), bottom: client.1.min(area.h) };
+    let mut r = RECT { left: 0, top: 0, right: client.0.min(area.w).max(0), bottom: client.1.min(area.h).max(0) };
     // SAFETY: a class filled in with a static name (a second time it is
     // refused: it is there); a RECT to adjust; a NUL-terminated title.
     let hwnd = unsafe {

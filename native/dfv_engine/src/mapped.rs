@@ -26,6 +26,7 @@ use std::sync::{atomic::AtomicI32, OnceLock, Weak};
 use crate::drives;
 use crate::error::Error;
 use crate::first_look::{open_failed, read_failed};
+use crate::lent;
 use crate::messages;
 use crate::sys;
 use crate::RAM_SHARE;
@@ -159,6 +160,9 @@ impl Mapped {
 
     /// `keep`: files up to this size are read, not mapped.
     fn opened(file: &Path, ram: u64, kind: &str, keep: u64) -> Result<Mapped, Error> {
+        if let Some(data) = lent::of(file) {
+            return Ok(Mapped::whole(Inner::Read(data)));
+        }
         let mut fh = File::open(file).map_err(|e| open_failed(&e, file))?;
         let is = fh.metadata().map_err(|e| open_failed(&e, file))?;
         let size = is.len();
@@ -275,6 +279,9 @@ impl Mapped {
     /// `open_view`; `renamed`: the file may be given another name meanwhile, or none. (By
     /// that a save over it finds out beforehand whether it may; it lets go of this first.)
     pub(crate) fn open_kept(file: &Path, #[cfg_attr(not(windows), allow(unused))] renamed: bool) -> Option<Mapped> {
+        if let Some(data) = lent::of(file) {
+            return Some(Mapped::whole(Inner::Read(data))).filter(|m| m.len > 0);
+        }
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;

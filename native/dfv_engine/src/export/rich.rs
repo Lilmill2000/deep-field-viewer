@@ -365,6 +365,11 @@ pub(super) fn wanted(h: &Header, req: &Request) -> bool {
     req.dump_pixels.is_none() && want(h.more, req.fmt, req.eight_bits).is_some()
 }
 
+/// Whether the new file holds floats.
+pub(super) fn floats(h: &Header, req: &Request) -> bool {
+    want(h.more, req.fmt, req.eight_bits).is_some_and(|want| want.bits == 32)
+}
+
 /// For a save that is only looked at (`piece`).
 pub(super) struct Look {
     /// This much of it is written: x, y, width and height in the export's own
@@ -850,13 +855,14 @@ impl<'a> Job<'a> {
                     icc: embed,
                     ppi,
                     quality: self.quality,
+                    own_quality: self.own_quality,
                     lossless: self.lossless,
                     meta: &self.details.meta,
                     threads,
                     cancel,
                     rows_done: &|rows| told(rows as f64 / area[3] as f64),
                 };
-                let done = extra::save(&self.part, key, &page);
+                let done = self.write_page(&page);
                 if key == "jxr" && done.is_ok() && embed.is_some() && !extra::jxr::tagged(&self.part) {
                     self.note = extra::jxr::words_without_profile(&self.note, picture.bits() == 32);
                 }

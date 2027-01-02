@@ -29,7 +29,7 @@ use jxr_native::{encode_codestreams_while, CpuCapabilities, NoMemory};
 use super::pnm::{start, Picture, Values};
 use super::{Out, Page};
 use crate::error::Error;
-use crate::export::formats::{interp, jxr_memory, Q_KNOTS};
+use crate::export::formats::{interp, jxr_memory, NATIVE_QUALITY, Q_KNOTS};
 use crate::export::{cancelled, Refusal};
 use crate::messages;
 use crate::meta::wrap;
@@ -48,6 +48,13 @@ const QUALITY: [f64; 9] = [41.0, 67.0, 79.0, 85.0, 91.0, 94.0, 96.0, 98.0, 100.0
 #[cfg(windows)]
 const WINDOWS_QUALITY: [[f64; 9]; 2] =
     [[0.23, 0.43, 0.58, 0.72, 0.83, 0.90, 0.93, 0.96, 1.0], [0.10, 0.28, 0.47, 0.61, 0.75, 0.86, 0.89, 0.94, 1.0]];
+
+/// What `table`, one of these, has for the page's quality.
+fn level(page: &Page, table: &[f64; 9]) -> f64 {
+    // (Its own number is jxrlib's level, as the two encoders here count differently.)
+    let own = NATIVE_QUALITY.iter().find(|(key, _)| *key == "jxr" && page.own_quality);
+    interp(page.quality as f64, &own.map_or(Q_KNOTS, |(_, levels)| levels.map(|l| l * 100.0)), table)
+}
 
 /// The tag of a file's profile.
 const PROFILE: u16 = 0x8773;
@@ -148,7 +155,7 @@ pub fn write(page: &Page, out: &mut dyn Out) -> Result<(), Refusal> {
         let raw = row * p.h as usize;
         if page.threads.min(dfv_core::api::usable_cpus()) < reader::FEW_CPUS && crate::sys::room_for(windows_memory(raw), SPARE) {
             let grey = format == PixelFormat::U8(ChannelLayout::Luma);
-            let quality = interp(page.quality as f64, &Q_KNOTS, &WINDOWS_QUALITY[grey as usize]) as f32;
+            let quality = level(page, &WINDOWS_QUALITY[grey as usize]) as f32;
             // (Whatever it refuses, the library may still take.)
             if let Some((id, picture)) = reader::wic::encoded(v, [p.w, p.h as usize, stride], grey, quality, page.cancel, page.rows_done) {
                 return write_file(page, out, &p, id, icc, [&picture, &[]]);
@@ -242,7 +249,7 @@ fn encoded(
     // (The library takes large blocks without asking: a refused one would end the program.)
     let room = |threads| Some((threads, Room::now(jxr_memory(p.w as f64, raw as f64, lossless, threads) as u64 + SPARE as u64)?));
     let Some((threads, _promised)) = room(threads).or_else(|| room(1)) else { return Err(no_memory()) };
-    let quality = interp(page.quality as f64, &Q_KNOTS, &QUALITY).round() as u8;
+    let quality = level(page, &QUALITY).round() as u8;
     let request = if lossless { EncodeRequest::lossless() } else { EncodeRequest::quality(quality) };
     let run = |cpu| {
         let image = SourceImage::new(p.w as u32, p.h, format, samples)?.with_row_stride(stride)?;

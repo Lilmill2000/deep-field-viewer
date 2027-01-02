@@ -607,8 +607,8 @@ impl Dice {
 /// A command line after the program's name: quotes, backslashes, spaces, and
 /// what else shells and names have, words of the grammar among them.
 fn random_line(dice: &mut Dice) -> Vec<u16> {
-    const BITS: [&str; 34] = [
-        " ", " ", "  ", "\t", "\"", "\"", "\"\"", "\\", "\\\\", "\\\"", "\\\\\"", "\"\"\"", "convert", "info", "decode", "formats", "-", "--help", "--",
+    const BITS: [&str; 35] = [
+        " ", " ", "  ", "\t", "\"", "\"", "\"\"", "\\", "\\\\", "\\\"", "\\\\\"", "\"\"\"", "convert", "info", "decode", "formats", "thumbnails", "-", "--help", "--",
         "%PATH%", "^", "&", "|", "<>", "*.*", "a", "photo.jpg", "C:\\a b\\", "'", "\u{fc}\u{df}", "\u{4e2d}\u{6587}", "\u{1f600}", "\u{a0}", "@x",
     ];
     let mut line = Vec::new();

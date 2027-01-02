@@ -24,7 +24,8 @@ bundled-hevc = ["dfv_engine/bundled-hevc"]
 
 [dependencies]
 dfv_engine = { path = "../dfv_engine" }
-dfv_core = { path = ".." }
+dfv_jobs = { path = "../dfv_jobs" }
+dfv_core = { path = "..", default-features = false }
 
 # The viewer's counts, its thread priorities and its test socket on Linux and
 # macOS (P6-L5); the version is dfv_engine's.

@@ -242,6 +242,7 @@
   ]
  },
  "hayro-postscript 0.2.0": {},
+ "httparse 1.10.1": {},
  "imagesize 0.15.0": {
   "from": [
    "src/formats/hdr.rs:  image dimensions can be stored in 8 different ways based on orientation Using EXIF orientation as a reference: https://web.archive.org/web/20220924095433/https://sirv.sirv.com/webs"

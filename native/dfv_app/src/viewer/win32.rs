@@ -5,18 +5,21 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F11, VK_HOME, VK_LEFT, VK_NEXT,
+    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F11, VK_HOME, VK_LEFT, VK_NEXT, VK_OEM_COMMA,
     VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostQuitMessage, SetWindowPos, TranslateMessage,
-    HTCLIENT, MINMAXINFO, MSG, SIZE_MINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, WM_ACTIVATEAPP, WM_CAPTURECHANGED,
+    AppendMenuW, GetMenuState, HMENU, HTCLIENT, MF_BYCOMMAND, MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SIZE_MINIMIZED,
+    SWP_NOACTIVATE, SWP_NOZORDER, WM_ACTIVATEAPP, WM_CAPTURECHANGED,
     WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_INITMENUPOPUP, WM_SYSCOMMAND,
     WM_GETOBJECT, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NOTIFY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_THEMECHANGED, WM_TIMER,
@@ -27,6 +30,7 @@ use super::os::access_win;
 use super::os::win::{make_brushes, msg_of, restyle_seconds, wide, ASKED};
 use super::os::{Key, Mods, Win};
 use super::ui::style;
+use super::words::SETTINGS_LINE;
 use super::{app_events, chrome, first, input, startup, steps, with_app};
 
 /// `DFV_TEST_SIZE` asked for a window that may be larger than the screen.
@@ -152,6 +156,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return LRESULT(0);
             }
         }
+        // The window's own menu (Alt+Space, or a click on the title) has the settings, too:
+        // put in when it is first opened, so that nothing of it is there before.
+        WM_INITMENUPOPUP if (lp.0 >> 16) & 0xFFFF != 0 => add_settings(HMENU(wp.0 as *mut _)),
+        WM_SYSCOMMAND if wp.0 & 0xFFF0 == SETTINGS => {
+            app_events::settings(win);
+            return LRESULT(0);
+        }
         WM_GETMINMAXINFO => {
             if TEST_SIZE_ANY.load(Ordering::Relaxed) {
                 // DFV_TEST_SIZE: any client size asked for, also larger than the screen.
@@ -185,6 +196,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     // SAFETY: the message as it came.
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+/// The number of our line in the window's menu. (Windows keeps the last four bits for
+/// itself; its own numbers begin at 0xF000.)
+const SETTINGS: usize = 0x0100;
+
+fn add_settings(menu: HMENU) {
+    // SAFETY: the menu that is being opened, and a text that lives.
+    unsafe {
+        if GetMenuState(menu, SETTINGS as u32, MF_BYCOMMAND) == u32::MAX {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(menu, MF_STRING, SETTINGS, PCWSTR(wide(SETTINGS_LINE).as_ptr()));
+        }
+    }
 }
 
 /// The user has perhaps set other colours or another size of the text.
@@ -257,6 +282,9 @@ pub(super) fn key_of(vk: u16, ctrl: bool) -> Option<Key> {
     ];
     if let Some((_, k)) = NAMED.iter().find(|(v, _)| *v == vk) {
         return Some(*k);
+    }
+    if vk == VK_OEM_COMMA.0 {
+        return ctrl.then_some(Key::Char(','));
     }
     let ch = u8::try_from(vk).ok().filter(|c| c.is_ascii_uppercase() || c.is_ascii_digit())?;
     ctrl.then_some(Key::Char(ch.to_ascii_lowercase() as char))
@@ -352,11 +380,27 @@ mod tests {
         for vk in 0..=0x1FFu16 {
             let named = same.iter().find(|s| s.0 == vk).map(|s| s.1);
             let typed = match vk {
+                0xBC => Some(Key::Char(',')),
                 0x30..=0x39 | 0x41..=0x5A => Some(Key::Char((vk as u8).to_ascii_lowercase() as char)),
                 _ => None,
             };
             assert_eq!(key_of(vk, false), named, "{vk:#x}");
             assert_eq!(key_of(vk, true), named.or(typed), "Ctrl+{vk:#x}");
+        }
+    }
+
+    /// A menu that no window has: our line is put in once, behind what is there.
+    #[test]
+    fn the_line_in_the_windows_menu() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemID};
+        unsafe {
+            let menu = CreatePopupMenu().unwrap();
+            AppendMenuW(menu, MF_STRING, 0xF060, windows::core::w!("Close")).unwrap();
+            for _ in 0..3 {
+                add_settings(menu);
+                assert_eq!((GetMenuItemCount(Some(menu)), GetMenuItemID(menu, 0), GetMenuItemID(menu, 2)), (3, 0xF060, SETTINGS as u32));
+            }
+            DestroyMenu(menu).unwrap();
         }
     }
 

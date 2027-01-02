@@ -8,7 +8,7 @@
 pub fn opens_viewer(words: usize, first: &[u8]) -> bool {
     match words {
         0 => true,
-        1 => !first.starts_with(b"-") && !matches!(first, b"convert" | b"decode" | b"info" | b"formats"),
+        1 => !first.starts_with(b"-") && !matches!(first, b"convert" | b"decode" | b"info" | b"formats" | b"thumbnails"),
         _ => false,
     }
 }

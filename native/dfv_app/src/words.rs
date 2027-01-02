@@ -2,34 +2,16 @@
 //! The usage problems are the `{problem}` of `usage`; the texts are the
 //! design's, word for word.
 
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use dfv_engine::export::extra::TABLE;
 use dfv_engine::export::{formats, Lost};
 use dfv_engine::meta::KEEP_LOCATION;
 
+use crate::cmd_thumbnails::No;
 use crate::find::Left;
 
-/// The name to type to start this program: its own file's.
-pub fn program() -> String {
-    typed(std::env::args_os().next())
-}
-
-/// `first`, the program as it was started, without its folder and without
-/// Windows' ".exe" (or its console helper's ".com"); quoted if it has a space.
-fn typed(first: Option<OsString>) -> String {
-    let path = first.unwrap_or_default();
-    let path = Path::new(&path);
-    let ending = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("com"));
-    let name = if ending { path.file_stem() } else { path.file_name() };
-    let name = name.map_or("dfv_app".into(), |n| n.to_string_lossy());
-    if name.contains(' ') {
-        format!("\"{name}\"")
-    } else {
-        name.into_owned()
-    }
-}
+pub use dfv_jobs::words::*;
 
 /// The viewer was started where there is no screen (Linux and macOS: over ssh,
 /// say, or in a container). `why`: the system's own words.
@@ -54,12 +36,6 @@ pub fn screen_lost(why: &str) -> String {
     format!("{}: the screen went away ({why})", program())
 }
 
-/// The whole usage error line (exit 2, stderr).
-pub fn usage(problem: &str) -> String {
-    let p = program();
-    format!("{p}: {problem}. See {p} --help.")
-}
-
 // --- Usage problems (§3.3) -------------------------------------------------
 
 pub fn no_command() -> String {
@@ -72,6 +48,10 @@ pub fn unknown_command(v: &str) -> String {
 
 pub fn convert_needs_files() -> String {
     "convert needs a picture to read and a file to write".into()
+}
+
+pub fn thumbnails_word() -> String {
+    format!("thumbnails needs one of {}", crate::args::THUMBNAILS.join(", "))
 }
 
 /// `decode` and `info`.
@@ -109,6 +89,15 @@ pub fn subsampling_jpeg_only() -> String {
 
 pub fn bad_size(v: &str) -> String {
     format!("--size must be WIDTHxHEIGHT in whole pixels, at least 1 each, not '{v}'")
+}
+
+/// `--fit`'s and `--cover`'s.
+pub fn bad_fit(name: &str, v: &str) -> String {
+    format!("{name} must be WIDTHxHEIGHT in whole pixels, at least 1 each, or one number for both, not '{v}'")
+}
+
+pub fn one_size() -> String {
+    "only one of --size, --fit and --cover can be used".into()
 }
 
 pub fn bad_crop(v: &str) -> String {
@@ -228,9 +217,27 @@ const LOCATION: (&str, &str) = if KEEP_LOCATION {
     )
 };
 
+/// The command `thumbnails`, where there is one, and its option.
+#[cfg(windows)]
+const THUMBNAILS: (&str, &str) = (
+    "\
+thumbnails  makes the Explorer show this program's thumbnails: of the kinds
+          that nobody makes any of (missing), of every kind that it opens,
+          PDF, EPS and SVG too (all), or of none, each given back to who
+          made them (off).
+",
+    "  --all-users          thumbnails: for everybody who uses this PC (run as its
+                       administrator), not for you alone
+",
+);
+#[cfg(not(windows))]
+const THUMBNAILS: (&str, &str) = ("", "");
+
 pub fn help() -> String {
     let p = program();
     let (location, about_location) = LOCATION;
+    let (about_thumbnails, all_users) = THUMBNAILS;
+    let thumbnails = if cfg!(windows) { format!("  {p} thumbnails missing|all|off [--all-users]\n") } else { String::new() };
     let keys: Vec<String> = format_keys().chunks(12).map(|line| line.join(", ")).collect();
     let keys = keys.join(",\n  ");
     format!(
@@ -239,7 +246,7 @@ Deep Field Viewer, native command line.
 
 Usage:
   {p} convert <in> <out> [--format KEY] [--quality N] [--lossless]
-      [--subsampling 444|422|420] [--size WxH]
+      [--subsampling 444|422|420] [--size WxH | --fit WxH | --cover WxH]
       [--crop X,Y,W,H | --box CX,CY,W,H] [--angle DEG]
       [--ppi N] [--linear] [--colour auto|srgb] [--depth 8]
       [--page N] [--raw preview] [{location}] [--remove-details]
@@ -251,7 +258,7 @@ Usage:
   {p} decode <in> --raw <out.raw> [--trace]
   {p} info <in> [--json] [--trace]
   {p} formats [--json]
-  {p} --help | -h
+{thumbnails}  {p} --help | -h
   {p} --version
 
 convert   saves the picture <in> as <out>, as Deep Field Viewer's Save does;
@@ -263,13 +270,18 @@ decode    writes the decoded pixels of <in> to <out.raw> (8-bit RGB), with
           a .json beside it (and a .icc when the picture has a profile).
 info      tells what <in> is, from its header, without decoding it.
 formats   lists the kinds of pictures, and what can be done with each.
-
+{about_thumbnails}
 Options of convert:
   --format KEY         the format to save in (default: from <out>'s extension)
   --quality N          1 to 100 (default: the format's own, JPEG 95)
   --lossless           lossless, for the formats that have it
   --subsampling S      JPEG colour subsampling: 444 (default), 422 or 420
   --size WxH           the saved size in pixels (default: the crop's size)
+  --fit WxH            make it smaller, in its own shape, so that it fits in
+                       this box; a smaller picture stays as it is. One
+                       number is both sides
+  --cover WxH          make it smaller so that it fills this box, and cut off
+                       what stands over, the same on both sides
   --crop X,Y,W,H       save only this part: top-left corner and size, in
                        pixels of the picture
   --box CX,CY,W,H      the same, given by its centre and size
@@ -307,7 +319,7 @@ KEY is one of:
   {keys}
 
 Other options:
-  --json               info: print the facts as one line of JSON; formats:
+{all_users}  --json               info: print the facts as one line of JSON; formats:
                        print the list as JSON; convert with --to: print a
                        line of JSON for each picture as it is done, and one
                        with the sums at the end
@@ -331,32 +343,7 @@ pub fn version() -> String {
     )
 }
 
-// --- Not yet (Appendix A.3, exit 3) ----------------------------------------
-
-/// A.3 row 1: a format the native code does not write.
-pub fn not_yet_format(fmt_name: &str) -> String {
-    format!("Not yet: this tool can't save {fmt_name} yet.")
-}
-
 // --- Failures (Appendix A.2, exit 1) -----------------------------------------
-
-/// The window's frame for an error opening the picture (deep_field_viewer.py:2042).
-pub fn cant_open(name: &str, words: &str) -> String {
-    format!("Can't open {name}:
-{words}")
-}
-
-/// The window's frame for an error reading the pixels (deep_field_viewer.py:2094).
-pub fn couldnt_read(name: &str, words: &str) -> String {
-    format!("Couldn't read {name}:
-{words}")
-}
-
-/// The window's frame for an error saving (deep_field_viewer.py:2809).
-pub fn couldnt_save(name: &str, words: &str) -> String {
-    format!("Couldn't save {name}:
-{words}")
-}
 
 /// Nothing can be saved in the folder.
 pub fn no_folder(folder: &str, why: &str) -> String {
@@ -374,6 +361,43 @@ pub fn decode_raw_named_like_side() -> String {
     "decode --raw needs a name that doesn't end in .json or .icc (those are written beside it)".into()
 }
 
+// --- The Explorer's thumbnails ---------------------------------------------------
+
+/// What `thumbnails` did. `taken`: the types, with their dots. `stuck`: as below.
+pub fn thumbnails_now(taken: &[String], stuck: &[String]) -> String {
+    match taken {
+        [] if !stuck.is_empty() => "Deep Field Viewer makes no other thumbnails now.".into(),
+        [] => "Deep Field Viewer makes no thumbnails now.".into(),
+        _ => format!("Deep Field Viewer makes the thumbnails of {} types now: {}.", taken.len(), taken.join(" ")),
+    }
+}
+
+/// Types that were asked for and are another program's still.
+pub fn thumbnails_left(left: &[String]) -> String {
+    format!("another program's setting stands before it for {}: those stay as they were", left.join(" "))
+}
+
+/// Types, and programs' keys, that were to be given back.
+pub fn thumbnails_stuck(stuck: &[String]) -> String {
+    format!("This program isn't allowed to give back {}: their thumbnails are still Deep Field Viewer's.", stuck.join(" "))
+}
+
+/// Also what the viewer's setting says under its ticks.
+pub fn no_thumbnails(no: &No) -> String {
+    match no {
+        #[cfg(not(windows))]
+        No::System => "Thumbnails can't be switched with this command on this system.".into(),
+        No::Dll => "The part that makes the thumbnails isn't here: it comes with the installed program, not with the zip.".into(),
+        No::Gone(_) => "The part that makes the thumbnails is gone from the program's folder, and so are the thumbnails of these types. Switch them off to get the earlier ones back, or run the setup again.".into(),
+        No::Everybody => "Deep Field Viewer is installed for everybody here, and so are its thumbnails: an administrator changes them, with the setup run again, or for all pictures with the command: thumbnails all --all-users".into(),
+        No::Busy => "The thumbnails are being changed already. Try again in a moment.".into(),
+        #[cfg(windows)]
+        No::Registry(5) => "Windows doesn't allow it (that needs the PC's administrator).".into(),
+        #[cfg(windows)]
+        No::Registry(error) => format!("The thumbnails couldn't be changed (Windows' error {error})."),
+    }
+}
+
 // --- Notes and cancel (Appendix A.1, A.4) --------------------------------------
 
 /// A note on stderr: the load's warning, or what the new file doesn't have.
@@ -381,81 +405,8 @@ pub fn note(text: &str) -> String {
     format!("Note: {text}")
 }
 
-/// `convert` of a file of several pages, without `--page`.
-pub fn one_page_of(pages: dfv_engine::how::Count) -> String {
-    format!("The file has {pages} pages, and the first is saved.{ANOTHER_PAGE}")
-}
-
-/// `convert` of one that moves, into a format that has no animation.
-pub fn one_of_film(h: &dfv_engine::Header) -> &'static str {
-    if h.still_shown() {
-        "This picture moves, and only the still picture beside its animation is saved."
-    } else {
-        "This picture moves, and only its first frame is saved."
-    }
-}
-
-/// (Left out in the window.)
-pub const ANOTHER_PAGE: &str = " --page saves another.";
-
 /// A.4, for `decode` and `info`.
 pub const CANCELLED: &str = "Cancelled.";
-
-/// A.4, for `convert`.
-pub const CANCELLED_SAVE: &str = "Cancelled: nothing was saved.";
-
-// --- Success (Appendix A.1) ----------------------------------------------------
-
-/// `f"{x:,.{places}f}"`: the digits of the whole part grouped by threes.
-fn grouped(x: f64, places: usize) -> String {
-    let text = format!("{x:.places$}");
-    let (whole, frac) = match text.split_once('.') {
-        Some((w, f)) => (w, Some(f)),
-        None => (text.as_str(), None),
-    };
-    let (sign, digits) = match whole.strip_prefix('-') {
-        Some(d) => ("-", d),
-        None => ("", whole),
-    };
-    let mut out = String::from(sign);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    if let Some(f) = frac {
-        out.push('.');
-        out.push_str(f);
-    }
-    out
-}
-
-/// `_fmt_bytes` (deep_field_viewer.py:328-329).
-pub fn fmt_bytes(n: u64) -> String {
-    const GIB: u64 = 1 << 30;
-    if n >= GIB {
-        format!("{:.2} GB", n as f64 / GIB as f64)
-    } else {
-        format!("{} MB", grouped(n as f64 / (1u64 << 20) as f64, 1))
-    }
-}
-
-/// The window's status line after a save (deep_field_viewer.py:2790-2795),
-/// without the print-mode parts.
-pub fn saved(name: &str, w: u32, h: u32, bytes: u64, seconds: f64, colour: &str) -> String {
-    format!(
-        "Saved {name}  \u{b7}  {} \u{d7} {} px  \u{b7}  {}  \u{b7}  {seconds:.1} s  \u{b7}  colour: {colour}",
-        grouped(w as f64, 0),
-        grouped(h as f64, 0),
-        fmt_bytes(bytes)
-    )
-}
-
-/// After `saved`: how many `pictures` are in the file.
-pub fn with_several(pictures: u32, moves: bool) -> String {
-    format!("  \u{b7}  {} {}", grouped(pictures as f64, 0), if moves { "frames" } else { "pages" })
-}
 
 // --- Many pictures (PHASE6_DESIGN 6.5) ---------------------------------------------
 
@@ -611,37 +562,3 @@ pub const NO_ROOM_FOR_MORE: &str = "There isn't enough free memory for so many p
 
 /// A file of that name wasn't there when the names were given out.
 pub const BROKE: &str = "This picture can't be converted: the program made a mistake.";
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_program_by_its_own_file_name() {
-        for (started, name) in [
-            ("dfv_app", "dfv_app"),
-            ("dfv_app.exe", "dfv_app"),
-            ("bin/dfv_app.EXE", "dfv_app"),
-            ("some folder/Deep Field Viewer.com", "\"Deep Field Viewer\""),
-            ("/opt/deep-field-viewer-2.0", "deep-field-viewer-2.0"),
-            ("", "dfv_app"),
-        ] {
-            assert_eq!(typed(Some(started.into())), name, "{started}");
-        }
-        assert_eq!(typed(None), "dfv_app");
-        assert_eq!(usage("x"), format!("{0}: x. See {0} --help.", program()));
-    }
-
-    #[test]
-    fn success_line_as_the_window_writes_it() {
-        assert_eq!(fmt_bytes(1536 * 1024), "1.5 MB");
-        assert_eq!(fmt_bytes(1000 * 1024 * 1024), "1,000.0 MB");
-        assert_eq!(fmt_bytes(3 << 30), "3.00 GB");
-        assert_eq!(grouped(1234567.0, 0), "1,234,567");
-        assert_eq!(grouped(999.0, 0), "999");
-        assert_eq!(
-            saved("a.png", 5202, 300, 2 << 20, 0.25, "kept sRGB IEC61966-2.1"),
-            "Saved a.png  \u{b7}  5,202 \u{d7} 300 px  \u{b7}  2.0 MB  \u{b7}  0.2 s  \u{b7}  colour: kept sRGB IEC61966-2.1"
-        );
-    }
-}

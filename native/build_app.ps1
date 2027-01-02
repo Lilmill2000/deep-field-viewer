@@ -32,7 +32,8 @@ still built by build.ps1, which this does not touch.
               Rust's GNU toolchain: rustup target add --toolchain
               stable-x86_64-pc-windows-gnu <target>; one that is not there is
               skipped
-  -Package    the two programs that are shipped (packaging\build.ps1), into
+  -Package    the two programs and the Explorer's DLL (dfv_thumbs.dll) that are
+              shipped (packaging\build.ps1), into
               native\target\package: no path of the PC that builds them is in
               them, and Rust is the version whose licences the package names
   -Arm        the same for Windows on Arm (aarch64-pc-windows-gnullvm), whose
@@ -191,7 +192,7 @@ try {
         $passed = @()
         foreach ($target in 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu', 'x86_64-apple-darwin', 'aarch64-apple-darwin', $armTarget) {
             if ($there -notcontains $target) { Write-Host "${target}: skipped, Rust's part for it is not installed"; continue }
-            foreach ($crate in 'dfv_core', 'dfv_engine', 'dfv_app') {
+            foreach ($crate in 'dfv_core', 'dfv_engine', 'dfv_jobs', 'dfv_app', 'dfv_server', 'dfv_lib', 'dfv_thumbs') {
                 & cargo @toolchain check -p $crate --all-targets --release --locked --keep-going --message-format short --target $target
                 if ($LASTEXITCODE -eq 0) { $passed += "$crate for $target" } else { $failed += "$crate for $target" }
             }
@@ -202,18 +203,23 @@ try {
         return
     }
     if ($Test) {
-        & cargo @toolchain test -p dfv_engine -p dfv_app --release --locked
+        & cargo @toolchain test -p dfv_engine -p dfv_jobs -p dfv_app -p dfv_thumbs --release --locked
         if ($LASTEXITCODE -ne 0) { throw 'The engine or app tests failed' }
     }
     & cargo @toolchain build -p dfv_app --release --locked @goal
     if ($LASTEXITCODE -ne 0) { throw 'Building dfv_app.exe and dfv_console.exe failed' }
+    if ($Package) {
+        # (On its own: with the other two in one build its crates' features would count for them, too.)
+        & cargo @toolchain build -p dfv_thumbs --release --locked @goal
+        if ($LASTEXITCODE -ne 0) { throw 'Building dfv_thumbs.dll failed' }
+    }
 } finally {
     $env:PATH = $oldPath
     foreach ($k in $vars.Keys) { [Environment]::SetEnvironmentVariable($k, $oldVars[$k], 'Process') }
     Pop-Location
 }
 
-foreach ($name in 'dfv_app.exe', 'dfv_console.exe') {
+foreach ($name in @('dfv_app.exe', 'dfv_console.exe') + @(if ($Package) { 'dfv_thumbs.dll' })) {
     $exe = Join-Path $PSScriptRoot "$out\$name"
     $size = (Get-Item $exe).Length
     Write-Host "Built $exe ($([math]::Round($size / 1KB)) KB)"

@@ -13,6 +13,10 @@
 //!    `rare::plan` (run first for their kinds, as in Python). The kinds this
 //!    version drops (PHASE5_DESIGN 4.10) get the dropped-kind message before
 //!    any of these.
+//!
+//! Before all of them, where a smaller picture will do (`How::enough`): of a JPEG
+//! `jpeg::scaled::plan_scaled`, of a camera RAW `raw::plan_smaller`. (A WebP's own
+//! reader sees to it: `small::webp`.)
 
 use std::path::Path;
 
@@ -26,6 +30,7 @@ use crate::jpeg;
 use crate::messages;
 use crate::png;
 use crate::rare;
+use crate::raw;
 use crate::small;
 use crate::sniff::Kind;
 use crate::store::{holding, unpacked_whole, Header, Plan};
@@ -61,6 +66,13 @@ pub(crate) fn nothing_applied(kind: Option<Kind>) -> Error {
 /// few rows at a time, where `big` does that for its kind.
 pub(crate) fn plan(path: &Path, kind: Option<Kind>, budget: Budget) -> Result<Planned, Error> {
     let Some(kind) = kind else { return Err(Error::unreadable(foreign::words(path), Vec::<String>::new()).final_()) };
+    // (Also of one that would be too big to be held.)
+    if let Some(planned) = jpeg::scaled::plan_scaled(path, kind, budget)? {
+        return Ok(planned);
+    }
+    if let Some(planned) = raw::plan_smaller(path, kind, budget)? {
+        return Ok(planned);
+    }
     if !holding() {
         return plan_whole(path, kind, budget);
     }

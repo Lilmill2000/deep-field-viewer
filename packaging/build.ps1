@@ -2,7 +2,8 @@
 Builds the Windows downloads into build\release (P6-R2, docs/PHASE6_DESIGN.md 7.4):
   DeepFieldViewer-<version>-Setup.exe           one-click installer (no admin needed). It holds the
                                                 programs for x86-64 and for Arm and installs the
-                                                PC's own: nobody has to know which one that is
+                                                PC's own: nobody has to know which one that is;
+                                                and the DLL for the Explorer's thumbnails
   DeepFieldViewer-<version>-Portable.zip        extract anywhere and run, nothing installed: x86-64
   DeepFieldViewer-<version>-Portable-arm64.zip  the same for Windows on Arm
 
@@ -16,7 +17,7 @@ Builds the Windows downloads into build\release (P6-R2, docs/PHASE6_DESIGN.md 7.
                   Not to be shipped
 
 Whoever signs does it in between: first `Deep Field Viewer.exe` and `.com` in both app
-folders, then the installer (.github\workflows\package-windows.yml has the steps).
+folders and the `dfv_thumbs.dll` beside each, then the installer (.github\workflows\package-windows.yml has the steps).
 Nothing here asks for a key. The version is the one in native\dfv_app\Cargo.toml.
 packaging\check_package.py looks at what was made and refuses what shouldn't be shipped.
 
@@ -54,6 +55,8 @@ if ($Stage -in 'all', 'app') {
         Copy-Item (Join-Path $built 'dfv_console.exe') (Join-Path $kind.Dist 'Deep Field Viewer.com')
         Copy-Item (Join-Path $Root 'LICENSE') (Join-Path $kind.Dist 'LICENSE.txt')
         Copy-Item (Join-Path $Root "native\third_party\notices\$($kind.Notices)") (Join-Path $kind.Dist 'licences.txt')
+        # (Beside the app folder, not in it: the installer alone has it, as it has to be registered.)
+        Copy-Item (Join-Path $built 'dfv_thumbs.dll') (Join-Path (Split-Path -Parent $kind.Dist) 'dfv_thumbs.dll')
         & $Python (Join-Path $PSScriptRoot 'check_package.py') app $kind.Name
         if ($LASTEXITCODE -ne 0) { throw "The app folder for $($kind.Name) is not as it must be" }
     }

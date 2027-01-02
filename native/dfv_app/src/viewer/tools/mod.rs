@@ -16,6 +16,7 @@ pub mod panel;
 pub mod player;
 pub mod preview;
 pub mod save;
+pub mod settings;
 #[allow(dead_code)] // (all that a tool can want: some only V14 will)
 pub mod slot;
 #[cfg(test)]

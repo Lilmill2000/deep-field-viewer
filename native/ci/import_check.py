@@ -17,7 +17,8 @@ RELEASE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 DEFAULT = ("dfv_app.exe", "engine_bench.exe", "dfv_core.dll")
 
 # In every Windows 10 and 11. A new name here is a decision: is it on every PC, and is it needed before a window shows?
-WINDOWS = {"advapi32.dll", "bcryptprimitives.dll", "comctl32.dll", "comdlg32.dll", "dwmapi.dll", "gdi32.dll", "kernel32.dll",
+# (combase.dll: what dfv_thumbs.dll's errors go through, a part of ole32.dll's own since Windows 8.)
+WINDOWS = {"advapi32.dll", "bcryptprimitives.dll", "combase.dll", "comctl32.dll", "comdlg32.dll", "dwmapi.dll", "gdi32.dll", "kernel32.dll",
            "ntdll.dll", "ole32.dll", "oleaut32.dll", "shell32.dll", "shlwapi.dll", "user32.dll", "userenv.dll", "uxtheme.dll",
            "ws2_32.dll"}
 X64, ARM64 = 0x8664, 0xAA64

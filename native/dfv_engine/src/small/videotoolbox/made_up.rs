@@ -533,9 +533,11 @@ impl Turn {
         ALONE.set(false);
         set(Bad::default());
         mac_decoder_fails(0);
-        // (A session that still had pictures in work may be ended by a thread of its own.)
+        // (A session that still had pictures in work may be ended by a thread of its own. So is
+        // the one of `look_for_a_decoder`, which isn't counted.)
         let began = Instant::now();
-        while mac_decoder_counts().open > 0 && began.elapsed() < Duration::from_secs(10) {
+        let all_gone = || mac_decoder_counts().open == 0 && LIVE.load(Ordering::Acquire) <= 2 * open && POOLS.load(Ordering::Acquire) == 0;
+        while !all_gone() && began.elapsed() < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(5));
         }
         let counts = mac_decoder_counts();

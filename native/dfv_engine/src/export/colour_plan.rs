@@ -2,7 +2,7 @@
 //! `imaging.colour_plan` (imaging.py:2270-2297), line for line, and the sRGB
 //! profile the app embeds (`imaging.srgb_profile_bytes`, 274-281).
 
-use crate::colour::{profile_name, srgb_already};
+use crate::colour::{profile_is_srgb, profile_name, srgb_already};
 use crate::error::Error;
 use crate::export::formats::SaveFormat;
 
@@ -41,6 +41,21 @@ pub struct ColourPlan {
     pub convert: bool,
     pub embed: Embed,
     pub note: String,
+}
+
+impl ColourPlan {
+    /// This plan for a file that doesn't say so when its numbers are sRGB's
+    /// (`Request::tag` off). `icc`: the source's profile; one that isn't sRGB stays.
+    pub fn untagged(self, icc: Option<&[u8]>) -> Result<ColourPlan, Error> {
+        let note = match self.embed {
+            Embed::Srgb => self.note.trim_end_matches("tagged as sRGB").trim_end_matches([' ', ',', ';']).to_string(),
+            Embed::Source if profile_is_srgb(icc.unwrap_or_default())? => {
+                format!("{} in source; saved without a profile", self.note.trim_start_matches("kept "))
+            }
+            _ => return Ok(self),
+        };
+        Ok(ColourPlan { embed: Embed::Nothing, note, ..self })
+    }
 }
 
 /// `imaging.profile_is_print_ready`: print labs expect sRGB or Adobe RGB

@@ -11,9 +11,15 @@ name = "dfv_core"
 crate-type = ["cdylib", "rlib"]     # rlib added: dfv_engine links it
 doctest = false                     # rlib would turn doc tests on; keep `cargo test` as it was
 
+[features]
+default = ["exports"]
+# The C functions of dfv_core.dll, for the Python app. Those who link it as a crate leave
+# them out: a library of theirs would export them too (dfv_lib).
+exports = []
+
 [workspace]
-members = ["dfv_engine", "dfv_app"]
-exclude = ["spike"]                 # spike has its own [workspace] and lock
+members = ["dfv_engine", "dfv_jobs", "dfv_app", "dfv_server", "dfv_lib", "dfv_thumbs"]
+exclude = ["spike", "fuzz"]         # each has its own [workspace] and lock
 resolver = "2"
 
 # dfv_core itself is pure Rust (dfv_core.dll for the Python app needs no C

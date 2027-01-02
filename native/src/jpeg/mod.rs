@@ -484,7 +484,7 @@ unsafe fn strip_args(
 ///
 /// # Safety
 /// The pointers must be valid for the sizes described.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub unsafe extern "C" fn dfv_jpeg_strip(
     pixels: *const u8,
     stride: isize,
@@ -540,7 +540,7 @@ pub unsafe extern "C" fn dfv_jpeg_strip(
 ///
 /// # Safety
 /// The pointers must be valid for the sizes described.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub unsafe extern "C" fn dfv_jpeg_count(
     pixels: *const u8,
     stride: isize,
@@ -576,7 +576,7 @@ pub unsafe extern "C" fn dfv_jpeg_count(
 ///
 /// # Safety
 /// `freq` must hold 256 counts, `table` 272 bytes, `used` one int.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub unsafe extern "C" fn dfv_jpeg_optimal_table(freq: *const u64, ensure: i32, table: *mut u8, used: *mut i32) -> i32 {
     guard(|| {
         if freq.is_null() || table.is_null() || used.is_null() {
@@ -616,7 +616,7 @@ pub unsafe extern "C" fn dfv_jpeg_optimal_table(freq: *const u64, ensure: i32, t
 /// # Safety
 /// `head` must be readable for `head_len` bytes and `data` for `len`; `bad`
 /// must point to one u32.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub unsafe extern "C" fn dfv_jpeg_check(
     head: *const u8,
     head_len: usize,

@@ -1,0 +1,46 @@
+# dfv-server for the whole machine, under a user of its own that exists only while it runs.
+# Options go into /etc/dfv-server.env, one to a line: DFV_SERVER_LISTEN=127.0.0.1:8790
+# Nobody else may read a token there. Make it with: install -m 600 /dev/null /etc/dfv-server.env
+[Unit]
+Description=Deep Field engine: pictures for other programs
+Documentation=https://github.com/Lilmill2000/deep-field-viewer/blob/main/docs/SERVER.md
+After=network.target
+
+[Service]
+ExecStart=/usr/local/bin/dfv-server
+EnvironmentFile=-/etc/dfv-server.env
+DynamicUser=yes
+StateDirectory=dfv-server
+StateDirectoryMode=0700
+Restart=on-failure
+# The server takes three quarters of this for its pictures. One that overruns it ends alone, not the server.
+MemoryMax=2G
+MemorySwapMax=0
+OOMPolicy=continue
+TasksMax=512
+LimitCORE=0
+# It gives those at work 8 seconds.
+TimeoutStopSec=15
+KillMode=mixed
+
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

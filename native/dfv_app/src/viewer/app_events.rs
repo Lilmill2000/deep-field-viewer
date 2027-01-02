@@ -447,6 +447,7 @@ pub(super) fn key(win: Win, key: Key, mods: Mods, repeat: bool) -> bool {
             after(win);
             true
         }
+        Key::Char(',') if ctrl => settings(win),
         // F11 toggles full screen; Esc leaves it (`keyPressEvent`, 2186-2195).
         Key::F11 => full_screen_key(win),
         Key::Escape if with_app(|a| a.full) == Some(true) => full_screen_key(win),
@@ -458,6 +459,20 @@ pub(super) fn key(win: Win, key: Key, mods: Mods, repeat: bool) -> bool {
         Key::Char(ch) if !ctrl => handled(win, with_app(|a| a.on_char(ch))),
         _ => false,
     }
+}
+
+/// The settings, by their key or from the window's menu.
+pub(super) fn settings(win: Win) -> bool {
+    // (Under a box of the system's or of ours it is not the turn of another.)
+    #[cfg(windows)]
+    if !win.enabled() {
+        return false;
+    }
+    let opened = with_app(|a| a.settings()) == Some(true);
+    if opened {
+        after(win);
+    }
+    opened
 }
 
 fn full_screen_key(win: Win) -> bool {

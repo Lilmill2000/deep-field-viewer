@@ -263,6 +263,26 @@ pub fn resized_plan(w: u32, h: u32, out_w: u32, out_h: u32, linear: bool) -> Res
     ResizedPlan { resize, affine }
 }
 
+/// `resized_plan` for the level box `b` of a picture held smaller than it is
+/// (`Header::full`), and the part of the frame it looks at. What is half a pixel there is
+/// several of the picture, so the box isn't brought to whole ones as `axis_crop_pixels` does.
+/// (The result is smaller than the box: `jpeg::scaled::SPARE`.)
+pub fn smaller_plan([cx, cy, w, h]: CropBox, (sw, sh): (u32, u32), (out_w, out_h): (u32, u32), linear: bool) -> ((u32, u32, u32, u32), ResizedPlan) {
+    // (Where it starts, and the whole pixels it lies in.)
+    let side = |from: f64, to: f64, all: u32| {
+        let (from, to) = (from.clamp(0.0, all as f64 - 1.0), to.min(all as f64));
+        let first = from.floor();
+        (first as u32, (to.ceil() - first) as u32, from - first, to - from)
+    };
+    let (x, rw, left, w) = side(cx - w / 2.0, cx + w / 2.0, sw);
+    let (y, rh, top, h) = side(cy - h / 2.0, cy + h / 2.0, sh);
+    let mut plan = resized_plan(rw, rh, out_w, out_h, linear);
+    if let Some(call) = &mut plan.resize {
+        call.crop = Some([left, top, w, h]);
+    }
+    ((x, y, rw, rh), plan)
+}
+
 /// The calls `_native_turned` makes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TurnedPlan {

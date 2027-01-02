@@ -1,0 +1,24 @@
+[package]
+name = "dfv_lib"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Deep Field Viewer's engine as a library for C: deepfield.h (docs/ENGINE_DESIGN.md, 3.6)"
+publish = false
+
+[lib]
+name = "deepfield"
+crate-type = ["cdylib"]
+
+[features]
+# dfv_engine's: `cargo build -p dfv_lib --features bundled-hevc`.
+bundled-hevc = ["dfv_engine/bundled-hevc"]
+
+# (Built by itself, `-p dfv_lib`, it has none of dfv_core's own C exports: its feature
+# `exports` is then off. A build of both at once turns it on for both.)
+[dependencies]
+dfv_engine = { path = "../dfv_engine" }
+dfv_jobs = { path = "../dfv_jobs" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.191"               # dfv_engine's: memfd_create, dladdr

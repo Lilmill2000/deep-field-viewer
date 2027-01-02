@@ -215,7 +215,7 @@ fn vips_header(data: &[u8]) -> Result<Facts, String> {
 fn vips_lax_words(data: &[u8], libjpeg: String) -> String {
     let Some(at) = cut_in_kept_segment(data) else { return libjpeg };
     // The bytes as libjpeg is given them: the file's, then FF D9 again and again.
-    let byte = |p: usize| data.get(p).copied().unwrap_or(if (p - data.len()) % 2 == 0 { 0xFF } else { 0xD9 });
+    let byte = |p: usize| data.get(p).copied().unwrap_or_else(|| if (p - data.len()) % 2 == 0 { 0xFF } else { 0xD9 });
     let length = (byte(at) as usize) << 8 | byte(at + 1) as usize;
     let end = at + 2 + length.saturating_sub(2);
     let Some(past) = end.checked_sub(data.len()).filter(|&n| n > 0) else { return libjpeg };

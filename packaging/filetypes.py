@@ -1,12 +1,13 @@
 """The packages' file types, made from the program's own table (P6-R1).
 
-    python packaging/filetypes.py [--app PROGRAM]           write the four files
+    python packaging/filetypes.py [--app PROGRAM]           write the five files
     python packaging/filetypes.py [--app PROGRAM] --check   say which are out of date (exit code 1)
 
 What `formats --json` says of the kinds that open goes into
 
     packaging/windows/filetypes.iss   the lists that installer.iss goes through
     packaging/linux/dfv.desktop       the MIME types
+    packaging/linux/dfv.thumbnailer   the same: what file managers ask for small pictures of
     packaging/linux/dfv.xml           those that Linux' shared list of file types lacks, and endings it doesn't know
     packaging/macos/Info.plist        the document types, and the version of Cargo.toml
 
@@ -58,7 +59,7 @@ def told(app):
     """Every kind, as `formats --json` has it."""
     told = json.loads(subprocess.run([str(app), "formats", "--json"], capture_output=True, check=True).stdout)
     if told["form"] != 1:
-        raise SystemExit(f"formats --json has form {told['form']}: read native/dfv_app/src/cmd_formats.rs, then change this script")
+        raise SystemExit(f"formats --json has form {told['form']}: read native/dfv_jobs/src/list.rs, then change this script")
     return told["kinds"]
 
 
@@ -82,12 +83,25 @@ def windows(kinds):
     return "\n".join(lines) + "\n"
 
 
+def mimes(kinds):
+    return ";".join(m for k in kinds for m in (k["mime"], *k["more_mimes"])) + ";"
+
+
 def linux(kinds):
-    mimes = [m for k in kinds for m in (k["mime"], *k["more_mimes"])]
     return "\n".join([f"# {FROM}", "[Desktop Entry]", "Type=Application", "Version=1.0", f"Name={NAME}", "GenericName=Image Viewer",
                       f"Comment={ABOUT}", "Exec=dfv %f", "Icon=dfv", "Terminal=false", "Categories=Graphics;Viewer;Photography;",
                       # (The window's name on X11 and Wayland: viewer/os/winit.)
-                      "StartupWMClass=dfv", f"MimeType={';'.join(mimes)};"]) + "\n"
+                      "StartupWMClass=dfv", f"MimeType={mimes(kinds)}"]) + "\n"
+
+
+def thumbnailer(kinds):
+    """GNOME, Cinnamon, MATE and Xfce look for it in /usr/share/thumbnailers, and GNOME's runs it with nothing but /usr to
+    see: a distribution's package can put it there, and no other. %i is the picture, %o the PNG, %s its longer side."""
+    return "\n".join([f"# {FROM}", "[Thumbnailer Entry]", "TryExec=dfv",
+                      # (One picture of an animation, the camera's own JPEG of a RAW file, and 8 bits in sRGB: nobody asks
+                      # a small picture for its profile.)
+                      "Exec=dfv convert %i %o --format png --fit %s --page 1 --raw preview --depth 8 --colour srgb --remove-details",
+                      f"MimeType={mimes(kinds)}"]) + "\n"
 
 
 def linux_types(kinds):
@@ -130,7 +144,7 @@ def macos(kinds, version):
 def make(kinds, version):
     """{file: what it must hold}."""
     return {HERE / "windows" / "filetypes.iss": windows(kinds), HERE / "linux" / "dfv.desktop": linux(kinds),
-            HERE / "linux" / "dfv.xml": linux_types(kinds),
+            HERE / "linux" / "dfv.thumbnailer": thumbnailer(kinds), HERE / "linux" / "dfv.xml": linux_types(kinds),
             HERE / "macos" / "Info.plist": macos(kinds, version)}
 
 

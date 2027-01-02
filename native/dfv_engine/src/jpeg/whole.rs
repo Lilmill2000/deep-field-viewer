@@ -560,6 +560,12 @@ fn damage_from_end(data: &[u8], check: Option<Check>, end: &End) -> Option<bool>
     }
 }
 
+/// Whether the rules find nothing wrong with `data`, whose one scan stage one has read
+/// to `end`, without another walk of it.
+pub(crate) fn sound(data: &[u8], jpeg: &JpegHeader, end: &End) -> bool {
+    damage_from_end(data, check_args(data, jpeg), end) == Some(false)
+}
+
 /// The damage verdict a load of `data` gives (rules 1 and 2), and whether
 /// stage one's walk settled it (decision 21) rather than the separate check:
 /// the load's own code, for the test that holds the two verdicts against

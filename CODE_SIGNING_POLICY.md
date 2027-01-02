@@ -6,7 +6,7 @@ Free code signing provided by [SignPath.io](https://about.signpath.io), certific
 
 ## What is signed
 
-Release downloads on the [Releases page](https://github.com/Lilmill2000/deep-field-viewer/releases): `Deep Field Viewer.exe` (the app) and `Deep Field Viewer.com` (its helper for the command line), each built for x86-64 and for Arm, both in the installer and in the portable zips, and `DeepFieldViewer-<version>-Setup.exe` (the installer). The download holds no other programs or libraries: the open-source libraries it uses are compiled from source and linked into the app, and their licences are in `licences.txt` beside it ([the same text here](native/third_party/notices/windows.txt), [for Arm here](native/third_party/notices/windows-arm64.txt)).
+Release downloads on the [Releases page](https://github.com/Lilmill2000/deep-field-viewer/releases): `Deep Field Viewer.exe` (the app) and `Deep Field Viewer.com` (its helper for the command line), each built for x86-64 and for Arm, both in the installer and in the portable zips; `dfv_thumbs-<version>.dll` (the thumbnails for the Windows Explorer, for both kinds of PC, in the installer only); and `DeepFieldViewer-<version>-Setup.exe` (the installer). The download holds no other programs or libraries: the open-source libraries they use are compiled from source and linked into the app and the DLL, and their licences are in `licences.txt` beside it ([the same text here](native/third_party/notices/windows.txt), [for Arm here](native/third_party/notices/windows-arm64.txt)).
 
 Every signed file is built from this repository's source code by the [GitHub Actions workflow](.github/workflows/package-windows.yml) on GitHub-hosted runners, and every release is approved by hand before it is signed.
 

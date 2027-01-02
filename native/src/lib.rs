@@ -17,6 +17,9 @@
 //! distance in bytes from one row to the next, so a crop of a bigger picture
 //! is passed without copying it.
 
+// (Without the C functions much of what they use has no other user.)
+#![cfg_attr(not(feature = "exports"), allow(dead_code))]
+
 mod affine;
 pub mod api;
 mod cpu;
@@ -232,7 +235,7 @@ pub(crate) fn check_pixels(what: &str, ptr: *const u8, stride: isize, w: i64, h:
 
 /// Version of this interface (see VERSION). A DLL without this function is
 /// older than version 2.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub extern "C" fn dfv_version() -> u32 {
     VERSION
 }
@@ -242,7 +245,7 @@ pub extern "C" fn dfv_version() -> u32 {
 ///
 /// # Safety
 /// `buf` must be NULL or writable for `cap` bytes.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub unsafe extern "C" fn dfv_last_error(buf: *mut c_char, cap: usize) -> usize {
     catch_unwind(|| {
         LAST_ERROR
@@ -261,7 +264,7 @@ pub unsafe extern "C" fn dfv_last_error(buf: *mut c_char, cap: usize) -> usize {
 }
 
 /// The instruction set in use: 1 = plain x86-64 (SSE2), 2 = SSE4.1, 3 = AVX2.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub extern "C" fn dfv_cpu_level() -> i32 {
     catch_unwind(|| cpu::level() as i32).unwrap_or(1)
 }
@@ -269,7 +272,7 @@ pub extern "C" fn dfv_cpu_level() -> i32 {
 /// Hold the library to `level` or less (1, 2 or 3 as above; anything else
 /// lifts the limit). For tests and for ruling a fast path out; it applies to
 /// calls that start afterwards. Returns the level now in use.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub extern "C" fn dfv_set_cpu_limit(level: i32) -> i32 {
     catch_unwind(|| {
         cpu::set_limit(cpu::Level::from_i32(level).unwrap_or(cpu::Level::Avx2));
@@ -279,7 +282,7 @@ pub extern "C" fn dfv_set_cpu_limit(level: i32) -> i32 {
 }
 
 /// How many threads the shared pool has (it is started by this call if need be).
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub extern "C" fn dfv_threads() -> i32 {
     catch_unwind(|| pool::pool().current_num_threads() as i32).unwrap_or(0)
 }
@@ -294,7 +297,7 @@ pub extern "C" fn dfv_threads() -> i32 {
 /// `src` must hold `2 * out_h` rows of `2 * out_w` pixels, `src_stride` bytes
 /// apart; `dst` must have room for `out_h` rows of `out_w` pixels,
 /// `dst_stride` bytes apart. The two must not overlap.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub unsafe extern "C" fn dfv_half_rgb8(
     src: *const u8,
     src_stride: isize,

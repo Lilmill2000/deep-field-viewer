@@ -1,4 +1,4 @@
-"""Builds and runs the tests of dfv_core, dfv_engine and dfv_app, and says how
+"""Builds and runs the tests of our own crates (CRATES), and says how
 many passed, failed and were skipped, and why (native.yml, PHASE6_DESIGN 7.2).
 
     python3 native/ci/run_tests.py build     builds them; what is built stands in target/quick/tests.json
@@ -30,7 +30,7 @@ import time
 NATIVE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QUICK = os.path.join(NATIVE, "target", "quick")
 LIST = os.path.join(QUICK, "tests.json")
-CRATES = ("dfv_core", "dfv_engine", "dfv_app")
+CRATES = ("dfv_core", "dfv_engine", "dfv_jobs", "dfv_app", "dfv_server", "dfv_lib", "dfv_thumbs")
 # The library we changed that has code of its own for each kind of processor.
 CHANGED = ["-p", "flashraw", "--lib"]
 LIMIT = 900         # seconds for one program; one of LONG and big_tiles have twice that (`big` on Windows on Arm: 760, and once more than 900)
@@ -71,7 +71,8 @@ RESULT = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)
 def build():
     env = {**os.environ, "CARGO_PROFILE_RELEASE_LTO": "off", "CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16"}
     start, made = time.monotonic(), []
-    for which in ([a for c in CRATES for a in ("-p", c)], CHANGED):
+    # (dfv_core by itself: its C functions, a feature, would be built into all others, too.)
+    for which in (["-p", "dfv_core"], [a for c in CRATES if c != "dfv_core" for a in ("-p", c)], CHANGED):
         args = ["cargo", "test", *which, "--release", "--locked", "--no-run", "--target-dir", QUICK,
                 "--message-format", "json-render-diagnostics", *(["--offline"] if os.environ.get("DFV_OFFLINE") else [])]
         done = subprocess.run(args, cwd=NATIVE, env=env, stdout=subprocess.PIPE, text=True, encoding="utf-8")

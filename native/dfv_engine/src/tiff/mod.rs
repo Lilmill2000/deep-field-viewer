@@ -866,7 +866,7 @@ fn tiff_plan(src: &FileSource, ifd: &Ifd, p: &Page, f: &Facts, header: &mut Head
         }
         let bytes = how::long(opening.max(w as u128 * h as u128 * 3));
         let (width, height, tasks) = (w as u32, h as u32, (h as u32).div_ceil(band_h));
-        how::takes(how::Decodes { width, height, bytes, scratch: how::long(scratch), tasks, spreads: true }).map_err(NoPlan::Error)
+        how::takes(how::Decodes { width, height, full: None, bytes, scratch: how::long(scratch), tasks, spreads: true }).map_err(NoPlan::Error)
     };
 
     // Stored as plain numbers in one run: read with plain file reads (imaging.py:968-986).

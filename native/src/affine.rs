@@ -228,7 +228,7 @@ pub(crate) fn affine(level: Level, job: &Job, threads: i32, hooks: &Hooks) -> Re
 ///
 /// # Safety
 /// The pointers must describe readable / writable memory of the stated size; `m` six doubles.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub unsafe extern "C" fn dfv_affine_rgb8(
     src: *const u8,
     src_stride: isize,

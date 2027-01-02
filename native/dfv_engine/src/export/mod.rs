@@ -56,7 +56,7 @@ pub mod avif;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use dfv_core::api::CoreError;
@@ -108,6 +108,11 @@ pub struct Request {
     pub fmt: &'static SaveFormat,
     /// None: `spec.quality or 90`.
     pub quality: Option<u8>,
+    /// `quality` is the number other programs give the format's encoder, not one of
+    /// DFV's scale: libwebp's, libheif's (AVIF), cjxl's, a hundred times jxrlib's level.
+    /// (JPEG's is the same on both; a JPEG 2000 has only DFV's. No `quality`: the
+    /// format's default, as ever.)
+    pub own_quality: bool,
     pub lossless: bool,
     /// JPEG's chroma factors (hs, vs); (1, 1) for 4:4:4.
     pub subsampling: (u8, u8),
@@ -119,6 +124,10 @@ pub struct Request {
     /// None: the picture's own (`sane_ppi`), else 96.
     pub ppi: Option<f64>,
     pub colour: Colour,
+    /// An sRGB picture carries the sRGB profile (588 bytes), or its source's. Off: none,
+    /// which every reader takes for sRGB; only a TIFF's floats always have theirs, as
+    /// readers would scale them without. Any other profile stays.
+    pub tag: bool,
     pub linear: bool,
     /// The export's threads (`worker_count()`).
     pub threads: usize,
@@ -151,6 +160,9 @@ pub struct Request {
     pub webp_refuse: bool,
     /// It becomes a page of this file (`pages` sets it).
     pub into: Option<pages::Into>,
+    /// The file is put here, and none is made: for a format that isn't one of `WRITERS`,
+    /// with a `part` whose name nothing has.
+    pub in_memory: Option<Arc<Mutex<Vec<u8>>>>,
 }
 
 impl Request {
@@ -160,6 +172,7 @@ impl Request {
         Request {
             fmt,
             quality: None,
+            own_quality: false,
             lossless: false,
             subsampling: (1, 1),
             box_: None,
@@ -167,6 +180,7 @@ impl Request {
             angle: 0.0,
             ppi: None,
             colour: Colour::Auto,
+            tag: true,
             linear: false,
             threads: crate::worker_count(),
             ram: None,
@@ -181,6 +195,7 @@ impl Request {
             progress: None,
             webp_refuse: false,
             into: None,
+            in_memory: None,
         }
     }
 
@@ -218,6 +233,11 @@ impl Request {
     /// `spec.quality or 90` unless asked for (save_array clamps it to 1..100).
     fn quality(&self) -> i64 {
         self.quality.map_or(if self.fmt.quality != 0 { self.fmt.quality as i64 } else { 90 }, i64::from)
+    }
+
+    /// Whether that is the encoder's own number: the default isn't.
+    fn own_quality(&self) -> bool {
+        self.own_quality && self.quality.is_some()
     }
 }
 
@@ -471,6 +491,7 @@ struct Job<'a> {
     out_h: u32,
     ppi: f64,
     quality: i64,
+    own_quality: bool,
     lossless: bool,
     embed: Option<&'a [u8]>,
     note: String,
@@ -526,6 +547,7 @@ impl<'a> Job<'a> {
             out_w: s.out_w,
             out_h: s.out_h,
             quality: req.quality(),
+            own_quality: req.own_quality(),
             lossless: req.lossless(),
             embed: s.embed,
             note: s.note.clone(),
@@ -557,6 +579,7 @@ impl<'a> Job<'a> {
             icc: self.embed,
             ppi: self.ppi,
             quality: self.quality,
+            own_quality: self.own_quality,
             lossless: self.lossless,
             meta: &self.details.meta,
             threads: self.threads,
@@ -565,13 +588,22 @@ impl<'a> Job<'a> {
         };
         let r = match &self.req.into {
             Some(into) => into.page(&page),
-            None => extra::save(&self.part, key, &page),
+            None => self.write_page(&page),
         };
         if key == "jxr" && r.is_ok() && self.embed.is_some() && !extra::jxr::tagged(&self.part) {
             self.note = extra::jxr::words_without_profile(&self.note, false);
         }
         self.phases.encode_ms = Some(ms_since(t));
         r
+    }
+
+    /// A writer that is none of `WRITERS` writes `page`: the `.part` file, or `in_memory`.
+    fn write_page(&self, page: &Page) -> Result<(), Refusal> {
+        let key = self.req.fmt.key;
+        match &self.req.in_memory {
+            Some(held) => extra::save_in_memory(held, key, page),
+            None => extra::save(&self.part, key, page),
+        }
     }
 
     /// One of `WRITERS` writes the `.part` file from rows as they come. Nothing
@@ -611,15 +643,15 @@ impl<'a> Job<'a> {
                 tiff::write_from(&self.part, rows, self.embed, self.ppi, meta, self.threads, &options, self.cancel, told).map(drop)
             }
             "jxl" => {
-                let settings = jxl::Settings::new(self.quality, self.lossless);
+                let settings = jxl::Settings::asked(self.quality, self.own_quality, self.lossless);
                 jxl::write_from(&self.part, rows, settings, details, self.threads, self.most, self.cancel, told)
             }
             "webp" => {
-                let settings = webp::Settings { refuse: self.req.webp_refuse, ..webp::Settings::new(self.quality, self.lossless) };
+                let settings = webp::Settings { refuse: self.req.webp_refuse, ..webp::Settings::asked(self.quality, self.own_quality, self.lossless) };
                 webp::write_from(&self.part, rows, settings, Tags { icc: self.embed, ppi: self.ppi, meta: &self.details.meta }, self.threads, self.cancel, told)
             }
             "avif" => {
-                let settings = avif::Settings::new(self.quality, self.lossless);
+                let settings = avif::Settings::asked(self.quality, self.own_quality, self.lossless);
                 avif::write_from(&self.part, rows, settings, Tags { icc: self.embed, ppi: self.ppi, meta: &self.details.meta }, self.threads, self.cancel, told)
             }
             key => Err(Stop::Words(Error::internal(format!("{key} isn't written from rows as they come")))),
@@ -745,7 +777,10 @@ fn steps<'a>(h: &'a Header, req: &Request, out: &Path, ram: Option<u64>, reading
     let ppi = req.ppi.unwrap_or_else(|| h.ppi.and_then(sane_ppi).unwrap_or(96.0));
 
     // 6. Colour.
-    let plan = colour_plan(icc, req.colour, spec, h.grey, lossless).map_err(unsaved)?;
+    let mut plan = colour_plan(icc, req.colour, spec, h.grey, lossless).map_err(unsaved)?;
+    if !req.tag && !rich::floats(h, req) {
+        plan = plan.untagged(icc).map_err(unsaved)?;
+    }
     let embed: Option<&[u8]> = match plan.embed {
         Embed::Nothing => None,
         Embed::Srgb => Some(srgb_profile_bytes()),
@@ -763,7 +798,9 @@ fn steps<'a>(h: &'a Header, req: &Request, out: &Path, ram: Option<u64>, reading
     if req.part.is_none() || reading.is_some() {
         target::check_there(out, reading).map_err(Refusal::Words)?;
     }
-    target::check_folder(out, req.folder_tried).map_err(Refusal::Words)?;
+    if req.in_memory.is_none() {
+        target::check_folder(out, req.folder_tried).map_err(Refusal::Words)?;
+    }
 
     let free = ram.unwrap_or_else(ram_for_an_open);
     // (On the plain road.)
@@ -1140,7 +1177,7 @@ impl Job<'_> {
             }
             made
         } else {
-            maker.resampled(from, s.b, s.angle, (self.out_w, self.out_h), all.upto(making / of))?
+            maker.resampled(from, s.b, s.angle, (self.out_w, self.out_h), s.header.full.is_some(), all.upto(making / of))?
         };
         if !own {
             self.phases.resample_ms = Some(ms_since(t));

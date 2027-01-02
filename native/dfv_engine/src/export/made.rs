@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicI32;
 
 use super::geometry::{
-    affine_into, axis_crop_pixels, is_level, pixels, resize_into, resized_plan, turn_area, turned_plan, AffineCall, CropBox,
+    affine_into, axis_crop_pixels, is_level, pixels, resize_into, resized_plan, smaller_plan, turn_area, turned_plan, AffineCall, CropBox,
     ResizeCall, View,
 };
 use super::parts::{Crop, Parts, Rows};
@@ -183,13 +183,15 @@ impl Maker<'_> {
     }
 
     /// The box `b`, turned by `angle`, as `out_w` x `out_h` pixels, as
-    /// `_native_resized` and `_native_turned` make them.
+    /// `_native_resized` and `_native_turned` make them. `smaller`: `from` is held smaller than
+    /// the picture is (`smaller_plan`).
     pub(super) fn resampled(
         &self,
         from: &Whole,
         b: CropBox,
         angle: f64,
         (out_w, out_h): (u32, u32),
+        smaller: bool,
         stage: Stage,
     ) -> Result<Made, Refusal> {
         let (sw, sh) = from.size();
@@ -197,8 +199,12 @@ impl Maker<'_> {
         // and the part of the picture that they look at.
         let (resize, affine, area);
         if is_level(angle) {
-            let (x, y, w, h) = axis_crop_pixels(b, sw, sh);
-            let plan = resized_plan(w, h, out_w, out_h, self.linear);
+            let ((x, y, w, h), plan) = if smaller {
+                smaller_plan(b, (sw, sh), (out_w, out_h), self.linear)
+            } else {
+                let crop = axis_crop_pixels(b, sw, sh);
+                (crop, resized_plan(crop.2, crop.3, out_w, out_h, self.linear))
+            };
             resize = plan.resize.map(|call| {
                 let [rx, ry, rw, rh] = call.region;
                 ResizeCall { region: [x + rx, y + ry, rw, rh], ..call }

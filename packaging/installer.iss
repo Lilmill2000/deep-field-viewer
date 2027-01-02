@@ -74,6 +74,7 @@ CloseApplicationsFilter=*.exe,*.com
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
 Name: "openwith"; Description: "Add to the ""Open with"" menu for image files (TIFF, PNG, JPEG, FITS, RAW and the rest)"; GroupDescription: "Explorer:"
+Name: "thumbnails"; Description: "Show &thumbnails for files that Windows has none for (PSD, EXR, FITS, PDF and others)"; GroupDescription: "Explorer:"
 
 [Files]
 ; each by its name: nothing else gets in
@@ -86,12 +87,17 @@ Source: "{#Dist}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion{#OnX64}
 Source: "{#Dist}\{#AppCom}"; DestDir: "{app}"; Flags: ignoreversion{#OnX64}
 Source: "{#Dist}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion{#OnX64}
 Source: "{#Dist}\licences.txt"; DestDir: "{app}"; Flags: ignoreversion{#OnX64}
+; What makes the Explorer's thumbnails (docs\EXPLORER_THUMBNAILS.md). It has the version in its name, as the one
+; of before may still be open when this one comes. It lies beside the app folder: the zip doesn't have it.
+#define Thumbs "dfv_thumbs-" + AppVersion + ".dll"
+Source: "{#Dist}\..\dfv_thumbs.dll"; DestDir: "{app}"; DestName: "{#Thumbs}"; Flags: ignoreversion; BeforeInstall: SetAside{#OnX64}
 ; (Arm's come last: all is packed in one piece, and who needs only the first files needn't unpack the rest.)
 #ifndef X64Only
 Source: "{#DistArm}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion; Check: IsArm64
 Source: "{#DistArm}\{#AppCom}"; DestDir: "{app}"; Flags: ignoreversion; Check: IsArm64
 Source: "{#DistArm}\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion; Check: IsArm64
 Source: "{#DistArm}\licences.txt"; DestDir: "{app}"; Flags: ignoreversion; Check: IsArm64
+Source: "{#DistArm}\..\dfv_thumbs.dll"; DestDir: "{app}"; DestName: "{#Thumbs}"; Flags: ignoreversion; BeforeInstall: SetAside; Check: IsArm64
 #endif
 
 [InstallDelete]
@@ -118,6 +124,8 @@ Root: HKA; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueNa
 #define I
 #sub OfKind
 Root: HKA; Subkey: "Software\Classes\{#ProgId}.{#Kind[I]}"; ValueType: string; ValueData: "{#KindName[I]}"; Flags: uninsdeletekey; Tasks: openwith
+; (no badge with the program's icon on the thumbnails)
+Root: HKA; Subkey: "Software\Classes\{#ProgId}.{#Kind[I]}"; ValueType: string; ValueName: "TypeOverlay"; ValueData: ""; Tasks: openwith
 Root: HKA; Subkey: "Software\Classes\{#ProgId}.{#Kind[I]}\DefaultIcon"; ValueType: string; ValueData: """{app}\{#AppExe}"",0"; Tasks: openwith
 Root: HKA; Subkey: "Software\Classes\{#ProgId}.{#Kind[I]}\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""; Tasks: openwith
 #endsub
@@ -132,13 +140,92 @@ Root: HKA; Subkey: "{#AppKey}\Capabilities\FileAssociations"; ValueType: string;
 #for {I = 0; I < Exts; I++} OfExt
 ; the window size and position that 1.1.0 remembered
 Root: HKCU; Subkey: "Software\DeepFieldViewer"; Flags: uninsdeletekey dontcreatekey
+; (What `thumbnails` has written down goes in [Code], and only once all is given back.)
 
 [Run]
+; All that is written for the thumbnails the program writes itself, here and for its setting: so it is
+; given back the same way. (An uninstall runs this before it removes anything.)
+Filename: "{app}\{#AppExe}"; Parameters: "thumbnails {code:Thumbnails}"; StatusMsg: "Setting up the thumbnails..."; Flags: runhidden
 Filename: "{app}\{#AppExe}"; Description: "Start {#AppName} now"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\{#AppExe}"; Parameters: "thumbnails off{code:ForEverybody}"; Flags: runhidden skipifdoesntexist; RunOnceId: "thumbnails"
 
 [UninstallDelete]
 ; the window's place and last choices, cached previews, 1.1.0's error log
 Type: filesandordirs; Name: "{localappdata}\DeepFieldViewer"
+; where the thumbnails' DLL puts large files while it reads them; one may be there still if Windows ended it then
+Type: filesandordirs; Name: "{%TEMP}\Deep Field Viewer thumbnails"
+
+[Code]
+#include AddBackslash(SourcePath) + "windows\thumbnails.iss"
+
+function ForEverybody(Param: String): String;
+begin
+  if IsAdminInstallMode then Result := ' --all-users' else Result := '';
+end;
+
+{ What is switched on now: missing, all, off; empty before the first install that knows thumbnails. }
+function Before: String;
+begin
+  Result := '';
+  RegQueryStringValue(HKA, Records, 'Mode', Result);
+end;
+
+{ The box shows what the program's own setting says, which may be another than at the last install. }
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpSelectTasks) and not WizardSilent then begin
+    if Before = 'off' then WizardSelectTasks('!thumbnails')
+    else if Before <> '' then WizardSelectTasks('thumbnails');
+  end;
+end;
+
+{ For `thumbnails`. Who has chosen "all" in the program keeps it, and an update that asks nothing changes nothing. }
+function Thumbnails(Param: String): String;
+var
+  Asked: Boolean;
+begin
+  Asked := not WizardSilent or (ExpandConstant('{param:TASKS|?}') <> '?') or (ExpandConstant('{param:MERGETASKS|?}') <> '?');
+  Result := Choice(WizardIsTaskSelected('thumbnails'), Asked, Before) + ForEverybody('');
+end;
+
+{ The same version again, while Windows still has its DLL open: that can't be replaced, but it can be
+  renamed. `thumbnails` deletes it later. }
+procedure SetAside;
+var
+  Old: String;
+begin
+  Old := ExpandConstant('{app}\{#Thumbs}');
+  if FileExists(Old) and not DeleteFile(Old) then
+    RenameFile(Old, ExpandConstant('{app}\dfv_thumbs-') + GetDateTimeString('yyyymmddhhnnss', #0, #0) + '.old.dll');
+end;
+
+{ The DLL of before: Windows lets go of it a few seconds after the last thumbnail. }
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+var
+  Found: TFindRec;
+  Folder: String;
+  Tries: Integer;
+  Left: Boolean;
+begin
+  if Step <> usPostUninstall then exit;
+  { (HKA: of an install for everybody never the user's own, who may have the program for himself, too.) }
+  GiveAllBack(HKA);
+  Folder := ExpandConstant('{app}\');
+  for Tries := 1 to 40 do begin
+    Left := False;
+    if FindFirst(Folder + 'dfv_thumbs-*.dll', Found) then begin
+      repeat
+        if not DeleteFile(Folder + Found.Name) then Left := True;
+      until not FindNext(Found);
+      FindClose(Found);
+    end;
+    if not Left then break;
+    Sleep(250);
+  end;
+  RemoveDir(ExpandConstant('{app}'));
+end;
 
 #ifdef Preprocessed
   #expr SaveToFile(Preprocessed)

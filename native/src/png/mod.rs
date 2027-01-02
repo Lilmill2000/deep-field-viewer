@@ -60,7 +60,7 @@ impl Drop for Unfinished {
 ///
 /// # Safety
 /// The pointers must be NULL where that is allowed, or valid for the sizes given.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub unsafe extern "C" fn dfv_png_write(
     path: *const c_char,
     pixels: *const u8,
@@ -183,7 +183,7 @@ pub unsafe extern "C" fn dfv_png_write(
 ///
 /// # Safety
 /// `file` must be readable for `len` bytes, `info` writable, `slabs` writable for `cap` pairs.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub unsafe extern "C" fn dfv_png_scan(file: *const u8, len: usize, info: *mut PngInfo, slabs: *mut u64,
                                       cap: usize) -> i32 {
     guard(|| {
@@ -221,7 +221,7 @@ pub unsafe extern "C" fn dfv_png_scan(file: *const u8, len: usize, info: *mut Pn
 /// # Safety
 /// `file` must be readable for `len` bytes; `out` writable for `rows` rows of
 /// `width` pixels, `pitch` bytes apart.
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub unsafe extern "C" fn dfv_png_read_slab(
     file: *const u8,
     len: usize,
@@ -259,7 +259,7 @@ pub unsafe extern "C" fn dfv_png_read_slab(
 
 /// Free the calling thread's decode scratch memory (one slab's worth; it is
 /// otherwise kept until the thread ends).
-#[no_mangle]
+#[cfg_attr(feature = "exports", no_mangle)]
 pub extern "C" fn dfv_png_release_scratch() {
     guard(|| {
         decode::release_scratch();

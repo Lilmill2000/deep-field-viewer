@@ -1,0 +1,51 @@
+# The readers of what strangers say, tried with libFuzzer (docs/ENGINE_DESIGN.md, 10): the
+# heads and bodies of requests, the options, and the lines of a worker. On Linux, once
+# before a release, 20 minutes each (README.md says how). A workspace and a lock of its own.
+[package]
+name = "dfv_fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+dfv_jobs = { path = "../dfv_jobs" }
+dfv_server = { path = "../dfv_server" }
+libfuzzer-sys = "=0.4.13"
+
+[[bin]]
+name = "head"
+path = "fuzz_targets/head.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "options"
+path = "fuzz_targets/options.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+bench = false
+
+# As in ../Cargo.toml: whoever links the engine needs its changed crates.
+[patch.crates-io]
+flashraw-formats = { path = "../dfv_engine/vendor/flashraw-formats" }
+flashraw = { path = "../dfv_engine/vendor/flashraw" }
+usvg = { path = "../dfv_engine/vendor/usvg" }
+filtra = { path = "../dfv_engine/vendor/filtra" }
+hayro-font = { path = "../dfv_engine/vendor/hayro-font" }
+hayro = { path = "../dfv_engine/vendor/hayro" }
+hayro-interpret = { path = "../dfv_engine/vendor/hayro-interpret" }
+hayro-syntax = { path = "../dfv_engine/vendor/hayro-syntax" }
+vello_cpu = { path = "../dfv_engine/vendor/vello_cpu" }
+jxr-native = { path = "../dfv_engine/vendor/jxr-native" }
+heifer-hevc-dec = { path = "../dfv_engine/vendor/heifer-hevc-dec" }

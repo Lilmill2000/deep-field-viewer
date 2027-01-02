@@ -1709,6 +1709,13 @@ fn row_of<const BPP: usize>(y: &[u8], u1: &[u8], v1: &[u8], u2: Option<&[u8]>, v
     }
 }
 
+/// RGB of samples that are as many of each: nothing is upsampled.
+pub fn rgb_each(y: &[u8], u: &[u8], v: &[u8], out: &mut [u8]) {
+    for (((out, &y), &u), &v) in out.as_chunks_mut::<3>().0.iter_mut().zip(y).zip(u).zip(v) {
+        *out = crate::lossy::yuv::rgb_of(y, u, v);
+    }
+}
+
 /// The chroma rows luma row `y` of a frame `height` tall is made from, as
 /// `fill_rgb_buffer_fancy` takes them: (the main one, the other or None).
 pub fn chroma_rows(y: usize, height: usize) -> (usize, Option<usize>) {

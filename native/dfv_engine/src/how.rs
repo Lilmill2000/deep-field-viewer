@@ -15,6 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::Error;
+use crate::fit::Want;
 use crate::sizeless::Room;
 
 /// How to open a file. The default is what `Store::open` does.
@@ -43,11 +44,15 @@ pub struct How {
     /// 1 or more; 0: it has them all. For a reader that has another way to read a
     /// file with few of them (JPEG XR).
     pub cpus: usize,
+    /// A smaller picture will do, from which this can be made (ENGINE_DESIGN 6.2);
+    /// None: all of it. Only for who then makes just that of it, as `Header::request`
+    /// says: not for one that is cut out or turned by an angle afterwards.
+    pub enough: Option<Want>,
 }
 
 thread_local! {
     static ASKED: Cell<How> =
-        const { Cell::new(How { page: 0, at: 0, camera_preview: false, size: None, part: None, held: false, facts: false, cpus: 0 }) };
+        const { Cell::new(How { page: 0, at: 0, camera_preview: false, size: None, part: None, held: false, facts: false, cpus: 0, enough: None }) };
 }
 
 /// How the file now being planned on this thread is to be opened.
@@ -95,8 +100,11 @@ pub(crate) fn shown_in<T>(room: Room, open: impl FnOnce() -> T) -> T {
 /// What opening a file takes that has to be decoded for it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Decodes {
+    /// The size that it is read at.
     pub width: u32,
     pub height: u32,
+    /// The upright size in the file, if that is larger (`Header::full`).
+    pub full: Option<(u32, u32)>,
     /// The bytes held at the peak of the open or the load, the frame that the
     /// pixels go to counted in. Rather more than less.
     pub bytes: u64,
@@ -149,7 +157,7 @@ pub(crate) fn decodes(width: usize, height: usize, bytes: u128, scratch: u128, s
     // (At least the pixels as read, 3 bytes each, and the frame.)
     let bytes = long(bytes.max(width as u128 * height as u128 * 6));
     let (width, height) = (side(width), side(height));
-    takes(Decodes { width, height, bytes, scratch: long(scratch), tasks: height.div_ceil(crate::BAND), spreads })
+    takes(Decodes { width, height, full: None, bytes, scratch: long(scratch), tasks: height.div_ceil(crate::BAND), spreads })
 }
 
 /// `decodes` by a reader that goes through some of the pixels to open a file,
@@ -217,8 +225,8 @@ mod tests {
             (first, second)
         });
         assert_eq!((answer.0.unwrap_err().final_, answer.1.is_err()), (true, true));
-        assert_eq!(found, Some(Decodes { width: 100, height: 20, bytes: u64::MAX, scratch: 0, tasks: 1, spreads: false }));
-        let d = Decodes { width: 10, height: 129, bytes: 7740, scratch: 1, tasks: 2, spreads: true };
+        assert_eq!(found, Some(Decodes { width: 100, height: 20, full: None, bytes: u64::MAX, scratch: 0, tasks: 1, spreads: false }));
+        let d = Decodes { width: 10, height: 129, full: None, bytes: 7740, scratch: 1, tasks: 2, spreads: true };
         assert_eq!(look(|| decodes(10, 129, 5, 1, true)).1, Some(d));
         assert_eq!(look(|| takes(Decodes { bytes: 5, ..d })).1, Some(Decodes { bytes: 5, ..d }));
         assert_eq!(look(|| 7), (7, None));

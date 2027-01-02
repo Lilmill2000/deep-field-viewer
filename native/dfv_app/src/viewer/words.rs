@@ -197,6 +197,10 @@ pub fn shown(text: &str) -> &str {
     text.strip_suffix('\u{2026}').or_else(|| text.strip_suffix("...")).unwrap_or(text)
 }
 
+/// The line in the window's own menu, with its key behind a tab as Windows wants it (new).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub const SETTINGS_LINE: &str = concat!("Settings\u{2026}\t", ctrl!(), "+,");
+
 /// The full-screen bar's exit button and its tooltip (2232-2233).
 pub const EXIT_FULL_SCREEN: &str = "\u{2715}  Exit full screen";
 pub const EXIT_FULL_SCREEN_TIP: &str = "Leave full screen (Esc, F11)";

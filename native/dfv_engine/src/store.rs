@@ -18,7 +18,9 @@ use crate::big::Marks;
 use crate::budget::{refuse_impossible_png, work_fit, Budget, LevelPlan};
 use crate::error::{Error, ErrorKind};
 use crate::first_look::{self, first_look, Stamp};
+use crate::fit::Want;
 use crate::how::{self, Count, Decodes, How};
+use crate::jpeg::scaled::{plan_scaled_from, Smaller};
 use crate::mapped::Reading;
 use crate::messages;
 use crate::paths::{long_path, short_path};
@@ -78,6 +80,11 @@ pub struct Header {
     /// Upright size, unless held as stored (turn forced to 1, §5.3).
     pub width: u32,
     pub height: u32,
+    /// The upright size in the file, if the frame is smaller (`How::enough`).
+    pub full: Option<(u32, u32)>,
+    /// The part of such a frame that the picture fills: left, top, width and height; None:
+    /// all of it. (Read at an eighth, 1001 pixels are 126, of which the last is an eighth.)
+    pub(crate) shown: Option<[f64; 4]>,
     /// The picture has no pixels of its own, and the frame is a drawing of all of
     /// it at another size than its own, `width` x `height`; None: the frame's
     /// pixels are the picture's.
@@ -139,7 +146,7 @@ pub struct Header {
 
 impl Clone for Header {
     fn clone(&self) -> Header {
-        let &Header { ref path, ref file, kind, width, height, turn, ref icc, ppi, bits, grey, alpha, ref opaque, ref more, ref left_out, .. } = self;
+        let &Header { ref path, ref file, kind, width, height, full, shown, turn, ref icc, ppi, bits, grey, alpha, ref opaque, ref more, ref left_out, .. } = self;
         let &Header { ref how, band_h, streamable, deepest, top, asked, pages, more_pages, moves, apart, drawn, beside, ref note, spot, ref sizeless, .. } = self;
         Header {
             path: path.clone(),
@@ -147,6 +154,8 @@ impl Clone for Header {
             kind,
             width,
             height,
+            full,
+            shown,
             turn,
             icc: icc.as_deref().map(room::profile),
             ppi,
@@ -192,6 +201,8 @@ impl Header {
             kind,
             width: 0,
             height: 0,
+            full: None,
+            shown: None,
             sizeless: None,
             drawn: false,
             beside: false,
@@ -217,6 +228,18 @@ impl Header {
             note: None,
             spot: None,
         }
+    }
+
+    /// `Request`'s box and size for `want` of this picture (`Want::request`), whether all of
+    /// it was read or less (`How::enough`). Of less, the fractions of the box count.
+    pub fn request(&self, want: &Want) -> (Option<[f64; 4]>, Option<(u32, u32)>) {
+        let held = (self.width, self.height);
+        let (part, size) = want.request(self.full.unwrap_or(held), held);
+        let Some([left, top, w, h]) = self.shown else { return (part, size) };
+        let all = (f64::from(held.0), f64::from(held.1));
+        let [cx, cy, wide, high] = part.unwrap_or([all.0 / 2.0, all.1 / 2.0, all.0, all.1]);
+        let (across, down) = (w / all.0, h / all.1);
+        (Some([left + cx * across, top + cy * down, wide * across, high * down]), size)
     }
 
     /// The size of the frame the picture is held in: the picture's, or level
@@ -913,7 +936,11 @@ fn in_any_order(plan: &Plan) -> bool {
 fn as_stored(header: &mut Header, plan: &mut Plan) {
     if header.turn >= 5 {
         (header.width, header.height) = (header.height, header.width);
+        header.full = header.full.map(|(w, h)| (h, w));
     }
+    // (As it is stored, nothing hangs over on the left or at the top.)
+    let turned = header.turn >= 5;
+    header.shown = header.shown.map(|[_, _, w, h]| if turned { [0.0, 0.0, h, w] } else { [0.0, 0.0, w, h] });
     header.turn = 1;
     match plan {
         // (A frame of their own to turn it in is not needed now.)
@@ -1277,7 +1304,8 @@ impl Store {
         let raw = |kind| matches!(kind, Kind::Raw | Kind::RawMaybe);
         if how.camera_preview && how.page == 0 && kind.is_some_and(raw) {
             if let Some(p) = reading.run(|| crate::raw_preview::find(&file, budget.ram))? {
-                let (mut header, plan) = reading.run(|| Store::plan_preview(path, &p, budget))?;
+                let smaller = Smaller::of(&how, None, budget);
+                let (mut header, plan) = reading.run(|| Store::plan_range(path, p.offset, p.len, budget, Some(&p), smaller))?;
                 header.asked = how;
                 // (Never held reduced: it is a RAW's own JPEG.)
                 let hold = if hold == Hold::Reduced { Hold::Whole } else { hold };
@@ -1302,7 +1330,7 @@ impl Store {
     /// the rules every plan goes through. The header names `path` (the RAW
     /// file), kind JPEG; the turn is the embedded JPEG's own.
     pub fn open_range(path: &Path, offset: u64, len: u64, budget: Budget) -> Result<Store, Error> {
-        Store::of_planned(budget, || Store::plan_range(path, offset, len, budget, None))
+        Store::of_planned(budget, || Store::plan_range(path, offset, len, budget, None, None))
     }
 
     /// `open_range` on the preview found in a camera RAW, upright: a JPEG
@@ -1322,10 +1350,18 @@ impl Store {
 
     /// The plan `open_preview` makes a store of.
     pub(crate) fn plan_preview(path: &Path, preview: &RawPreview, budget: Budget) -> Result<(Header, Plan), Error> {
-        Store::plan_range(path, preview.offset, preview.len, budget, Some(preview))
+        Store::plan_range(path, preview.offset, preview.len, budget, Some(preview), None)
     }
 
-    fn plan_range(path: &Path, offset: u64, len: u64, budget: Budget, raw: Option<&RawPreview>) -> Result<(Header, Plan), Error> {
+    /// `smaller`: what is to be made of it, if it needn't be read whole for that.
+    pub(crate) fn plan_range(
+        path: &Path,
+        offset: u64,
+        len: u64,
+        budget: Budget,
+        raw: Option<&RawPreview>,
+        smaller: Option<Smaller>,
+    ) -> Result<(Header, Plan), Error> {
         let (_, file) = names(path);
         first_look(&file)?;
         let data = Arc::new(crate::mapped::Mapped::open_range(&file, offset, len, budget.ram, "JPEG")?);
@@ -1337,6 +1373,11 @@ impl Store {
             let in_colour = jpeg.frame.as_ref().is_some_and(|f| f.bands == 3);
             if raw.adobe_rgb == Some(true) && in_colour && !jpeg.facts.colours_given {
                 jpeg.facts.icc = Some(crate::colour::adobe_rgb::PROFILE.to_vec());
+            }
+        }
+        if let (Ok(jpeg), Some(smaller)) = (&walk, smaller) {
+            if let Some(planned) = plan_scaled_from(header.clone(), &data, jpeg, smaller, budget)? {
+                return Ok(planned);
             }
         }
         if let Some(planned) = crate::jpeg::parallel::plan_parallel_from(header.clone(), data.clone(), &walk)? {

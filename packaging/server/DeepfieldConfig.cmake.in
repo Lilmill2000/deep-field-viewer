@@ -1,0 +1,12 @@
+# find_package(Deepfield) gives the target Deepfield::deepfield.
+get_filename_component(_deepfield "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+if(NOT TARGET Deepfield::deepfield)
+  add_library(Deepfield::deepfield SHARED IMPORTED)
+  set_target_properties(Deepfield::deepfield PROPERTIES
+    INTERFACE_INCLUDE_DIRECTORIES "${_deepfield}/include"
+    IMPORTED_LOCATION "${_deepfield}/@LOCATION@")
+  if(WIN32)
+    set_target_properties(Deepfield::deepfield PROPERTIES IMPORTED_IMPLIB "${_deepfield}/lib/libdeepfield.dll.a")
+  endif()
+endif()
+unset(_deepfield)

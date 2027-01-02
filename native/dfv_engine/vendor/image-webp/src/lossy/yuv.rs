@@ -70,6 +70,12 @@ fn yuv_to_b(y: u8, u: u8) -> u8 {
     clip(mulhi(y, 19077) + mulhi(u, 33050) - 17685)
 }
 
+/// DFV CHANGE: one pixel, for `dfv::rgb_each`.
+#[inline(always)]
+pub(crate) fn rgb_of(y: u8, u: u8, v: u8) -> [u8; 3] {
+    [yuv_to_r(y, v), yuv_to_g(y, u, v), yuv_to_b(y, u)]
+}
+
 /// Fills an rgb buffer with the image from the yuv buffers
 /// Size of the buffer is assumed to be correct
 /// BPP is short for bytes per pixel, allows both rgb and rgba to be decoded

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use dfv_engine::{available_ram, RAM_SHARE};
 
-use crate::{console, trace};
+use crate::{stop, trace};
 
 /// What a picture takes while it is converted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,7 +52,7 @@ pub struct Gate<'a> {
     /// What this process held before, for other things (the viewer's pictures).
     held: u64,
     cores: usize,
-    /// 1: nobody goes in any more (`console::asked`).
+    /// 1: nobody goes in any more (`stop::asked`).
     stop: &'a AtomicI32,
     state: Mutex<State>,
     changed: Condvar,
@@ -107,11 +107,18 @@ impl<'a> Gate<'a> {
     /// Wait for room for `want`. `place`: its place in line, a number of its
     /// own. None once it is to stop.
     pub fn enter(&self, place: usize, want: Share) -> Option<Pass<'_>> {
+        self.enter_while(place, want, &|| true)
+    }
+
+    /// As `enter`, for as long as `go_on` says so: None when it doesn't, and its place
+    /// in line is given up. It is asked at least every 50 ms, while the gate is held:
+    /// it is to answer at once, and not to ask the gate anything.
+    pub fn enter_while(&self, place: usize, want: Share, go_on: &dyn Fn() -> bool) -> Option<Pass<'_>> {
         let mut s = self.lock();
         s.waiting.insert(place, want);
         let mut waits = false;
         loop {
-            let cancelled = console::asked(self.stop);
+            let cancelled = stop::asked(self.stop) || !go_on();
             let passed = if cancelled { None } else { self.may_enter(&mut s, place, want) };
             if cancelled || passed.is_some() {
                 s.waiting.remove(&place);
@@ -286,5 +293,34 @@ mod tests {
         assert_eq!(may(1, share(450, 1)), None);
         drop(one);
         assert_eq!(may(1, share(450, 1)), Some(false));
+    }
+
+    /// One that gives up: nobody waits for it, and nothing is held for it. The next in line
+    /// goes in for that alone.
+    #[test]
+    fn given_up_while_waiting() {
+        let gate = Gate::new(Some(1000 * MB), 0, 4, &GO);
+        let asked = AtomicUsize::new(0);
+        assert!(gate.enter_while(0, share(1, 1), &|| false).is_none(), "room or not");
+        let at_work = gate.enter_while(0, share(300, 1), &|| true).unwrap();
+        std::thread::scope(|scope| {
+            // The first in line, which nothing small may pass.
+            let first = scope.spawn(|| {
+                let go_on = || asked.fetch_add(1, Ordering::SeqCst) < 5;
+                gate.enter_while(1, share(600, 2), &go_on).is_none()
+            });
+            while asked.load(Ordering::SeqCst) == 0 {
+                std::thread::yield_now();
+            }
+            let second = scope.spawn(|| {
+                let pass = gate.enter(2, share(200, 1)).unwrap();
+                (asked.load(Ordering::SeqCst), pass.passed, pass.beside)
+            });
+            assert!(first.join().unwrap(), "it went in beside another");
+            assert_eq!(second.join().unwrap(), (6, false, true), "as the first in line, once the other had given up");
+            drop(at_work);
+        });
+        let s = gate.lock();
+        assert_eq!((s.working, s.taken.memory, s.waiting.len()), (0, 0, 0));
     }
 }

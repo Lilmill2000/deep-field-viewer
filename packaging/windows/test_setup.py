@@ -4,7 +4,9 @@ the user's registry and folders, and opens the program's window. Anywhere else i
     python packaging/windows/test_setup.py install SETUP.exe
         a silent install: the files and nothing else, both programs run, a picture is converted from
         cmd and PowerShell, "Open with" has an entry for every extension that opens, and one opens a
-        picture; after uninstalling nothing is left
+        picture, the Explorer gets a thumbnail of a type that Windows has none for, also of "all" and after "off"
+        what it had, and silent updates leave that as it is; after uninstalling nothing is left, also when the
+        program itself was gone before
     python packaging/windows/test_setup.py update SETUP.exe --old DeepFieldViewer-1.1.0-Setup.exe
         the published 1.1.0, then this one over it while 1.1.0 shows a picture: it is closed, Python is
         gone, the program is the new one, what the user had chosen and set is there. Then this one over
@@ -39,8 +41,9 @@ NAME = filetypes.NAME
 EXE, COM = check_package.PROGRAMS
 KEY = rf"Software\Classes\Applications\{EXE}"
 SETTINGS = r"Software\DeepFieldViewer"
+RECORDS = r"Software\DeepFieldViewer.Thumbnails"
 # What an install may write to, and what of it Windows writes by itself.
-WATCHED = (r"Software\Classes", r"Software\RegisteredApplications", SETTINGS, r"Software\Microsoft\Windows\CurrentVersion\Uninstall")
+WATCHED = (r"Software\Classes", r"Software\RegisteredApplications", SETTINGS, r"Software\Microsoft\Windows\CurrentVersion\Uninstall", RECORDS)
 WINDOWS_OWN = (r"Software\Classes\Local Settings",)
 # Windows' own list of all programs, which a new account doesn't have before its first one: empty, it may stay.
 SHARED = {(WATCHED[3], None)}
@@ -128,7 +131,8 @@ def folders():
     """Every file and folder where an install puts some."""
     start = Path(os.environ["APPDATA"]) / r"Microsoft\Windows\Start Menu\Programs"
     local = Path(os.environ["LOCALAPPDATA"])
-    here = [*(local / "Programs").rglob("*"), *start.rglob("*"), *(Path.home() / "Desktop").glob("*"), *local.glob("DeepFieldViewer*")]
+    here = [*(local / "Programs").rglob("*"), *start.rglob("*"), *(Path.home() / "Desktop").glob("*"), *local.glob("DeepFieldViewer*"),
+            *Path(os.environ["TEMP"]).glob("Deep Field Viewer*")]
     return {str(p) for p in here}
 
 
@@ -250,15 +254,83 @@ def of_this_pc(folder):
     print(f"both programs are the ones for {kind}, as this PC is, and so are the licences")
 
 
+def thumbnail(picture):
+    """What the Explorer's own way to a thumbnail says of a picture: 0, or an error. Its maker runs in a process of Windows'."""
+    import ctypes
+    from ctypes import wintypes as W
+
+    class Guid(ctypes.Structure):
+        _fields_ = [("a", ctypes.c_uint32), ("b", ctypes.c_uint16), ("c", ctypes.c_uint16), ("d", ctypes.c_ubyte * 8)]
+    # IShellItemImageFactory
+    factory = Guid(0xbcc18b79, 0xba16, 0x442f, (ctypes.c_ubyte * 8)(0x80, 0xc4, 0x8a, 0x59, 0xc3, 0x0c, 0x46, 0x3b))
+    ctypes.windll.ole32.CoInitializeEx(None, 2)
+    item, bitmap = ctypes.c_void_p(), W.HBITMAP()
+    made = ctypes.windll.shell32.SHCreateItemFromParsingName(ctypes.c_wchar_p(str(picture)), None, ctypes.byref(factory), ctypes.byref(item))
+    must(made == 0, f"Windows knows no {picture}: {made & 0xFFFFFFFF:#x}")
+    table = ctypes.cast(ctypes.cast(item, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+    get = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, W.SIZE, ctypes.c_int, ctypes.POINTER(W.HBITMAP))(table[3])
+    result = get(item, W.SIZE(96, 96), 0x8, ctypes.byref(bitmap))           # SIIGBF_THUMBNAILONLY: never the type's icon
+    if bitmap:
+        ctypes.windll.gdi32.DeleteObject(bitmap)
+    ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(table[2])(item)
+    return result & 0xFFFFFFFF
+
+
+def thumbnails(app, registry, tmp):
+    """Switched as the setup and the setting do it, in the real registry and with the real Explorer's parts."""
+    ours, own = "{409607BC-907D-4FB2-89CB-37ADFFFEF8F7}", "{e357fccd-a995-4576-b01f-234630154e96}"
+    maker = lambda e: (registry.values(rf"Software\Classes\{e}\ShellEx\{own}") or {}).get("")  # noqa: E731
+    must(mode(registry) == "missing", "the setup switched no thumbnails on")
+    must(maker(".ppm") == ours and maker(".png") is None, f"missing: .ppm is {maker('.ppm')}'s and .png {maker('.png')}'s")
+    number = iter(range(100))
+
+    def made(ext):
+        # (A new file each time: of one it knows Windows has the thumbnail already.)
+        file = tmp / f"thumbnail {next(number)}{ext}"
+        run(app.with_suffix(".com"), "convert", ppm(tmp / "t.ppm"), file, check=True)
+        return thumbnail(file)
+    must(made(".ppm") == 0, "no thumbnail of a PPM")
+    there = made(".png")
+    run(app.with_suffix(".com"), "thumbnails", "all", check=True)
+    must(made(".png") == 0 and made(".ppm") == 0, "all: no thumbnail")
+    bad = tmp / "bad.png"
+    bad.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(1000))
+    must(thumbnail(bad) != 0, "a thumbnail of a file that is no picture")
+    run(app.with_suffix(".com"), "thumbnails", "off", check=True)
+    must(maker(".ppm") is None and made(".ppm") != 0 and made(".png") == there, "off: Windows' own aren't what they were")
+    run(app.with_suffix(".com"), "thumbnails", "all", check=True)        # (As the uninstaller finds it, which is the hardest for it.)
+    must(made(".ppm") == 0, "no thumbnail the second time")
+    print("thumbnails: missing, all and off; the Explorer's own way makes them")
+
+
+def mode(registry):
+    return (registry.values(RECORDS) or {}).get("Mode")
+
+
+def updates(setup, app, registry):
+    """A silent install over this one leaves the thumbnails as the program has them, whatever was ticked in the last setup."""
+    for tasks, last in (("openwith", "off"), ("openwith,thumbnails", "missing")):
+        silent(setup, f"/TASKS={tasks}")
+        must(mode(registry) == last, f"/TASKS={tasks}: {mode(registry)}")
+        for word in ("all", "missing", "off"):
+            run(app.with_suffix(".com"), "thumbnails", word, check=True)
+            silent(setup)
+            must(mode(registry) == word, f"after /TASKS={tasks}, `thumbnails {word}` and a silent update it is {mode(registry)}")
+    silent(setup, "/TASKS=openwith,thumbnails")
+    print("silent updates leave the thumbnails as they were switched in the program")
+
+
 def installed(app, version):
     """The program's folder after an install."""
     there = {p.relative_to(app.parent).as_posix() for p in app.parent.rglob("*")}
-    must(there == {*check_package.FILES, "unins000.exe", "unins000.dat"}, f"installed: {sorted(there)}")
+    thumbs = f"dfv_thumbs-{version}.dll"
+    must(there == {*check_package.FILES, thumbs, "unins000.exe", "unins000.dat"}, f"installed: {sorted(there)}")
     size = sum(p.stat().st_size for p in app.parent.rglob("*"))
     # (The limit is for the program's own files, as in check_package.py: the uninstaller is Inno Setup's.)
     own = sum(app.with_name(n).stat().st_size for n in check_package.FILES)
     must(own <= check_package.LIMIT, f"installed its own files take {own:,} bytes")
-    for name in check_package.PROGRAMS:
+    must(import_check.machine(app.with_name(thumbs)) == this_pc(), f"{thumbs} is for another processor")
+    for name in (*check_package.PROGRAMS, thumbs):
         must(check_package.version_of(app.with_name(name))[1] == version, f"{name} is of another version")
     of_this_pc(app.parent)
     print(f"installed: {len(there)} files, {size:,} bytes ({size / 1048576:.1f} MB)")
@@ -348,14 +420,25 @@ def main():
             install_over_open(a.setup, old_entry, app, tmp)
             print("installed over itself while it was open")
         else:
-            silent(a.setup, "/CURRENTUSER", "/TASKS=openwith")
+            silent(a.setup, "/CURRENTUSER", "/TASKS=openwith,thumbnails")
         installed(app, version)
         wrong = entries(registry, app, filetypes.kinds(app))
         must(not wrong, f"{len(wrong)} entries, such as {wrong[:5]}")
         print('"Open with" and "Default apps" have every kind that opens')
         convert(app, tmp)
+        if a.what == "install":
+            thumbnails(app, registry, tmp)
         opens(old_entry or registry.values(rf"{KEY}\shell\open\command")[""], tmp)
+        if a.what == "install":
+            updates(a.setup, app, registry)
+            run(app.with_suffix(".com"), "thumbnails", "all", check=True)
         uninstall(app, registry, before, files_before)
+        if a.what == "install":
+            # (The program is gone, as a virus scanner leaves it: the uninstaller gives the thumbnails back itself.)
+            silent(a.setup, "/CURRENTUSER", "/TASKS=openwith,thumbnails")
+            run(app.with_suffix(".com"), "thumbnails", "all", check=True)
+            app.unlink()
+            uninstall(app, registry, before, files_before)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ use super::render::{BackBuffer, Rect};
 use super::tools::slot::{Desk, News, Open, Outside, Place, Progress, Showing, Shown, StandIn, Told, Took, Tool, Want};
 use super::tools::crop::Crop;
 use super::tools::player;
+use super::tools::settings::Settings;
 use super::{arrows, chrome, render, words, App, TOOL_TIMER};
 
 impl App {
@@ -140,6 +141,16 @@ impl App {
             self.offer(Place::Picture, &mut hear);
         }
         true
+    }
+
+    /// The settings. Not before the first frame, and not twice.
+    #[inline(never)]
+    pub(super) fn settings(&mut self) -> bool {
+        let can = cfg!(windows) && self.after_first_done && !self.tools.busy() && !self.full;
+        if can {
+            self.open_tool(Box::new(Settings::new()));
+        }
+        can
     }
 
     // ------------------------------------------------------------------ asking

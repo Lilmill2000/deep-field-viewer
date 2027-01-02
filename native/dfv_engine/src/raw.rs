@@ -23,6 +23,9 @@
 //!   checked against free memory first, at open and again at load, where it
 //!   stays promised until the development ends (`room`).
 //!
+//! Where a much smaller picture is made of it (`How::enough`) the camera's own JPEG
+//! will do, if it is large enough and shows the same (`plan_smaller`).
+//!
 //! `DFV_RAW=windows` reads RAW with Windows' codec alone, as before F10: for
 //! one release, should a camera's files come out wrong. (On Windows only.)
 
@@ -42,11 +45,14 @@ use flashraw::{
 
 use crate::budget::{available_ram, Budget};
 use crate::error::{Error, ErrorKind};
+use crate::jpeg::scaled::{Smaller, SPARE};
+use crate::jpeg::segments::read_header;
 use crate::mapped::Mapped;
 use crate::messages;
 use crate::planner::Planned;
 use crate::raw_preview::{find_in, RawPreview};
 use crate::room::Room;
+use crate::sink::{upright_size, Frame};
 use crate::small::{self, Decoded, Refused, Samples, SYSTEM};
 use crate::sniff::{is_raw_ext, Kind};
 use crate::store::{Header, Plan, Store, Whole};
@@ -854,6 +860,75 @@ fn smaller(path: &Path, kind: Kind, file: &Path, budget: Budget, why: Error) -> 
             Ok((h, plan))
         }
         _ => Err(why),
+    }
+}
+
+/// The camera's own JPEG shows all that the sensor's picture does if their shapes differ by
+/// no more than this. (What a camera cuts off at the edges is less.)
+const SAME_SHAPE: f64 = 0.02;
+
+/// For a smaller picture (`How::enough`): the camera's own JPEG, read now, in place of the
+/// sensor data. None: there is none that is large enough, or anything is wrong.
+pub(crate) fn plan_smaller(path: &Path, kind: Kind, budget: Budget) -> Result<Option<Planned>, Error> {
+    let how = crate::how::asked();
+    if how.enough.is_none() || !matches!(kind, Kind::Raw | Kind::RawMaybe) {
+        return Ok(None);
+    }
+    let file = Header::new(path, kind).file;
+    if !wanted() || !is_raw_ext(&crate::sniff::extension(&file)) {
+        return Ok(None);
+    }
+    let Ok(data) = Mapped::open(&file, budget.ram, "camera RAW") else { return Ok(None) };
+    let Ok(look) = look(&data, budget.workers) else { return Ok(None) };
+    let Some(p) = look.preview.filter(|_| look.foreseen) else { return Ok(None) };
+    let jpeg = data.get(p.offset as usize..(p.offset + p.len) as usize).and_then(|jpeg| read_header(jpeg).ok());
+    let Some(facts) = jpeg.map(|jpeg| jpeg.facts) else { return Ok(None) };
+    drop(data);
+    let full = (look.width, look.height);
+    let Some(smaller) = Smaller::of(&how, Some(full), budget) else { return Ok(None) };
+    let own = upright_size(p.turn(facts.turn_given.then_some(facts.turn)), p.width, p.height);
+    let shape = |(w, h): (u32, u32)| f64::from(w) / f64::from(h);
+    if (shape(own) / shape(full) - 1.0).abs() > SAME_SHAPE || smaller.shrinks(own) < SPARE {
+        return Ok(None);
+    }
+    // (A flaw in it is found now, when there is still the sensor data.)
+    let read = || -> Result<Option<Planned>, Error> {
+        let (header, plan) = Store::plan_range(path, p.offset, p.len, budget, Some(&p), Some(smaller))?;
+        if header.full.is_some() {
+            return Ok(Some((header, plan)));
+        }
+        let store = Store::with_plan(header, plan, budget)?;
+        let raw = own.0 as u128 * own.1 as u128 * 3;
+        crate::how::decodes(own.0 as usize, own.1 as usize, raw * 2 + store.scratch() + u128::from(store.holds()), 0, store.spreads())?;
+        let (frame, outcome) = store.load_frame()?;
+        let header = Header { turn: 1, ..store.header().clone() };
+        let plan = Plan::Whole { decode: Box::new(Ready(Mutex::new(Some(frame)))), scratch: 0 };
+        Ok(outcome.warning.is_none().then_some((header, plan)))
+    };
+    let (mut header, plan) = match read() {
+        Ok(Some(planned)) => planned,
+        Err(e) if e.kind == ErrorKind::Cancelled => return Err(e.final_()),
+        _ => return Ok(None),
+    };
+    header.kind = kind;
+    header.how = preview_how(&header);
+    header.full = ((header.width, header.height) != full).then_some(full);
+    header.ppi = None; // (as of the sensor's picture)
+    Ok(Some((header, plan)))
+}
+
+/// A picture that is decoded already, upright.
+struct Ready(Mutex<Option<Frame>>);
+
+impl Whole for Ready {
+    fn decode(&self, out: &mut [u8], _cancel: &AtomicI32, _workers: usize) -> Result<Option<String>, Error> {
+        let frame = self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+        // SAFETY: its load has ended; nothing writes it.
+        match frame.as_ref().map(|frame| unsafe { frame.rows_shared() }) {
+            Some(rows) if rows.len() == out.len() => out.copy_from_slice(rows),
+            _ => return Err(Error::internal("the picture was handed over already")),
+        }
+        Ok(None)
     }
 }
 

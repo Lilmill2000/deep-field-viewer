@@ -74,6 +74,12 @@ impl Settings {
         }
         Settings { lossless, quality: q as f32, method: effort as c_int, refuse: false }
     }
+
+    /// `new`, or with `own` of libwebp's own quality.
+    pub fn asked(quality: i64, own: bool, lossless: bool) -> Settings {
+        let settings = Settings::new(quality, lossless);
+        if own && !lossless { Settings { quality: quality.clamp(1, 100) as f32, ..settings } } else { settings }
+    }
 }
 
 /// What goes into the file beside the picture.

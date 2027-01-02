@@ -311,6 +311,8 @@ extern "C" {
     pub fn JxlEncoderDestroy(enc: *mut c_void);
     /// Why the last call failed (`ENC_ERR_OOM` or others).
     pub fn JxlEncoderGetError(enc: *mut c_void) -> c_int;
+    /// cjxl's quality as a distance. (For the tests: `export/jxl.rs` reckons it itself.)
+    pub fn JxlEncoderDistanceFromQuality(quality: f32) -> f32;
     /// As the decoder's.
     #[link_name = "dfv_JxlEncoderSetParallelRunner"]
     pub fn JxlEncoderSetParallelRunner(enc: *mut c_void, runner: *const Runner) -> c_int;
