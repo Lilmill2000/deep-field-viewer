@@ -14,20 +14,13 @@ on:
     branches: [native-dev]
   workflow_dispatch:
     inputs:
+      # (The half hour of building is saved, and what comes now and then is looked for on many machines at once.)
       package_run:
-        description: the run whose package is tried, instead of building one
+        description: The number of an earlier run whose package is tried, instead of building one
         default: ""
-      skip:
-        description: (diagnosis) parts of the test left out
-        default: ""
-      remake:
-        type: boolean
-        default: false
       repeats:
-        description: (diagnosis) a list for the matrix
+        description: On how many machines of each kind, as a list
         default: "[1]"
-      systems:
-        default: '["windows-2025", "windows-11-arm"]'
   workflow_call:
     secrets:
       SIGNPATH_API_TOKEN:
@@ -37,7 +30,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: package-windows-${{ github.ref }}-${{ inputs.skip }}-${{ inputs.repeats }}-${{ inputs.remake }}
+  group: package-windows-${{ github.ref }}-${{ inputs.package_run }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 defaults:
@@ -217,12 +210,14 @@ jobs:
           if-no-files-found: error
 
   test:
-    name: install, update, uninstall on ${{ matrix.os }}
+    name: install, update, uninstall on ${{ matrix.os }}${{ matrix.n > 1 && format(' ({0})', matrix.n) || '' }}
     needs: build
+    if: ${{ !cancelled() && (needs.build.result == 'success' || inputs.package_run) }}
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2025, windows-11-arm]
+        n: ${{ fromJSON(inputs.repeats || '[1]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
@@ -233,6 +228,8 @@ jobs:
         with:
           name: windows-package
           path: package
+          run-id: ${{ inputs.package_run || github.run_id }}
+          github-token: ${{ inputs.package_run && github.token || '' }}
       - name: Install, convert, open, uninstall
         run: |
           python packaging\windows\test_setup.py install (Get-Item package\*-Setup.exe).FullName
@@ -253,74 +250,3 @@ jobs:
         run: |
           python packaging\windows\test_setup.py update (Get-Item package\*-Setup.exe).FullName --old (Get-Item old\*-Setup.exe).FullName
           if ($LASTEXITCODE -ne 0) { throw 'The update failed its test' }
-
-  hang:
-    name: hang ${{ matrix.os }} ${{ matrix.n }} [${{ inputs.skip }}] new ${{ inputs.remake }}
-    if: ${{ inputs.package_run }}
-    permissions:
-      contents: read
-      actions: read
-      checks: write
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON(inputs.systems) }}
-        n: ${{ fromJSON(inputs.repeats) }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 12
-    env:
-      PYTHONUTF8: "1"
-      GH_TOKEN: ${{ github.token }}
-      HANG_NAME: ${{ github.run_id }} ${{ matrix.os }} ${{ matrix.n }}
-      DFV_SETUP_WORDS: ${{ inputs.skip }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-package
-          path: package
-          run-id: ${{ inputs.package_run }}
-          github-token: ${{ github.token }}
-      - run: python packaging\windows\hang_watch.py start
-      - name: Inno Setup
-        env:
-          INNO: "6.7.3"
-          INNO_SHA256: 9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732
-        run: |
-          $setup = "$env:RUNNER_TEMP\innosetup.exe"
-          curl.exe -sSL --fail --retry 5 -o $setup "https://github.com/jrsoftware/issrc/releases/download/is-$($env:INNO -replace '\.', '_')/innosetup-$env:INNO.exe"
-          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup was not to be had' }
-          if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $env:INNO_SHA256) { throw 'That is not the Inno Setup that is meant' }
-          $r = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/ALLUSERS', "/DIR=`"${env:ProgramFiles(x86)}\Inno Setup 6`"" -Wait -PassThru
-          if ($r.ExitCode -ne 0 -or -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { throw "Inno Setup was not installed ($($r.ExitCode))" }
-      - name: a setup of this commit around the programs of that package
-        if: ${{ inputs.remake }}
-        run: |
-          Expand-Archive (Get-Item package\*-Portable.zip) x64
-          Expand-Archive (Get-Item package\*-Portable-arm64.zip) arm
-          New-Item -ItemType Directory build\dist\arm64 | Out-Null
-          Move-Item 'x64\Deep Field Viewer' build\dist\
-          Move-Item 'arm\Deep Field Viewer' build\dist\arm64\
-          $old = (Get-Item package\*-Setup.exe).FullName
-          Start-Process $old -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait
-          $there = "$env:LOCALAPPDATA\Programs\Deep Field Viewer"
-          # (The DLL of this PC for both: the other one isn't installed here.)
-          Copy-Item "$there\dfv_thumbs-*.dll" build\dist\dfv_thumbs.dll
-          Copy-Item "$there\dfv_thumbs-*.dll" build\dist\arm64\dfv_thumbs.dll
-          Start-Process "$there\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
-          Start-Sleep 5
-          Remove-Item $old
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q /DAppVersion=2.0.0 "/O$PWD\package" packaging\installer.iss
-          if ($LASTEXITCODE -ne 0) { throw 'No setup' }
-      - name: round 1
-        run: |
-          python packaging\windows\hang_watch.py one (Get-Item package\*-Setup.exe).FullName 40
-          if ($LASTEXITCODE -ne 0) { throw 'It failed' }
-      - name: the watcher ends
-        if: always()
-        run: |
-          'end' > $env:RUNNER_TEMP\hang\end
-          Start-Sleep 6
-          Get-Content $env:RUNNER_TEMP\hang\watch-*.txt
-          Get-Content $env:RUNNER_TEMP\hang\steps.txt
-          Select-String -Path $env:RUNNER_TEMP\hang\setup-*.log -Pattern 'RestartManager|using one of|shut|restart' | ForEach-Object { $_.Line }

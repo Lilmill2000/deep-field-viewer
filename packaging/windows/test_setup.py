@@ -5,8 +5,8 @@ the user's registry and folders, and opens the program's window. Anywhere else i
         a silent install: the files and nothing else, both programs run, a picture is converted from
         cmd and PowerShell, "Open with" has an entry for every extension that opens, and one opens a
         picture, the Explorer gets a thumbnail of a type that Windows has none for, also of "all" and after "off"
-        what it had, and silent updates leave that as it is; after uninstalling nothing is left, also when the
-        program itself was gone before
+        what it had, and silent updates leave that as it is, and other programs that have its files open; after
+        uninstalling nothing is left, also when the program itself was gone before
     python packaging/windows/test_setup.py update SETUP.exe --old DeepFieldViewer-1.1.0-Setup.exe
         the published 1.1.0, then this one over it while 1.1.0 shows a picture: it is closed, Python is
         gone, the program is the new one, what the user had chosen and set is there. Then this one over
@@ -269,10 +269,10 @@ def leaves_others_alone(setup, app, tmp):
             must(other.poll() is None, f"the other program ended by itself, with {other.returncode}")
             time.sleep(0.05)
         time.sleep(1)
-        must(not said.is_file(), f"the conversion was over before the install: {said.is_file() and said.read_text()}")
+        must(not said.is_file(), "the conversion was over before the install")
         silent(setup)
-        must(other.poll() is None, f"an install over this one ended a program that only reads ours, with {other.returncode:#x}" if other.poll() is not None else "")
-        must(said.is_file() and said.read_text() != "0", f"the conversion ended with {said.read_text() if said.is_file() else 'nothing'}")
+        must(other.poll() is None, f"an install over this one ended a program that only reads ours, with {other.returncode}")
+        must(said.is_file() and said.read_text() != "0", "the conversion wasn't stopped")
         must(not [f for f in tmp.iterdir() if f.name.startswith(made.name)], "the conversion left half a picture")
     finally:
         other.kill()
@@ -457,11 +457,15 @@ def not_ours(new):
 
 def uninstall(app, registry, before, files_before):
     silent(app.parent / "unins000.exe")
-    until = time.time() + 60          # (its last part goes on by itself)
-    while app.parent.exists() and time.time() < until:
+    until = time.time() + 60
+    while True:
+        new = registry.everything() - before - SHARED
+        stores = not_ours(new)
+        # (Its last part goes on by itself: the folder may be gone before the thumbnails are given back.)
+        if not (app.parent.exists() or new - stores) or time.time() > until:
+            break
         time.sleep(0.5)
-    new = registry.everything() - before - SHARED
-    if stores := not_ours(new):
+    if stores:
         print(f"{len(stores)} new entries of an app of Windows' Store are not looked at")
     left = [f"{k} [{n}]" if n is not None else k for k, n in sorted(new - stores, key=str)]
     must(not left, f"left in the registry: {left[:20]}")
