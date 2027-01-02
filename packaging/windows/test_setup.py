@@ -555,7 +555,14 @@ def main():
             # (The program is gone, as a virus scanner leaves it: the uninstaller gives the thumbnails back itself.)
             silent(a.setup, "/CURRENTUSER", "/TASKS=openwith,thumbnails")
             run(app.with_suffix(".com"), "thumbnails", "all", check=True)
-            app.unlink()
+            # (GitHub's agent looks at programs as they start, and has this one open for a moment.)
+            until = time.time() + 30
+            while app.exists():
+                try:
+                    app.unlink()
+                except PermissionError:
+                    must(time.time() < until, f"{app.name} can't be deleted")
+                    time.sleep(0.2)
             uninstall(app, registry, before, files_before)
 
 

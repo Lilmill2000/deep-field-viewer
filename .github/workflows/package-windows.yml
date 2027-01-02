@@ -230,35 +230,6 @@ jobs:
           path: package
           run-id: ${{ inputs.package_run || github.run_id }}
           github-token: ${{ inputs.package_run && github.token || '' }}
-      - name: Inno Setup
-        env:
-          INNO: "6.7.3"
-          INNO_SHA256: 9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732
-        run: |
-          $setup = "$env:RUNNER_TEMP\innosetup.exe"
-          curl.exe -sSL --fail --retry 5 -o $setup "https://github.com/jrsoftware/issrc/releases/download/is-$($env:INNO -replace '\.', '_')/innosetup-$env:INNO.exe"
-          if ($LASTEXITCODE -ne 0) { throw 'Inno Setup was not to be had' }
-          if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $env:INNO_SHA256) { throw 'That is not the Inno Setup that is meant' }
-          $r = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/ALLUSERS', "/DIR=`"${env:ProgramFiles(x86)}\Inno Setup 6`"" -Wait -PassThru
-          if ($r.ExitCode -ne 0 -or -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { throw "Inno Setup was not installed ($($r.ExitCode))" }
-      - name: a setup of this commit around the programs of that package
-        run: |
-          Expand-Archive (Get-Item package\*-Portable.zip) x64
-          Expand-Archive (Get-Item package\*-Portable-arm64.zip) arm
-          New-Item -ItemType Directory build\dist\arm64 | Out-Null
-          Move-Item 'x64\Deep Field Viewer' build\dist\
-          Move-Item 'arm\Deep Field Viewer' build\dist\arm64\
-          $old = (Get-Item package\*-Setup.exe).FullName
-          Start-Process $old -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER' -Wait
-          $there = "$env:LOCALAPPDATA\Programs\Deep Field Viewer"
-          # (The DLL of this PC for both: the other one isn't installed here.)
-          Copy-Item "$there\dfv_thumbs-*.dll" build\dist\dfv_thumbs.dll
-          Copy-Item "$there\dfv_thumbs-*.dll" build\dist\arm64\dfv_thumbs.dll
-          Start-Process "$there\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
-          Start-Sleep 5
-          Remove-Item $old
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q /DAppVersion=2.0.0 "/O$PWD\package" packaging\installer.iss
-          if ($LASTEXITCODE -ne 0) { throw 'No setup' }
       - name: Install, convert, open, uninstall
         run: |
           python packaging\windows\test_setup.py install (Get-Item package\*-Setup.exe).FullName
